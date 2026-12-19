@@ -260,23 +260,21 @@ impl Kn32x32 {
         loc.to_vec()
     }
 
-    /// Build L1-resident pre-signed `2048`-entry tables `(eta0_signed, eta1_signed)` for 8-wide AVX-512 gather!
+    /// Build L1-resident interleaved pre-signed `2048`-entry table `[[c0, c1]; 2048]`
+    /// for zero-gather 128-bit load AVX-512 accumulation!
     #[cfg(target_arch = "x86_64")]
-    fn build_signed_eta_tables(eta: &[Q64Ext], gamma: Q64Ext) -> ([u64; 2048], [u64; 2048]) {
-        let mut e0 = [0u64; 2048];
-        let mut e1 = [0u64; 2048];
+    fn build_signed_eta_pair_table(eta: &[Q64Ext], gamma: Q64Ext) -> [[u64; 2]; 2048] {
+        let mut ep = [[0u64; 2]; 2048];
         for b in 0..32usize {
             let src_base = b << 5;
             let dst_base = b << 6;
             for bucket in 0..32usize {
                 let g = eta[src_base + bucket].mul(gamma);
-                e0[dst_base + bucket] = g.c0;
-                e0[dst_base + 32 + bucket] = q_neg(g.c0);
-                e1[dst_base + bucket] = g.c1;
-                e1[dst_base + 32 + bucket] = q_neg(g.c1);
+                ep[dst_base + bucket] = [g.c0, g.c1];
+                ep[dst_base + 32 + bucket] = [q_neg(g.c0), q_neg(g.c1)];
             }
         }
-        (e0, e1)
+        ep
     }
 
     /// Serial `add_scaled_transpose_into` (used inside parallel outer-block loops of `Kn2Level`).
@@ -287,10 +285,10 @@ impl Kn32x32 {
         let (k0, k1) = self.keys();
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
-            let (e0, e1) = Self::build_signed_eta_tables(eta, gamma);
+            let ep = Self::build_signed_eta_pair_table(eta, gamma);
             unsafe {
                 crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                    k0, k1, 0, &e0, &e1, &mut dst[..n],
+                    k0, k1, 0, &ep, &mut dst[..n],
                 );
             }
             return;
@@ -316,26 +314,22 @@ impl Kn32x32 {
         let (k0, k1) = self.keys();
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
-            let (e0, e1) = Self::build_signed_eta_tables(eta, gamma);
-            if n >= 16384 {
+            let ep = Self::build_signed_eta_pair_table(eta, gamma);
+            if n >= 4096 && num_threads() > 1 {
                 let nt = num_threads();
                 let blk = (((n + nt - 1) / nt) + 7) & !7;
-                std::thread::scope(|s| {
-                    let e0r = &e0;
-                    let e1r = &e1;
-                    for (t, chunk) in dst[..n].chunks_mut(blk).enumerate() {
-                        let base = t * blk;
-                        s.spawn(move || unsafe {
-                            crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                                k0, k1, base, e0r, e1r, chunk,
-                            );
-                        });
+                par_for_chunks_mut(&mut dst[..n], blk, |t, chunk| {
+                    let base = t * blk;
+                    unsafe {
+                        crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                            k0, k1, base, &ep, chunk,
+                        );
                     }
                 });
             } else {
                 unsafe {
                     crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                        k0, k1, 0, &e0, &e1, &mut dst[..n],
+                        k0, k1, 0, &ep, &mut dst[..n],
                     );
                 }
             }
@@ -349,18 +343,14 @@ impl Kn32x32 {
             eta0[i] = g.c0 as i128;
             eta1[i] = g.c1 as i128;
         }
-        if n >= 16384 {
+        if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
             let blk = (n + nt - 1) / nt;
-            std::thread::scope(|s| {
-                for (t, chunk) in dst[..n].chunks_mut(blk).enumerate() {
-                    let base = t * blk;
-                    s.spawn(move || {
-                        for (off, slot) in chunk.iter_mut().enumerate() {
-                            let v = Self::col_dot_eta(k0, k1, (base + off) as u64, &eta0, &eta1);
-                            *slot = slot.add(v);
-                        }
-                    });
+            par_for_chunks_mut(&mut dst[..n], blk, |t, chunk| {
+                let base = t * blk;
+                for (off, slot) in chunk.iter_mut().enumerate() {
+                    let v = Self::col_dot_eta(k0, k1, (base + off) as u64, &eta0, &eta1);
+                    *slot = slot.add(v);
                 }
             });
         } else {
@@ -376,9 +366,14 @@ impl Kn32x32 {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         let (k0, k1) = self.keys();
-        // Split `r` into `r_lo` (low half) and `r_hi` (high half) so `eq` tables stay tiny in L1/L2 cache!
+        // Split `r` into `r_lo` (low half) and `r_hi` (high half) so `eq` tables stay tiny in L1/L2 cache
+        // while keeping >= 16 outer blocks for rayon parallelism on 16-core CPUs!
         let mu = r.len();
-        let lo_bits = (mu / 2).min(12);
+        let lo_bits = if n >= 4096 {
+            (mu.saturating_sub(4)).min(10)
+        } else {
+            (mu / 2).min(12)
+        };
         let eq_lo = build_eq_table_q64_lsb(&r[..lo_bits]);
         let eq_hi = build_eq_table_q64_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits;
@@ -386,18 +381,18 @@ impl Kn32x32 {
 
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
-            let (e0, e1) = Self::build_signed_eta_tables(eta, Q64Ext::ONE);
+            let ep = Self::build_signed_eta_pair_table(eta, Q64Ext::ONE);
             let eval_block_avx = |hi: usize| -> Q64Ext {
                 let start = hi * lo_len;
                 let len = (start + lo_len).min(n) - start;
                 let s = unsafe {
                     crate::arch::avx512::x86::kn_eval_transpose_block_avx512(
-                        k0, k1, start, len, &e0, &e1, &eq_lo,
+                        k0, k1, start, len, &ep, &eq_lo,
                     )
                 };
                 s.mul(eq_hi[hi])
             };
-            return if n >= 65536 {
+            return if n >= 4096 && num_threads() > 1 {
                 let sums = par_map_range(n_hi, eval_block_avx);
                 let mut tot = Q64Ext::ZERO;
                 for s in sums {
@@ -430,7 +425,7 @@ impl Kn32x32 {
             acc.finalize().mul(eq_hi[hi])
         };
 
-        if n >= 65536 {
+        if n >= 4096 && num_threads() > 1 {
             let sums = par_map_range(n_hi, eval_block);
             let mut tot = Q64Ext::ZERO;
             for s in sums {
@@ -513,18 +508,84 @@ impl Kn2Level {
         let r_blk = &r[self.log_n_in..];
         let eq_blk = build_eq_table_q64_lsb(r_blk);
 
-        // 1. Expand `alpha_all = P_2^T eta` (length `m_blks * 1024`)
-        let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
-        self.p2.add_scaled_transpose_into(&mut alpha_all, eta, Q64Ext::ONE);
-
-        // 2. Fold across `j = 0..m_blks` using `eq(r_blk, j)` into a single 1024-vector `alpha_folded`!
+        // 1+2. Fused L1-resident evaluation & folding of `alpha_folded = sum_j eq_blk[j] * (P_2^T eta)[j*1024 .. (j+1)*1024]`!
         let mut alpha_folded = [Q64Ext::ZERO; KN_OUT];
-        for row in 0..KN_OUT {
-            let mut acc = Q64ExtAcc::ZERO;
-            for j in 0..self.m_blks {
-                acc.add_mul(eq_blk[j], alpha_all[j * KN_OUT + row]);
+        #[cfg(target_arch = "x86_64")]
+        let done_fused = if crate::arch::avx512::has_avx512_q64() {
+            let (k0, k1) = self.p2.keys();
+            let ep = Kn32x32::build_signed_eta_pair_table(eta, Q64Ext::ONE);
+            let nt = num_threads();
+            if self.m_blks >= 8 && nt > 1 {
+                let n_chunks = nt.min(self.m_blks);
+                let blk_sz = (self.m_blks + n_chunks - 1) / n_chunks;
+                let partials: Vec<[Q64Ext; KN_OUT]> = par_map_range(n_chunks, |c| {
+                    let j0 = c * blk_sz;
+                    let j1 = (j0 + blk_sz).min(self.m_blks);
+                    let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
+                    let mut tmp = [Q64Ext::ZERO; KN_OUT];
+                    for j in j0..j1 {
+                        tmp.fill(Q64Ext::ZERO);
+                        unsafe {
+                            crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                                k0, k1, j * KN_OUT, &ep, &mut tmp,
+                            );
+                        }
+                        let ej = eq_blk[j];
+                        for row in 0..KN_OUT {
+                            acc[row].add_mul(ej, tmp[row]);
+                        }
+                    }
+                    let mut out = [Q64Ext::ZERO; KN_OUT];
+                    for row in 0..KN_OUT {
+                        out[row] = acc[row].finalize();
+                    }
+                    out
+                });
+                for p in partials {
+                    for row in 0..KN_OUT {
+                        alpha_folded[row] = alpha_folded[row].add(p[row]);
+                    }
+                }
+            } else {
+                let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
+                let mut tmp = [Q64Ext::ZERO; KN_OUT];
+                for j in 0..self.m_blks {
+                    tmp.fill(Q64Ext::ZERO);
+                    unsafe {
+                        crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                            k0, k1, j * KN_OUT, &ep, &mut tmp,
+                        );
+                    }
+                    let ej = eq_blk[j];
+                    for row in 0..KN_OUT {
+                        acc[row].add_mul(ej, tmp[row]);
+                    }
+                }
+                for row in 0..KN_OUT {
+                    alpha_folded[row] = acc[row].finalize();
+                }
             }
-            alpha_folded[row] = acc.finalize();
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done_fused = false;
+
+        if !done_fused {
+            let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
+            self.p2.add_scaled_transpose_into(&mut alpha_all, eta, Q64Ext::ONE);
+            let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
+            for j in 0..self.m_blks {
+                let ej = eq_blk[j];
+                let row_sl = &alpha_all[j * KN_OUT..(j + 1) * KN_OUT];
+                for row in 0..KN_OUT {
+                    acc[row].add_mul(ej, row_sl[row]);
+                }
+            }
+            for row in 0..KN_OUT {
+                alpha_folded[row] = acc[row].finalize();
+            }
         }
 
         // 3. Evaluate `P_1^T alpha_folded` at `r_in` (`n_in` cols)!
@@ -534,7 +595,7 @@ impl Kn2Level {
 
 /// Threshold above which `KnProjection` switches automatically from flat 1-level `KN(32, 32)` to
 /// 2-level composed `Kn2Level` for sublinear $O(M^{1/4})$ verification!
-pub const KN_2LEVEL_THRESHOLD: usize = 131_072;
+pub const KN_2LEVEL_THRESHOLD: usize = 65_536;
 
 /// Unified modular Kane–Nelson projection:
 /// - `Flat(Kn32x32)` for small witnesses (`< 131,072` scalars): `||y||_2 <= 11 * beta`, extraction factor `5`.

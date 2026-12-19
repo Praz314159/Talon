@@ -858,24 +858,25 @@ pub struct Challenge128 {
 }
 
 struct TrigTable128 {
-    cos: [[f64; 128]; 64],
-    sin: [[f64; 128]; 64],
+    /// Transposed `cos_t[idx][k]` and `sin_t[idx][k]` for contiguous 8-wide AVX-512 accumulation.
+    cos_t: [[f64; 64]; 128],
+    sin_t: [[f64; 64]; 128],
 }
 
 fn trig_table_128() -> &'static TrigTable128 {
     static TBL: OnceLock<TrigTable128> = OnceLock::new();
     TBL.get_or_init(|| {
-        let mut cos = [[0.0f64; 128]; 64];
-        let mut sin = [[0.0f64; 128]; 64];
+        let mut cos_t = [[0.0f64; 64]; 128];
+        let mut sin_t = [[0.0f64; 64]; 128];
         for k in 0..64 {
             let theta = std::f64::consts::PI * (2 * k + 1) as f64 / 128.0;
             for j in 0..128 {
                 let ang = theta * (j as f64);
-                cos[k][j] = ang.cos();
-                sin[k][j] = ang.sin();
+                cos_t[j][k] = ang.cos();
+                sin_t[j][k] = ang.sin();
             }
         }
-        TrigTable128 { cos, sin }
+        TrigTable128 { cos_t, sin_t }
     })
 }
 
@@ -883,23 +884,27 @@ impl Challenge128 {
     /// Exact negacyclic operator norm `max_{k in [128]} |c(e^{i pi (2k+1)/128})|` using L1-cached trig table.
     pub fn operator_norm(&self) -> f64 {
         let tbl = trig_table_128();
-        let mut max_sq = 0.0f64;
-        for k in 0..64 {
-            let cos_k = &tbl.cos[k];
-            let sin_k = &tbl.sin[k];
-            let mut re = 0.0f64;
-            let mut im = 0.0f64;
-            for t in 0..32 {
-                let idx = self.nz_idx[t] as usize;
-                if self.nz_sgn[t] > 0 {
-                    re += cos_k[idx];
-                    im += sin_k[idx];
-                } else {
-                    re -= cos_k[idx];
-                    im -= sin_k[idx];
+        let mut re = [0.0f64; 64];
+        let mut im = [0.0f64; 64];
+        for t in 0..32 {
+            let idx = self.nz_idx[t] as usize;
+            let ct = &tbl.cos_t[idx];
+            let st = &tbl.sin_t[idx];
+            if self.nz_sgn[t] > 0 {
+                for k in 0..64 {
+                    re[k] += ct[k];
+                    im[k] += st[k];
+                }
+            } else {
+                for k in 0..64 {
+                    re[k] -= ct[k];
+                    im[k] -= st[k];
                 }
             }
-            let mag_sq = re * re + im * im;
+        }
+        let mut max_sq = 0.0f64;
+        for k in 0..64 {
+            let mag_sq = re[k] * re[k] + im[k] * im[k];
             if mag_sq > max_sq {
                 max_sq = mag_sq;
             }
@@ -907,40 +912,84 @@ impl Challenge128 {
         max_sq.sqrt()
     }
 
+    /// Exact bit-identical `operator_norm() <= 12.0` predicate (8-wide AVX-512 on x86_64!).
+    #[inline]
+    pub fn operator_norm_le_12(&self) -> bool {
+        let tbl = trig_table_128();
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            return unsafe {
+                crate::arch::avx512::x86::c128_op_norm_le_12_avx512(
+                    &self.nz_idx,
+                    &self.nz_sgn,
+                    &tbl.cos_t,
+                    &tbl.sin_t,
+                )
+            };
+        }
+        let mut re = [0.0f64; 64];
+        let mut im = [0.0f64; 64];
+        for t in 0..32 {
+            let idx = self.nz_idx[t] as usize;
+            let ct = &tbl.cos_t[idx];
+            let st = &tbl.sin_t[idx];
+            if self.nz_sgn[t] > 0 {
+                for k in 0..64 {
+                    re[k] += ct[k];
+                    im[k] += st[k];
+                }
+            } else {
+                for k in 0..64 {
+                    re[k] -= ct[k];
+                    im[k] -= st[k];
+                }
+            }
+        }
+        for k in 0..64 {
+            if re[k] * re[k] + im[k] * im[k] > 144.0 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn sample_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<Self> {
         let seed = tr.challenge_seed(label);
-        (0..count)
-            .map(|i| {
-                let mut prng = FastPrng::from_seed(&seed, 0xC128_0000 + i as u64);
-                loop {
-                    // Fisher-Yates partial shuffle for 32 distinct indices in 0..128
-                    let mut pool = [0u8; 128];
-                    for idx in 0..128 {
-                        pool[idx] = idx as u8;
-                    }
-                    let mut nz_idx = [0u8; 32];
-                    let mut nz_sgn = [0i8; 32];
-                    let sgn_bits = prng.next_u64();
-                    for t in 0..32 {
-                        let rem = (128 - t) as u64;
-                        let lim = (u64::MAX / rem) * rem;
-                        let r = loop {
-                            let x = prng.next_u64();
-                            if x < lim {
-                                break (x % rem) as usize;
-                            }
-                        };
-                        pool.swap(t, t + r);
-                        nz_idx[t] = pool[t];
-                        nz_sgn[t] = if ((sgn_bits >> t) & 1) == 0 { 1 } else { -1 };
-                    }
-                    let cand = Self { nz_idx, nz_sgn };
-                    if cand.operator_norm() <= 12.0 {
-                        break cand;
-                    }
+        let sample_one = |i: usize| -> Self {
+            let mut prng = FastPrng::from_seed(&seed, 0xC128_0000 + i as u64);
+            loop {
+                // Fisher-Yates partial shuffle for 32 distinct indices in 0..128
+                let mut pool = [0u8; 128];
+                for idx in 0..128 {
+                    pool[idx] = idx as u8;
                 }
-            })
-            .collect()
+                let mut nz_idx = [0u8; 32];
+                let mut nz_sgn = [0i8; 32];
+                let sgn_bits = prng.next_u64();
+                for t in 0..32 {
+                    let rem = (128 - t) as u64;
+                    let lim = (u64::MAX / rem) * rem;
+                    let r = loop {
+                        let x = prng.next_u64();
+                        if x < lim {
+                            break (x % rem) as usize;
+                        }
+                    };
+                    pool.swap(t, t + r);
+                    nz_idx[t] = pool[t];
+                    nz_sgn[t] = if ((sgn_bits >> t) & 1) == 0 { 1 } else { -1 };
+                }
+                let cand = Self { nz_idx, nz_sgn };
+                if cand.operator_norm_le_12() {
+                    break cand;
+                }
+            }
+        };
+        if count >= 32 && crate::config::num_threads() > 1 {
+            crate::config::par_map_range(count, sample_one)
+        } else {
+            (0..count).map(sample_one).collect()
+        }
     }
 
     /// Sparse negacyclic integer MAC: `dst += c * y mod (Y^128 + 1)` in ONLY 32 additions/subtractions!
@@ -964,6 +1013,22 @@ impl Challenge128 {
                 for k in split..R128_D {
                     dst[k - split] += y[k];
                 }
+            }
+        }
+    }
+
+    /// Sparse negacyclic integer MAC with a single monomial `Y^{pos}`:
+    /// `dst += c * Y^{pos} mod (Y^128 + 1)` in 32 integer additions/subtractions.
+    #[inline]
+    pub fn mac_monomial_i64(&self, dst: &mut [i64; R128_D], pos: usize) {
+        debug_assert!(pos < R128_D);
+        for t in 0..32 {
+            let sum = pos + (self.nz_idx[t] as usize);
+            let sgn = self.nz_sgn[t] as i64;
+            if sum < R128_D {
+                dst[sum] += sgn;
+            } else {
+                dst[sum - R128_D] -= sgn;
             }
         }
     }
@@ -1216,18 +1281,17 @@ pub fn prove_deg2_q64_small(
         }
         (g0_acc.finalize(), g2_acc.finalize())
     };
-    let (g0, g2) = if nt > 1 && half0 >= 16384 {
-        let chunk = (half0 + nt - 1) / nt;
+    let (g0, g2) = if nt > 1 && half0 >= 4096 {
+        let n_chunks = (nt * 2).min(half0 / 1024).max(1);
+        let chunk = (half0 + n_chunks - 1) / n_chunks;
         let b_ref = &b;
-        let partials: Vec<(Q64Ext, Q64Ext)> = std::thread::scope(|s| {
-            let mut hs = Vec::with_capacity(nt);
-            for t in 0..nt {
-                let start = t * chunk;
-                if start >= half0 { break; }
-                let end = (start + chunk).min(half0);
-                hs.push(s.spawn(move || eval_r0(start, end, b_ref)));
+        let partials = crate::config::par_map_range(n_chunks, |t| {
+            let start = t * chunk;
+            if start >= half0 {
+                return (Q64Ext::ZERO, Q64Ext::ZERO);
             }
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+            let end = (start + chunk).min(half0);
+            eval_r0(start, end, b_ref)
         });
         let mut s0 = Q64Ext::ZERO;
         let mut s2 = Q64Ext::ZERO;
@@ -1267,15 +1331,15 @@ pub fn prove_deg2_q64_small(
     };
     let mut a = vec![Q64Ext::ZERO; half0];
     let mut next_b = vec![Q64Ext::ZERO; half0];
-    if nt > 1 && half0 >= 16384 {
-        let chunk = (half0 + nt - 1) / nt;
+    if nt > 1 && half0 >= 4096 {
+        use rayon::prelude::*;
+        let n_chunks = (nt * 2).min(half0 / 1024).max(1);
+        let chunk = (half0 + n_chunks - 1) / n_chunks;
         let b_ref = &b;
-        std::thread::scope(|s| {
-            for (t, (a_ch, b_ch)) in a.chunks_mut(chunk).zip(next_b.chunks_mut(chunk)).enumerate() {
-                let base = t * chunk;
-                s.spawn(move || fold_r0(base, a_ch, b_ch, b_ref));
-            }
-        });
+        a.par_chunks_mut(chunk)
+            .zip(next_b.par_chunks_mut(chunk))
+            .enumerate()
+            .for_each(|(t, (a_ch, b_ch))| fold_r0(t * chunk, a_ch, b_ch, b_ref));
     } else {
         fold_r0(0, &mut a, &mut next_b, &b);
     }
@@ -1306,19 +1370,18 @@ pub fn prove_deg2_q64_small(
             }
             (g0_acc.finalize(), g2_acc.finalize())
         };
-        let (g0, g2) = if nt > 1 && half >= 16384 {
-            let chunk = (half + nt - 1) / nt;
+        let (g0, g2) = if nt > 1 && half >= 4096 {
+            let n_chunks = (nt * 2).min(half / 1024).max(1);
+            let chunk = (half + n_chunks - 1) / n_chunks;
             let a_ref = &a;
             let b_ref = &b;
-            let partials: Vec<(Q64Ext, Q64Ext)> = std::thread::scope(|s| {
-                let mut hs = Vec::with_capacity(nt);
-                for t in 0..nt {
-                    let start = t * chunk;
-                    if start >= half { break; }
-                    let end = (start + chunk).min(half);
-                    hs.push(s.spawn(move || eval_rk(start, end, a_ref, b_ref)));
+            let partials = crate::config::par_map_range(n_chunks, |t| {
+                let start = t * chunk;
+                if start >= half {
+                    return (Q64Ext::ZERO, Q64Ext::ZERO);
                 }
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
+                let end = (start + chunk).min(half);
+                eval_rk(start, end, a_ref, b_ref)
             });
             let mut s0 = Q64Ext::ZERO;
             let mut s2 = Q64Ext::ZERO;
@@ -1356,18 +1419,19 @@ pub fn prove_deg2_q64_small(
                 b_ch[off] = b0.add(r.mul(b1.sub(b0)));
             }
         };
-        if nt > 1 && half >= 16384 {
-            let chunk = (half + nt - 1) / nt;
+        if nt > 1 && half >= 4096 {
+            use rayon::prelude::*;
+            let n_chunks = (nt * 2).min(half / 1024).max(1);
+            let chunk = (half + n_chunks - 1) / n_chunks;
             na_buf.resize(half, Q64Ext::ZERO);
             nb_buf.resize(half, Q64Ext::ZERO);
             let a_ref = &a;
             let b_ref = &b;
-            std::thread::scope(|s| {
-                for (t, (a_ch, b_ch)) in na_buf.chunks_mut(chunk).zip(nb_buf.chunks_mut(chunk)).enumerate() {
-                    let base = t * chunk;
-                    s.spawn(move || fold_rk(base, a_ch, b_ch, a_ref, b_ref));
-                }
-            });
+            na_buf
+                .par_chunks_mut(chunk)
+                .zip(nb_buf.par_chunks_mut(chunk))
+                .enumerate()
+                .for_each(|(t, (a_ch, b_ch))| fold_rk(t * chunk, a_ch, b_ch, a_ref, b_ref));
             std::mem::swap(&mut a, &mut na_buf);
             std::mem::swap(&mut b, &mut nb_buf);
         } else if use_avx && half >= 16 {

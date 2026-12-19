@@ -4,6 +4,7 @@
 //! [`ProverConfig`] (or use [`with_threads`]) to control parallelism cleanly.
 
 use std::cell::Cell;
+use rayon::prelude::*;
 
 thread_local! {
     static THREAD_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
@@ -74,38 +75,36 @@ pub fn num_threads() -> usize {
     })
 }
 
-/// Execute `f(i)` for `i in 0..n` across up to [`num_threads()`] scoped threads,
-/// preserving index order with zero external thread-pool dependencies.
+/// Execute two independent closures in parallel using the persistent rayon pool
+/// (or sequentially when `num_threads() <= 1`).
+#[inline]
+pub fn par_join<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
+where
+    A: Send,
+    B: Send,
+    FA: FnOnce() -> A + Send,
+    FB: FnOnce() -> B + Send,
+{
+    if num_threads() <= 1 {
+        (fa(), fb())
+    } else {
+        rayon::join(fa, fb)
+    }
+}
+
+/// Execute `f(i)` for `i in 0..n` across the persistent rayon thread pool,
+/// preserving index order and respecting [`with_threads`].
 pub fn par_map_range<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
     let nt = num_threads().min(n);
     if nt <= 1 || n <= 1 {
         return (0..n).map(f).collect();
     }
-    let chunk = (n + nt - 1) / nt;
     let f_ref = &f;
-    let mut parts: Vec<Vec<T>> = Vec::with_capacity(nt);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(nt);
-        for t in 0..nt {
-            let start = t * chunk;
-            if start >= n {
-                break;
-            }
-            let end = (start + chunk).min(n);
-            handles.push(s.spawn(move || (start..end).map(f_ref).collect::<Vec<T>>()));
-        }
-        for h in handles {
-            parts.push(h.join().expect("worker thread panicked"));
-        }
-    });
-    let mut out = Vec::with_capacity(n);
-    for mut p in parts {
-        out.append(&mut p);
-    }
-    out
+    (0..n).into_par_iter().map(|i| f_ref(i)).collect()
 }
 
-/// Execute `f(chunk_idx, slice)` in parallel across exact fixed-size chunks of `data`.
+/// Execute `f(chunk_idx, slice)` in parallel across exact fixed-size chunks of `data`
+/// using the persistent rayon thread pool.
 pub fn par_for_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     data: &mut [T],
     chunk_size: usize,
@@ -120,16 +119,8 @@ pub fn par_for_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
         }
         return;
     }
-    let chunks_per_thread = (n_chunks + nt - 1) / nt;
     let f_ref = &f;
-    std::thread::scope(|s| {
-        for (ti, band) in data.chunks_mut(chunks_per_thread * chunk_size).enumerate() {
-            let base_idx = ti * chunks_per_thread;
-            s.spawn(move || {
-                for (local, chunk) in band.chunks_mut(chunk_size).enumerate() {
-                    f_ref(base_idx + local, chunk);
-                }
-            });
-        }
-    });
+    data.par_chunks_mut(chunk_size)
+        .enumerate()
+        .for_each(|(idx, chunk)| f_ref(idx, chunk));
 }

@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use talon_math::config::{par_for_chunks_mut, par_map_range};
+use talon_math::config::{par_for_chunks_mut, par_join, par_map_range};
 use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, crt_p1_p2_to_q,
     eval_eq_q64_lsb, negacyclic_adjoint_poly_q, p2_add_nc, p2_from_i64, p2_mul_nc,
-    prove_deg2_q64_small, q_add, q_canon, q_mul, q_sub, q_to_centered_i64,
-    verify_deg2_q64, Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64,
-    Q64_P, R128_D, R128_LOG_D,
+    prove_deg2_q64_small, q_add, q_canon, q_inv, q_mul, q_neg, q_reduce128, q_sub,
+    q_to_centered_i64, verify_deg2_q64, Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc,
+    SumcheckProofDeg2Q64, Q64_P, R128_D, R128_LOG_D,
 };
 use talon_math::kn::flat::{
     absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, Kn32x32, KnProjection, KN_OUT,
@@ -96,10 +96,9 @@ pub fn gadget_decompose_q64_b8(v: u64) -> [i64; KR_ELL_G] {
     let mut rem: i128 = q_to_centered_i64(v) as i128;
     let mut d = [0i64; KR_ELL_G];
     for l in 0..(KR_ELL_G - 1) {
-        let q_div = (rem + KR_GADGET_HALF as i128).div_euclid(KR_GADGET_BASE as i128);
-        let r = rem - q_div * (KR_GADGET_BASE as i128);
-        d[l] = r as i64;
-        rem = q_div;
+        let r = (rem as u8) as i8 as i64;
+        d[l] = r;
+        rem = (rem - r as i128) >> 8;
     }
     d[KR_ELL_G - 1] = rem as i64;
     d
@@ -116,10 +115,9 @@ pub fn decompose_i64_b8(v: i64, ell: usize, out: &mut [i64]) {
     }
     let mut rem = v as i128;
     for l in 0..(ell - 1) {
-        let q_div = (rem + KR_GADGET_HALF as i128).div_euclid(KR_GADGET_BASE as i128);
-        let r = rem - q_div * (KR_GADGET_BASE as i128);
-        out[l] = r as i64;
-        rem = q_div;
+        let r = (rem as u8) as i8 as i64;
+        out[l] = r;
+        rem = (rem - r as i128) >> 8;
     }
     out[ell - 1] = rem as i64;
 }
@@ -135,6 +133,143 @@ const B8_POWS_U64: [u64; KR_ELL_G] = [
     1u64 << 48,
     1u64 << 56,
 ];
+
+/// Constant 3-coordinate LSB gadget evaluation point `(r_0, r_1, r_2)` and scale factor `C`
+/// such that for any base-`2^8` decomposed `F_q` polynomial `w[l * L + i] = d_l(f[i])` (`l = 0..8`):
+/// `w~(r_poly || [r_0, r_1, r_2]) == C * f~(r_poly)`.
+pub const fn gadget_b8_point_q64() -> ([Q64Ext; 3], Q64Ext) {
+    let inv0 = q_inv((1u64 << 8) + 1);
+    let inv1 = q_inv((1u64 << 16) + 1);
+    let inv2 = q_inv((1u64 << 32) + 1);
+    let r0 = Q64Ext::from_base(q_mul(1u64 << 8, inv0));
+    let r1 = Q64Ext::from_base(q_mul(1u64 << 16, inv1));
+    let r2 = Q64Ext::from_base(q_mul(1u64 << 32, inv2));
+    let c = Q64Ext::from_base(q_mul(q_mul(inv0, inv1), inv2));
+    ([r0, r1, r2], c)
+}
+
+/// Constant 4-coordinate LSB gadget evaluation point `(r_0, r_1, r_2, r_3)` and scale factor `C_ext`
+/// such that for any base-`2^8` decomposed `F_{q^2}` polynomial `w[l * L + i]` (`l = 0..8` for `c0`,
+/// `l = 8..16` for `c1`): `w~(r_poly || [r_0, r_1, r_2, r_3]) == C_ext * f~(r_poly)`.
+pub const fn gadget_b8_point_ext2() -> ([Q64Ext; 4], Q64Ext) {
+    let ([r0, r1, r2], c_base) = gadget_b8_point_q64();
+    let r3 = Q64Ext { c0: 2, c1: q_neg(1) };
+    let u_minus_1 = Q64Ext { c0: q_neg(1), c1: 1 };
+    let c_ext = c_base.mul(u_minus_1);
+    ([r0, r1, r2, r3], c_ext)
+}
+
+/// Decompose a base-field `F_q` polynomial of length `L` into `8 * L` signed bytes in `[-128, 128]`
+/// laid out as limb-major `w[l * L + i] = d_l(f[i])` for `l = 0..8`.
+pub fn decompose_q64_poly_b8(vals: &[u64]) -> Vec<i64> {
+    let len = vals.len();
+    let mut w = vec![0i64; KR_ELL_G * len];
+    if len >= 16_384 {
+        let n_chunks = 64usize.min(len / 4096).max(1);
+        let chunk_sz = len.div_ceil(n_chunks);
+        let chunks: Vec<[Vec<i64>; KR_ELL_G]> = par_map_range(n_chunks, |ci| {
+            let start = ci * chunk_sz;
+            let end = (start + chunk_sz).min(len);
+            let cnt = end.saturating_sub(start);
+            let mut limbs: [Vec<i64>; KR_ELL_G] = std::array::from_fn(|_| vec![0i64; cnt]);
+            for i in 0..cnt {
+                let ds = gadget_decompose_q64_b8(vals[start + i]);
+                for l in 0..KR_ELL_G {
+                    limbs[l][i] = ds[l];
+                }
+            }
+            limbs
+        });
+        par_for_chunks_mut(&mut w, len, |l, dst| {
+            let mut off = 0usize;
+            for ch in &chunks {
+                let sl = &ch[l];
+                dst[off..off + sl.len()].copy_from_slice(sl);
+                off += sl.len();
+            }
+        });
+    } else {
+        for (i, &v) in vals.iter().enumerate() {
+            let ds = gadget_decompose_q64_b8(v);
+            for l in 0..KR_ELL_G {
+                w[l * len + i] = ds[l];
+            }
+        }
+    }
+    w
+}
+
+/// Decompose an `F_{q^2}` polynomial of length `L` into `16 * L` signed bytes in `[-128, 128]`
+/// laid out as `w[l * L + i] = d_l(c0)` (`l = 0..8`) and `w[(8 + l) * L + i] = d_l(c1)`.
+pub fn decompose_q64_ext_poly_b8(vals: &[Q64Ext]) -> Vec<i64> {
+    let len = vals.len();
+    let mut w = vec![0i64; 2 * KR_ELL_G * len];
+    for (i, &v) in vals.iter().enumerate() {
+        let d0 = gadget_decompose_q64_b8(v.c0);
+        let d1 = gadget_decompose_q64_b8(v.c1);
+        for l in 0..KR_ELL_G {
+            w[l * len + i] = d0[l];
+            w[(KR_ELL_G + l) * len + i] = d1[l];
+        }
+    }
+    w
+}
+
+/// Prebuild doubled `[-b || +b]` arrays for zero-branch AVX-512 negacyclic `Q64Ext` convolution.
+#[inline]
+fn build_doubled_q64ext(b: &[Q64Ext]) -> ([u64; 2 * R128_D], [u64; 2 * R128_D]) {
+    debug_assert_eq!(b.len(), R128_D);
+    let mut c0 = [0u64; 2 * R128_D];
+    let mut c1 = [0u64; 2 * R128_D];
+    for i in 0..R128_D {
+        let nb = b[i].neg();
+        c0[i] = nb.c0;
+        c1[i] = nb.c1;
+        c0[R128_D + i] = b[i].c0;
+        c1[R128_D + i] = b[i].c1;
+    }
+    (c0, c1)
+}
+
+/// Compute `<a * b mod (Y^128 + 1), target>` over `Q64Ext` using 8-wide AVX-512 when available.
+#[inline]
+fn negacyclic_conv_dot_q64ext(
+    a: &[Q64Ext; R128_D],
+    b: &[Q64Ext],
+    b_ext_c0: &[u64; 2 * R128_D],
+    b_ext_c1: &[u64; 2 * R128_D],
+    target: &[Q64Ext; R128_D],
+) -> Q64Ext {
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_q64() {
+        return unsafe {
+            talon_math::arch::avx512::x86::q64ext_negacyclic_conv_dot_avx512(
+                a, b_ext_c0, b_ext_c1, target,
+            )
+        };
+    }
+    let _ = (b_ext_c0, b_ext_c1);
+    let mut conv = [Q64ExtAcc::ZERO; R128_D];
+    for shift in 0..R128_D {
+        let av = a[shift];
+        if av.is_zero() {
+            continue;
+        }
+        let split = R128_D - shift;
+        for c in 0..split {
+            conv[c + shift].add_mul(av, b[c]);
+        }
+        let neg_av = av.neg();
+        for c in split..R128_D {
+            conv[c - split].add_mul(neg_av, b[c]);
+        }
+    }
+    let mut acc = Q64ExtAcc::ZERO;
+    for i in 0..R128_D {
+        acc.add_mul(conv[i].finalize(), target[i]);
+    }
+    acc.finalize()
+}
 
 /// Evaluate `sum_{l=0}^{ell-1} eq(r_l, l) * 256^l` over `F_{q^2}`.
 #[inline]
@@ -284,11 +419,13 @@ impl PrecompPolyQ64 {
 pub struct Q64TreeAjtai {
     pub kappa: usize,
     pub n_polys: usize,
-    pub depth: usize, // number of binary levels above leaves (`n_polys = KR_TREE_LEAF_POLYS * 2^depth` when n_polys >= 16)
-    pub leaf_polys: usize, // min(n_polys, KR_TREE_LEAF_POLYS)
+    pub depth: usize, // number of binary levels above leaves (`n_polys = leaf_polys * 2^depth`)
+    pub leaf_polys: usize,
     pub ntt: Arc<DualNegacyclicNtt128>,
     /// Leaf matrix `leaf_a[k * leaf_polys + j]` (`kappa x leaf_polys`).
     leaf_a: Vec<PrecompPolyQ64>,
+    /// Doubled coefficient-domain leaf tables `[-raw_q || +raw_q]` for zero-NTT sparse one-hot Ajtai.
+    leaf_a_ext: Vec<[u64; 2 * R128_D]>,
     /// Internal level matrices `m0[lvl][r * kappa + c]` (`depth` levels of `kappa x kappa`).
     m0: Vec<Vec<PrecompPolyQ64>>,
 }
@@ -301,8 +438,20 @@ impl Q64TreeAjtai {
         kappa: usize,
         n_polys: usize,
     ) -> Self {
+        Self::setup_with_leaf_polys(ntt, seed, domain, kappa, n_polys, KR_TREE_LEAF_POLYS)
+    }
+
+    pub fn setup_with_leaf_polys(
+        ntt: Arc<DualNegacyclicNtt128>,
+        seed: &[u8; 32],
+        domain: u64,
+        kappa: usize,
+        n_polys: usize,
+        max_leaf_polys: usize,
+    ) -> Self {
         assert!(n_polys.is_power_of_two() && n_polys >= 1);
-        let leaf_polys = n_polys.min(KR_TREE_LEAF_POLYS);
+        assert!(max_leaf_polys.is_power_of_two() && max_leaf_polys >= 1);
+        let leaf_polys = n_polys.min(max_leaf_polys);
         let n_leaves = n_polys / leaf_polys;
         let depth = n_leaves.trailing_zeros() as usize;
 
@@ -321,21 +470,47 @@ impl Q64TreeAjtai {
             p
         };
 
-        let mut leaf_a = Vec::with_capacity(kappa * leaf_polys);
-        for _ in 0..(kappa * leaf_polys) {
-            let poly = sample_poly();
-            leaf_a.push(PrecompPolyQ64::from_poly(&ntt, &poly));
+        let n_leaf_a = kappa * leaf_polys;
+        let mut raw_leaf_a = Vec::with_capacity(n_leaf_a);
+        for _ in 0..n_leaf_a {
+            raw_leaf_a.push(sample_poly());
         }
+        let leaf_a: Vec<PrecompPolyQ64> = if n_leaf_a >= 64 {
+            par_map_range(n_leaf_a, |idx| PrecompPolyQ64::from_poly(&ntt, &raw_leaf_a[idx]))
+        } else {
+            raw_leaf_a
+                .iter()
+                .map(|p| PrecompPolyQ64::from_poly(&ntt, p))
+                .collect()
+        };
+        let leaf_a_ext: Vec<[u64; 2 * R128_D]> = raw_leaf_a
+            .iter()
+            .map(|p| {
+                let mut ext = [0u64; 2 * R128_D];
+                for i in 0..R128_D {
+                    ext[i] = q_neg(p[i]);
+                    ext[R128_D + i] = p[i];
+                }
+                ext
+            })
+            .collect();
 
-        let mut m0 = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let mut mat = Vec::with_capacity(kappa * kappa);
-            for _ in 0..(kappa * kappa) {
-                let poly = sample_poly();
-                mat.push(PrecompPolyQ64::from_poly(&ntt, &poly));
-            }
-            m0.push(mat);
+        let mut raw_m0 = Vec::with_capacity(depth * kappa * kappa);
+        for _ in 0..(depth * kappa * kappa) {
+            raw_m0.push(sample_poly());
         }
+        let flat_m0: Vec<PrecompPolyQ64> = if raw_m0.len() >= 64 {
+            par_map_range(raw_m0.len(), |idx| PrecompPolyQ64::from_poly(&ntt, &raw_m0[idx]))
+        } else {
+            raw_m0
+                .iter()
+                .map(|p| PrecompPolyQ64::from_poly(&ntt, p))
+                .collect()
+        };
+        let m0: Vec<Vec<PrecompPolyQ64>> = flat_m0
+            .chunks_exact(kappa * kappa)
+            .map(|c| c.to_vec())
+            .collect();
 
         Self {
             kappa,
@@ -344,6 +519,7 @@ impl Q64TreeAjtai {
             leaf_polys,
             ntt,
             leaf_a,
+            leaf_a_ext,
             m0,
         }
     }
@@ -360,6 +536,7 @@ impl Q64TreeAjtai {
             leaf_polys: self.leaf_polys,
             ntt: Arc::clone(&self.ntt),
             leaf_a: self.leaf_a.clone(),
+            leaf_a_ext: self.leaf_a_ext.clone(),
             m0: self.m0[..sub_depth].to_vec(),
         }
     }
@@ -367,6 +544,9 @@ impl Q64TreeAjtai {
     /// Apply `m0[lvl] * x (mod q)` on a `Q64SisNode`.
     pub fn apply_m0_node(&self, lvl: usize, x: &Q64SisNode) -> Q64SisNode {
         let kappa = self.kappa;
+        if x.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
+            return Q64SisNode::zero(kappa);
+        }
         let mat = &self.m0[lvl];
         let mut out = Q64SisNode::zero(kappa);
         // Pre-split `x` once into 32-bit limbs' NTTs so each input poly is NTT'd once instead of `kappa` times!
@@ -438,10 +618,10 @@ impl Q64TreeAjtai {
         let lp = self.leaf_polys;
         let kappa = self.kappa;
         debug_assert_eq!(leaf.len(), lp * R128_D);
-        // Fast zero-check + NTT of nonzero polynomials only
-        let mut active = [false; KR_TREE_LEAF_POLYS];
-        let mut x1 = [[0u64; R128_D]; KR_TREE_LEAF_POLYS];
-        let mut x2 = [[0u64; R128_D]; KR_TREE_LEAF_POLYS];
+        let mut a1 = vec![[0u64; R128_D]; kappa];
+        let mut a2 = vec![[0u64; R128_D]; kappa];
+        let mut x1 = [0u64; R128_D];
+        let mut x2 = [0u64; R128_D];
         let mut any = false;
         for j in 0..lp {
             let sl = &leaf[j * R128_D..(j + 1) * R128_D];
@@ -452,46 +632,80 @@ impl Q64TreeAjtai {
             if or_bits == 0 {
                 continue;
             }
-            active[j] = true;
             any = true;
             for i in 0..R128_D {
                 let v = sl[i];
-                x1[j][i] = gl_from_i64(v);
-                x2[j][i] = p2_from_i64(v);
+                x1[i] = gl_from_i64(v);
+                x2[i] = p2_from_i64(v);
             }
-            self.ntt.forward_p1(&mut x1[j]);
-            self.ntt.forward_p2(&mut x2[j]);
+            self.ntt.forward_p1(&mut x1);
+            self.ntt.forward_p2(&mut x2);
+            for k in 0..kappa {
+                let a = &self.leaf_a[k * lp + j];
+                #[cfg(target_arch = "x86_64")]
+                if talon_math::arch::avx512::has_avx512_q64() {
+                    unsafe {
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut a1[k], &a.p1, &x1);
+                        talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut a2[k], &a.p2, &x2);
+                    }
+                    continue;
+                }
+                for s in 0..R128_D {
+                    a1[k][s] = gl_add_nc(a1[k][s], gl_mul_nc(a.p1[s], x1[s]));
+                    a2[k][s] = p2_add_nc(a2[k][s], p2_mul_nc(a.p2[s], x2[s]));
+                }
+            }
         }
         if !any {
             return Q64SisNode::zero(kappa);
         }
         let mut out = Q64SisNode::zero(kappa);
         for k in 0..kappa {
-            let mut a1 = [0u64; R128_D];
-            let mut a2 = [0u64; R128_D];
-            let row_off = k * lp;
-            for j in 0..lp {
-                if !active[j] {
-                    continue;
-                }
-                let a = &self.leaf_a[row_off + j];
-                #[cfg(target_arch = "x86_64")]
-                if talon_math::arch::avx512::has_avx512_q64() {
-                    unsafe {
-                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut a1, &a.p1, &x1[j]);
-                        talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut a2, &a.p2, &x2[j]);
-                    }
-                    continue;
-                }
-                for s in 0..R128_D {
-                    a1[s] = gl_add_nc(a1[s], gl_mul_nc(a.p1[s], x1[j][s]));
-                    a2[s] = p2_add_nc(a2[s], p2_mul_nc(a.p2[s], x2[j][s]));
+            self.ntt.inverse_p1(&mut a1[k]);
+            self.ntt.inverse_p2(&mut a2[k]);
+            for i in 0..R128_D {
+                out.polys[k][i] = crt_p1_p2_to_q(a1[k][i], a2[k][i]);
+            }
+        }
+        out
+    }
+
+    /// Zero-NTT, zero-multiply sparse `{0, 1}` leaf commit directly in coefficient domain!
+    ///
+    /// Each `(poly_idx, off)` in `ops` represents a `+1` at coefficient `pos = 128 - off`
+    /// inside polynomial `poly_idx < leaf_polys` (`off in 1..=128`), bit-exact with `commit_leaf_i64`.
+    pub fn commit_leaf_one_hot_ops(&self, ops: &[(u16, u8)]) -> Q64SisNode {
+        let lp = self.leaf_polys;
+        let kappa = self.kappa;
+        if ops.is_empty() {
+            return Q64SisNode::zero(kappa);
+        }
+        let mut out = Q64SisNode::zero(kappa);
+        #[cfg(target_arch = "x86_64")]
+        if talon_math::arch::avx512::has_avx512_q64() {
+            for k in 0..kappa {
+                let row_table = &self.leaf_a_ext[k * lp..(k + 1) * lp];
+                unsafe {
+                    talon_math::arch::avx512::x86::q64_sparse_leaf_acc_avx512(
+                        row_table,
+                        ops,
+                        &mut out.polys[k],
+                    );
                 }
             }
-            self.ntt.inverse_p1(&mut a1);
-            self.ntt.inverse_p2(&mut a2);
+            return out;
+        }
+        for k in 0..kappa {
+            let row_table = &self.leaf_a_ext[k * lp..(k + 1) * lp];
+            let mut acc = [0u128; R128_D];
+            for &(poly_idx, off) in ops {
+                let src = &row_table[poly_idx as usize][off as usize..off as usize + R128_D];
+                for i in 0..R128_D {
+                    acc[i] += src[i] as u128;
+                }
+            }
             for i in 0..R128_D {
-                out.polys[k][i] = crt_p1_p2_to_q(a1[i], a2[i]);
+                out.polys[k][i] = q_reduce128(acc[i]);
             }
         }
         out
@@ -818,6 +1032,150 @@ impl Q64TreeAjtai {
         flat
     }
 
+    /// Fused Dual-NTT leaf contraction across all `kappa` rows:
+    /// computes `sum_{k=0}^{kappa-1} <aks[k] * eq_coeff mod (Y^128+1), cur[k]>`
+    /// as `<eq_coeff, sum_k aks[k]^adj * cur[k]>` with only 6 inverse NTT pairs total!
+    fn eval_leaf_ntt_dot(
+        &self,
+        aks: &[[Q64Ext; R128_D]],
+        cur: &[[Q64Ext; R128_D]],
+        eq_coeff: &[Q64Ext],
+    ) -> Q64Ext {
+        let mut c0_ll_1 = [0u64; R128_D];
+        let mut c0_ll_2 = [0u64; R128_D];
+        let mut c0_md_1 = [0u64; R128_D];
+        let mut c0_md_2 = [0u64; R128_D];
+        let mut c0_hh_1 = [0u64; R128_D];
+        let mut c0_hh_2 = [0u64; R128_D];
+        let mut c1_ll_1 = [0u64; R128_D];
+        let mut c1_ll_2 = [0u64; R128_D];
+        let mut c1_md_1 = [0u64; R128_D];
+        let mut c1_md_2 = [0u64; R128_D];
+        let mut c1_hh_1 = [0u64; R128_D];
+        let mut c1_hh_2 = [0u64; R128_D];
+
+        for k in 0..aks.len() {
+            let mut ak_adj = [Q64Ext::ZERO; R128_D];
+            ak_adj[0] = aks[k][0];
+            for t in 1..R128_D {
+                ak_adj[t] = aks[k][R128_D - t].neg();
+            }
+            let a = self.ntt_ext_poly(&ak_adj);
+            let b = self.ntt_ext_poly(&cur[k]);
+
+            for s in 0..R128_D {
+                // p1 (Goldilocks)
+                let (a0l, a0h, a1l, a1h) = (a[0][s], a[2][s], a[4][s], a[6][s]);
+                let (b0l, b0h, b1l, b1h) = (b[0][s], b[2][s], b[4][s], b[6][s]);
+                let t_ll = gl_mul_nc(a1l, b1l);
+                c0_ll_1[s] = gl_add_nc(
+                    c0_ll_1[s],
+                    gl_add_nc(gl_mul_nc(a0l, b0l), gl_add_nc(t_ll, t_ll)),
+                );
+                let t_md = gl_add_nc(gl_mul_nc(a1l, b1h), gl_mul_nc(a1h, b1l));
+                c0_md_1[s] = gl_add_nc(
+                    c0_md_1[s],
+                    gl_add_nc(
+                        gl_add_nc(gl_mul_nc(a0l, b0h), gl_mul_nc(a0h, b0l)),
+                        gl_add_nc(t_md, t_md),
+                    ),
+                );
+                let t_hh = gl_mul_nc(a1h, b1h);
+                c0_hh_1[s] = gl_add_nc(
+                    c0_hh_1[s],
+                    gl_add_nc(gl_mul_nc(a0h, b0h), gl_add_nc(t_hh, t_hh)),
+                );
+                c1_ll_1[s] = gl_add_nc(
+                    c1_ll_1[s],
+                    gl_add_nc(gl_mul_nc(a0l, b1l), gl_mul_nc(a1l, b0l)),
+                );
+                c1_md_1[s] = gl_add_nc(
+                    c1_md_1[s],
+                    gl_add_nc(
+                        gl_add_nc(gl_mul_nc(a0l, b1h), gl_mul_nc(a0h, b1l)),
+                        gl_add_nc(gl_mul_nc(a1l, b0h), gl_mul_nc(a1h, b0l)),
+                    ),
+                );
+                c1_hh_1[s] = gl_add_nc(
+                    c1_hh_1[s],
+                    gl_add_nc(gl_mul_nc(a0h, b1h), gl_mul_nc(a1h, b0h)),
+                );
+
+                // p2 (Solinas-2)
+                let (a0l, a0h, a1l, a1h) = (a[1][s], a[3][s], a[5][s], a[7][s]);
+                let (b0l, b0h, b1l, b1h) = (b[1][s], b[3][s], b[5][s], b[7][s]);
+                let t_ll = p2_mul_nc(a1l, b1l);
+                c0_ll_2[s] = p2_add_nc(
+                    c0_ll_2[s],
+                    p2_add_nc(p2_mul_nc(a0l, b0l), p2_add_nc(t_ll, t_ll)),
+                );
+                let t_md = p2_add_nc(p2_mul_nc(a1l, b1h), p2_mul_nc(a1h, b1l));
+                c0_md_2[s] = p2_add_nc(
+                    c0_md_2[s],
+                    p2_add_nc(
+                        p2_add_nc(p2_mul_nc(a0l, b0h), p2_mul_nc(a0h, b0l)),
+                        p2_add_nc(t_md, t_md),
+                    ),
+                );
+                let t_hh = p2_mul_nc(a1h, b1h);
+                c0_hh_2[s] = p2_add_nc(
+                    c0_hh_2[s],
+                    p2_add_nc(p2_mul_nc(a0h, b0h), p2_add_nc(t_hh, t_hh)),
+                );
+                c1_ll_2[s] = p2_add_nc(
+                    c1_ll_2[s],
+                    p2_add_nc(p2_mul_nc(a0l, b1l), p2_mul_nc(a1l, b0l)),
+                );
+                c1_md_2[s] = p2_add_nc(
+                    c1_md_2[s],
+                    p2_add_nc(
+                        p2_add_nc(p2_mul_nc(a0l, b1h), p2_mul_nc(a0h, b1l)),
+                        p2_add_nc(p2_mul_nc(a1l, b0h), p2_mul_nc(a1h, b0l)),
+                    ),
+                );
+                c1_hh_2[s] = p2_add_nc(
+                    c1_hh_2[s],
+                    p2_add_nc(p2_mul_nc(a0h, b1h), p2_mul_nc(a1h, b0h)),
+                );
+            }
+        }
+
+        self.ntt.inverse_p1(&mut c0_ll_1);
+        self.ntt.inverse_p2(&mut c0_ll_2);
+        self.ntt.inverse_p1(&mut c0_md_1);
+        self.ntt.inverse_p2(&mut c0_md_2);
+        self.ntt.inverse_p1(&mut c0_hh_1);
+        self.ntt.inverse_p2(&mut c0_hh_2);
+        self.ntt.inverse_p1(&mut c1_ll_1);
+        self.ntt.inverse_p2(&mut c1_ll_2);
+        self.ntt.inverse_p1(&mut c1_md_1);
+        self.ntt.inverse_p2(&mut c1_md_2);
+        self.ntt.inverse_p1(&mut c1_hh_1);
+        self.ntt.inverse_p2(&mut c1_hh_2);
+
+        let shift32 = 1u64 << 32;
+        let shift64 = 59u64; // 2^64 == 59 (mod q)
+        let mut acc = Q64ExtAcc::ZERO;
+        for i in 0..R128_D {
+            let c0 = q_add(
+                q_add(
+                    crt_p1_p2_to_q(c0_ll_1[i], c0_ll_2[i]),
+                    q_mul(crt_p1_p2_to_q(c0_md_1[i], c0_md_2[i]), shift32),
+                ),
+                q_mul(crt_p1_p2_to_q(c0_hh_1[i], c0_hh_2[i]), shift64),
+            );
+            let c1 = q_add(
+                q_add(
+                    crt_p1_p2_to_q(c1_ll_1[i], c1_ll_2[i]),
+                    q_mul(crt_p1_p2_to_q(c1_md_1[i], c1_md_2[i]), shift32),
+                ),
+                q_mul(crt_p1_p2_to_q(c1_hh_1[i], c1_hh_2[i]), shift64),
+            );
+            acc.add_mul(eq_coeff[i], Q64Ext { c0, c1 });
+        }
+        acc.finalize()
+    }
+
     /// **Lemma 2.5 Logarithmic Verifier MLE:** Evaluate `(A^T alpha)~(r)` in $O(\log N)$ ring ops!
     pub fn eval_transpose_at_q64(&self, alpha_flat: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
         let kappa = self.kappa;
@@ -843,45 +1201,47 @@ impl Q64TreeAjtai {
                 }
             }
         }
-        // Zero-NTT leaf contraction using exact adjoint `<eq_coeff, (sum_j ej * a[k][j]^adj) * cur[k]> == <A_k * eq_coeff, cur[k]>`!
         let eq_leaf = build_eq_table_q64_lsb(r_leaf);
         let eq_coeff = build_eq_table_q64_lsb(r_coeff);
-        let mut final_acc = Q64ExtAcc::ZERO;
-        for k in 0..kappa {
-            let mut a_comb = [Q64ExtAcc::ZERO; R128_D];
-            let row_off = k * self.leaf_polys;
-            for j in 0..self.leaf_polys {
-                let ej = eq_leaf[j];
-                let raw = &self.leaf_a[row_off + j].raw_q;
-                for i in 0..R128_D {
-                    a_comb[i].add_scaled_u64(ej, raw[i]);
-                }
-            }
+        let comb_row = |k: usize| -> [Q64Ext; R128_D] {
             let mut ak = [Q64Ext::ZERO; R128_D];
-            for i in 0..R128_D {
-                ak[i] = a_comb[i].finalize();
-            }
-            // Negacyclic product `ak * eq_coeff mod (Y^128 + 1)` dotted against `cur[k]`!
-            let mut conv = [Q64ExtAcc::ZERO; R128_D];
-            for shift in 0..R128_D {
-                let av = ak[shift];
-                if av.is_zero() {
-                    continue;
+            let row_off = k * self.leaf_polys;
+            #[cfg(target_arch = "x86_64")]
+            let done_avx = if talon_math::arch::avx512::has_avx512_q64() {
+                unsafe {
+                    talon_math::arch::avx512::x86::q64_leaf_comb_avx512(
+                        &self.leaf_a_ext[row_off..row_off + self.leaf_polys],
+                        &eq_leaf,
+                        &mut ak,
+                    );
                 }
-                let split = R128_D - shift;
-                for c in 0..split {
-                    conv[c + shift].add_mul(av, eq_coeff[c]);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done_avx = false;
+            if !done_avx {
+                let mut a_comb = [Q64ExtAcc::ZERO; R128_D];
+                for j in 0..self.leaf_polys {
+                    let ej = eq_leaf[j];
+                    let raw = &self.leaf_a[row_off + j].raw_q;
+                    for i in 0..R128_D {
+                        a_comb[i].add_scaled_u64(ej, raw[i]);
+                    }
                 }
-                let neg_av = av.neg();
-                for c in split..R128_D {
-                    conv[c - split].add_mul(neg_av, eq_coeff[c]);
+                for i in 0..R128_D {
+                    ak[i] = a_comb[i].finalize();
                 }
             }
-            for i in 0..R128_D {
-                final_acc.add_mul(conv[i].finalize(), cur[k][i]);
-            }
-        }
-        final_acc.finalize()
+            ak
+        };
+        let aks: Vec<[Q64Ext; R128_D]> = if self.leaf_polys >= 512 {
+            par_map_range(kappa, comb_row)
+        } else {
+            (0..kappa).map(comb_row).collect()
+        };
+        self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
     }
 
     /// Split-root $O(\log N)$ verifier MLE for `[B_left^T alpha_left, B_right^T alpha_right]`!
@@ -926,41 +1286,45 @@ impl Q64TreeAjtai {
         }
         let eq_leaf = build_eq_table_q64_lsb(r_leaf);
         let eq_coeff = build_eq_table_q64_lsb(r_coeff);
-        let mut final_acc = Q64ExtAcc::ZERO;
-        for k in 0..kappa {
-            let mut a_comb = [Q64ExtAcc::ZERO; R128_D];
-            let row_off = k * self.leaf_polys;
-            for j in 0..self.leaf_polys {
-                let ej = eq_leaf[j];
-                let raw = &self.leaf_a[row_off + j].raw_q;
-                for i in 0..R128_D {
-                    a_comb[i].add_scaled_u64(ej, raw[i]);
-                }
-            }
+        let comb_row = |k: usize| -> [Q64Ext; R128_D] {
             let mut ak = [Q64Ext::ZERO; R128_D];
-            for i in 0..R128_D {
-                ak[i] = a_comb[i].finalize();
-            }
-            let mut conv = [Q64ExtAcc::ZERO; R128_D];
-            for shift in 0..R128_D {
-                let av = ak[shift];
-                if av.is_zero() {
-                    continue;
+            let row_off = k * self.leaf_polys;
+            #[cfg(target_arch = "x86_64")]
+            let done_avx = if talon_math::arch::avx512::has_avx512_q64() {
+                unsafe {
+                    talon_math::arch::avx512::x86::q64_leaf_comb_avx512(
+                        &self.leaf_a_ext[row_off..row_off + self.leaf_polys],
+                        &eq_leaf,
+                        &mut ak,
+                    );
                 }
-                let split = R128_D - shift;
-                for c in 0..split {
-                    conv[c + shift].add_mul(av, eq_coeff[c]);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done_avx = false;
+            if !done_avx {
+                let mut a_comb = [Q64ExtAcc::ZERO; R128_D];
+                for j in 0..self.leaf_polys {
+                    let ej = eq_leaf[j];
+                    let raw = &self.leaf_a[row_off + j].raw_q;
+                    for i in 0..R128_D {
+                        a_comb[i].add_scaled_u64(ej, raw[i]);
+                    }
                 }
-                let neg_av = av.neg();
-                for c in split..R128_D {
-                    conv[c - split].add_mul(neg_av, eq_coeff[c]);
+                for i in 0..R128_D {
+                    ak[i] = a_comb[i].finalize();
                 }
             }
-            for i in 0..R128_D {
-                final_acc.add_mul(conv[i].finalize(), cur[k][i]);
-            }
-        }
-        final_acc.finalize()
+            ak
+        };
+        let aks: Vec<[Q64Ext; R128_D]> = if self.leaf_polys >= 512 {
+            par_map_range(kappa, comb_row)
+        } else {
+            (0..kappa).map(comb_row).collect()
+        };
+        self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
     }
 }
 
@@ -1158,27 +1522,37 @@ impl KestrelParams {
             if layout.out_polys >= cur_polys {
                 break;
             }
-            let a_tree = Q64TreeAjtai::setup(
+            let a_max_leaf = if st_idx == 0 && stage1_ell_w == 1 {
+                512usize.min(layout.r_i)
+            } else {
+                128usize.min(layout.r_i)
+            };
+            let b_max_leaf = 128usize.min((layout.t_block.size / 2).max(1));
+            let a_tree = Q64TreeAjtai::setup_with_leaf_polys(
                 Arc::clone(&ntt),
                 seed,
                 0xA100_0000 + (st_idx as u64) * 3,
                 kappa,
                 layout.r_i,
+                a_max_leaf,
             );
-            let b_tree = Q64TreeAjtai::setup(
+            let b_tree = Q64TreeAjtai::setup_with_leaf_polys(
                 Arc::clone(&ntt),
                 seed,
                 0xA100_0000 + (st_idx as u64) * 3 + 1,
                 kappa,
                 layout.t_block.size,
+                b_max_leaf,
             );
             let b_tree_b = layout.tb_block.map(|tb| {
-                Q64TreeAjtai::setup(
+                let bb_max_leaf = 128usize.min((tb.size / 2).max(1));
+                Q64TreeAjtai::setup_with_leaf_polys(
                     Arc::clone(&ntt),
                     seed,
                     0xA100_0000 + (st_idx as u64) * 3 + 2,
                     kappa,
                     tb.size,
+                    bb_max_leaf,
                 )
             });
             cur_polys = layout.out_polys;
@@ -1195,12 +1569,13 @@ impl KestrelParams {
         // For `m_len >= 2^{18}` (2048p+), `stages` has >= 1 stage (`2^{24}` has 3 stages, `2^{26}` has 4 stages!).
 
         // Build 1-tier Tree-Ajtai tail reducing `cur_polys` -> `<= KR_TAIL_TARGET_LEAF_POLYS` via 4-way / 2-way folds.
-        let tail_tree = Q64TreeAjtai::setup(
+        let tail_tree = Q64TreeAjtai::setup_with_leaf_polys(
             Arc::clone(&ntt),
             seed,
             0x7A11_0000,
             kappa,
             cur_polys,
+            KR_TAIL_TARGET_LEAF_POLYS.min(cur_polys),
         );
         let mut arities = Vec::new();
         let mut rem = cur_polys;
@@ -1417,6 +1792,319 @@ impl KestrelProof {
 // 6. Core Helpers for 2-Tier Stage Commit, Fold, Bridge Sumcheck, and Tail
 // =============================================================================
 
+/// Compact streaming representation of `num_cols` one-hot binary polynomials of arity
+/// `log2(t_len) + log2(k_len)` (flat index `(c << (log_t + log_k)) | (t << log_k) | k`),
+/// implicitly zero-padded to `m_len >= num_cols * t_len * k_len`.
+///
+/// For each column `c in 0..num_cols` and cycle `t in 0..t_len`, `hot_indices[c][t]` holds
+/// the hot address `k < k_len`, or `u8::MAX` if that `(c, t)` row is all-zero.
+#[derive(Clone, Debug)]
+pub struct SparseOneHotWitness {
+    pub num_cols: usize,
+    pub t_len: usize,
+    pub k_len: usize,
+    pub hot_indices: Vec<Vec<u8>>,
+}
+
+impl SparseOneHotWitness {
+    /// Materialize the dense `i64` witness of length `m_len` (used only for small `m_len` or tests).
+    pub fn to_dense_i64(&self, m_len: usize) -> Vec<i64> {
+        let poly_len = self.t_len * self.k_len;
+        assert!(self.num_cols * poly_len <= m_len);
+        let mut w = vec![0i64; m_len];
+        for c in 0..self.num_cols {
+            let base = c * poly_len;
+            let row = &self.hot_indices[c];
+            for (t, &hk) in row.iter().enumerate() {
+                if hk != u8::MAX {
+                    w[base + t * self.k_len + (hk as usize)] = 1;
+                }
+            }
+        }
+        w
+    }
+}
+
+/// Commit a 2-tier Stage-0 `SparseOneHotWitness` directly in zero-NTT coefficient domain,
+/// bit-exact with `commit_2tier_stage(st, &witness.to_dense_i64(m_len))`.
+fn commit_2tier_stage_one_hot(
+    st: &KestrelStageParams,
+    witness: &SparseOneHotWitness,
+) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+    let lay = &st.layout;
+    let col_scalars = lay.r_i * R128_D;
+    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
+    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
+    let poly_scalars = witness.t_len * witness.k_len;
+    assert!(witness.t_len.is_power_of_two() && witness.k_len.is_power_of_two());
+    assert!(witness.k_len <= 256);
+    assert!(witness.num_cols * poly_scalars <= lay.in_polys * R128_D);
+    let log_t = witness.t_len.trailing_zeros() as usize;
+    let log_k = witness.k_len.trailing_zeros() as usize;
+    let log_poly = poly_scalars.trailing_zeros() as usize;
+    let t_mask = witness.t_len - 1;
+
+    let leaf_len = st.a_tree.leaf_polys * R128_D;
+    let n_leaves = st.a_tree.n_polys / st.a_tree.leaf_polys;
+    let kappa = st.a_tree.kappa;
+
+    let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
+        .div_euclid(col_scalars)
+        .min(lay.m_i);
+
+    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(active_m, |j| {
+        let start_idx = j * col_scalars;
+        let mut ops: Vec<(u16, u8)> = Vec::with_capacity((leaf_len >> log_k).max(1));
+        let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
+
+        for li in 0..n_leaves {
+            let leaf_start = start_idx + li * leaf_len;
+            let leaf_end = leaf_start + leaf_len;
+            if (leaf_start >> log_poly) >= witness.num_cols {
+                level.push(Q64SisNode::zero(kappa));
+                continue;
+            }
+            ops.clear();
+            let cyc_start = leaf_start >> log_k;
+            let cyc_end = (leaf_end - 1) >> log_k;
+            for cyc_abs in cyc_start..=cyc_end {
+                let c = cyc_abs >> log_t;
+                if c >= witness.num_cols {
+                    break;
+                }
+                let t = cyc_abs & t_mask;
+                let hk = witness.hot_indices[c][t];
+                if hk != u8::MAX {
+                    let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                    if pos_abs >= leaf_start && pos_abs < leaf_end {
+                        let local = pos_abs - leaf_start;
+                        let poly_idx = (local >> R128_LOG_D) as u16;
+                        let pos = local & (R128_D - 1);
+                        ops.push((poly_idx, (R128_D - pos) as u8));
+                    }
+                }
+            }
+            level.push(st.a_tree.commit_leaf_one_hot_ops(&ops));
+        }
+        for lvl in 0..st.a_tree.depth {
+            let half = level.len() / 2;
+            let mut next = Vec::with_capacity(half);
+            for i in 0..half {
+                next.push(st.a_tree.combine_nodes(lvl, &level[2 * i], &level[2 * i + 1]));
+            }
+            level = next;
+        }
+        let node = level.into_iter().next().unwrap();
+
+        let mut da = vec![0i64; col_ta_scalars];
+        for k in 0..lay.kappa_a {
+            for coeff in 0..R128_D {
+                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                for l in 0..KR_ELL_G {
+                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
+                }
+            }
+        }
+        let mut db = vec![0i64; col_tb_scalars];
+        for kb in 0..lay.kappa_b {
+            let k = lay.kappa_a + kb;
+            for coeff in 0..R128_D {
+                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                for l in 0..KR_ELL_G {
+                    db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
+                }
+            }
+        }
+        (da, db)
+    });
+
+    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
+    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
+    for (j, (da, db)) in col_pairs.into_iter().enumerate() {
+        t_hat_a[j * col_ta_scalars..(j + 1) * col_ta_scalars].copy_from_slice(&da);
+        if col_tb_scalars > 0 {
+            t_hat_b[j * col_tb_scalars..(j + 1) * col_tb_scalars].copy_from_slice(&db);
+        }
+    }
+    debug_assert_eq!(t_hat_a.len(), lay.t_block.size * R128_D);
+
+    let mut u = st.b_tree.commit_i64(&t_hat_a);
+    if let Some(bb) = &st.b_tree_b {
+        u = u.add(&bb.commit_i64(&t_hat_b));
+    }
+    (u, t_hat_a, t_hat_b)
+}
+
+/// Sparse one-hot Stage-0 evaluation `Z_{0,j}(Y)`, bit-exact with `compute_stage_zs`.
+fn compute_stage_zs_one_hot(
+    witness: &SparseOneHotWitness,
+    r_i: usize,
+    m_i: usize,
+    r_poly: &[Q64Ext],
+) -> Vec<[Q64Ext; R128_D]> {
+    let eq_poly = build_eq_table_q64_lsb(r_poly);
+    debug_assert_eq!(eq_poly.len(), r_i);
+    let col_scalars = r_i * R128_D;
+    let poly_scalars = witness.t_len * witness.k_len;
+    let log_t = witness.t_len.trailing_zeros() as usize;
+    let log_k = witness.k_len.trailing_zeros() as usize;
+    let t_mask = witness.t_len - 1;
+    let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
+        .div_euclid(col_scalars)
+        .min(m_i);
+
+    let mut out = par_map_range(active_m, |j| {
+        let start_idx = j * col_scalars;
+        let end_idx = start_idx + col_scalars;
+        let mut acc = [Q64ExtAcc::ZERO; R128_D];
+        let cyc_start = start_idx >> log_k;
+        let cyc_end = (end_idx - 1) >> log_k;
+        for cyc_abs in cyc_start..=cyc_end {
+            let c = cyc_abs >> log_t;
+            if c >= witness.num_cols {
+                break;
+            }
+            let t = cyc_abs & t_mask;
+            let hk = witness.hot_indices[c][t];
+            if hk != u8::MAX {
+                let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                if pos_abs >= start_idx && pos_abs < end_idx {
+                    let local = pos_abs - start_idx;
+                    let rho = local >> R128_LOG_D;
+                    let coeff = local & (R128_D - 1);
+                    acc[coeff].add_assign(eq_poly[rho]);
+                }
+            }
+        }
+        let mut res = [Q64Ext::ZERO; R128_D];
+        for k in 0..R128_D {
+            res[k] = acc[k].finalize();
+        }
+        res
+    });
+    out.resize(m_i, [Q64Ext::ZERO; R128_D]);
+    out
+}
+
+/// Sparse one-hot Stage-0 folding `w_0 = sum_j c_j * W_{0,:,j}` and base-2^8 decomposition,
+/// using row-tiled sequential reads and AVX-512 `i32` register-resident folding,
+/// bit-exact with `fold_and_decompose_w`.
+fn fold_and_decompose_w_one_hot(
+    witness: &SparseOneHotWitness,
+    r_i: usize,
+    m_i: usize,
+    cs: &[Challenge128],
+    ell_w: usize,
+    ell_w_pad: usize,
+) -> Vec<i64> {
+    let col_scalars = r_i * R128_D;
+    let poly_scalars = witness.t_len * witness.k_len;
+    let log_t = witness.t_len.trailing_zeros() as usize;
+    let log_k = witness.k_len.trailing_zeros() as usize;
+    let t_mask = witness.t_len - 1;
+    let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
+        .div_euclid(col_scalars)
+        .min(m_i);
+
+    // Prebuild doubled `[-c_j || +c_j]` `i32` tables (`active_m * 1 KiB`, L2-resident!)
+    let mut cs_ext = vec![[0i32; 2 * R128_D]; active_m];
+    for j in 0..active_m {
+        let cj = &cs[j];
+        for t in 0..32 {
+            let idx = cj.nz_idx[t] as usize;
+            let sgn = cj.nz_sgn[t] as i32;
+            cs_ext[j][idx] = -sgn;
+            cs_ext[j][R128_D + idx] = sgn;
+        }
+    }
+
+    // Tile rows in blocks of `TILE = 64` so each column read streams 512 contiguous bytes from `hot_indices`!
+    const TILE: usize = 64;
+    let tile_rows = TILE.min(r_i);
+    let n_tiles = r_i / tile_rows;
+    let tile_results: Vec<Vec<[i64; R128_D]>> = par_map_range(n_tiles, |ti| {
+        let rho_base = ti * tile_rows;
+        let tile_off = rho_base * R128_D;
+        let tile_scalars = tile_rows * R128_D;
+        let mut ops_per_row: Vec<Vec<(u16, u8)>> = (0..tile_rows)
+            .map(|_| Vec::with_capacity(active_m * (R128_D >> log_k).max(1) / 2))
+            .collect();
+
+        for j in 0..active_m {
+            let block_start = j * col_scalars + tile_off;
+            let block_end = block_start + tile_scalars;
+            let cyc_start = block_start >> log_k;
+            let cyc_end = (block_end - 1) >> log_k;
+            for cyc_abs in cyc_start..=cyc_end {
+                let c = cyc_abs >> log_t;
+                if c >= witness.num_cols {
+                    break;
+                }
+                let t = cyc_abs & t_mask;
+                let hk = witness.hot_indices[c][t];
+                if hk != u8::MAX {
+                    let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                    if pos_abs >= block_start && pos_abs < block_end {
+                        let local = pos_abs - block_start;
+                        let local_rho = local >> R128_LOG_D;
+                        let pos = local & (R128_D - 1);
+                        ops_per_row[local_rho].push((j as u16, (R128_D - pos) as u8));
+                    }
+                }
+            }
+        }
+
+        let mut rows = vec![[0i64; R128_D]; tile_rows];
+        for r in 0..tile_rows {
+            let ops = &ops_per_row[r];
+            if ops.is_empty() {
+                continue;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if talon_math::arch::avx512::has_avx512_q64() {
+                unsafe {
+                    talon_math::arch::avx512::x86::fold_one_hot_i32_avx512(
+                        &cs_ext,
+                        ops,
+                        &mut rows[r],
+                    );
+                }
+                continue;
+            }
+            for &(col_j, off) in ops {
+                let src = &cs_ext[col_j as usize][off as usize..off as usize + R128_D];
+                for i in 0..R128_D {
+                    rows[r][i] += src[i] as i64;
+                }
+            }
+        }
+        rows
+    });
+
+    let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
+    if ell_w == 1 {
+        par_for_chunks_mut(&mut w_hat[..r_i * R128_D], tile_rows * R128_D, |ti, dst| {
+            for (r, row) in tile_results[ti].iter().enumerate() {
+                dst[r * R128_D..(r + 1) * R128_D].copy_from_slice(row);
+            }
+        });
+    } else {
+        let mut digits = [0i64; 8];
+        for (ti, tile) in tile_results.iter().enumerate() {
+            for (r, row) in tile.iter().enumerate() {
+                let rho = ti * tile_rows + r;
+                for coeff in 0..R128_D {
+                    decompose_i64_b8(row[coeff], ell_w, &mut digits[..ell_w]);
+                    for l in 0..ell_w {
+                        w_hat[(l * r_i + rho) * R128_D + coeff] = digits[l];
+                    }
+                }
+            }
+        }
+    }
+    w_hat
+}
+
 /// Commit a 2-tier stage matrix `W_i` (`m_i` contiguous columns of `r_i * 128` scalars)
 /// returning `(u_i, T_hat_a, T_hat_b)` where `u_i = B_a(T_hat_a) + B_b(T_hat_b) (mod q)`.
 fn commit_2tier_stage(st: &KestrelStageParams, w: &[i64]) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
@@ -1597,9 +2285,9 @@ fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
     z_hat
 }
 
-/// Build the full Bridge `i` linear vector `L_i in F_{q^2}^{out_polys * 128}` on the prover side!
+/// Build the Stage `i` Bridge linear vector (Terms 1–4, excluding KN Term 5) over `F_{q^2}^{out_polys * 128}`.
 #[allow(clippy::too_many_arguments)]
-fn build_bridge_linear_vec(
+fn build_bridge_linear_vec_core(
     st: &KestrelStageParams,
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
@@ -1607,8 +2295,6 @@ fn build_bridge_linear_vec(
     alpha_b_right: Option<&[Q64Ext]>,
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    kn: &KnProjection,
-    eta_next: &[Q64Ext],
     gamma: Q64Ext,
 ) -> Vec<Q64Ext> {
     let lay = &st.layout;
@@ -1618,7 +2304,6 @@ fn build_bridge_linear_vec(
     let g1 = gamma;
     let g2 = g1.mul(gamma);
     let g3 = g2.mul(gamma);
-    let g4 = g3.mul(gamma);
 
     let log_r = lay.r_i.trailing_zeros() as usize;
     let r_coeff = &r_cur[..R128_LOG_D];
@@ -1725,15 +2410,43 @@ fn build_bridge_linear_vec(
         }
     });
 
-    // ---- 4. Term 5: `g4 * Pi_{i+1}^T eta_{i+1}` across active prefix ----
-    kn.add_scaled_transpose_into(&mut l_vec, eta_next, g4);
-
     l_vec
 }
 
-/// Verifier-side $O(\log N)$ + KN evaluation of `L_i~(r_next)` for Bridge `i` sumcheck!
+/// Build the full Bridge `i` linear vector `L_i in F_{q^2}^{out_polys * 128}` on the prover side!
 #[allow(clippy::too_many_arguments)]
-fn eval_bridge_linear_at(
+fn build_bridge_linear_vec(
+    st: &KestrelStageParams,
+    cs: &[Challenge128],
+    r_cur: &[Q64Ext],
+    alpha_b: &[Q64Ext],
+    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_a: &[Q64Ext],
+    alpha_z: &[Q64Ext],
+    kn: &KnProjection,
+    eta_next: &[Q64Ext],
+    gamma: Q64Ext,
+) -> Vec<Q64Ext> {
+    let mut l_vec = build_bridge_linear_vec_core(
+        st,
+        cs,
+        r_cur,
+        alpha_b,
+        alpha_b_right,
+        alpha_a,
+        alpha_z,
+        gamma,
+    );
+    let g2 = gamma.mul(gamma);
+    let g4 = g2.mul(g2);
+    // ---- 4. Term 5: `g4 * Pi_{i+1}^T eta_{i+1}` across active prefix ----
+    kn.add_scaled_transpose_into(&mut l_vec, eta_next, g4);
+    l_vec
+}
+
+/// Verifier-side $O(\log N)$ evaluation of Bridge `i` Terms 1–4 (excluding KN Term 5).
+#[allow(clippy::too_many_arguments)]
+fn eval_bridge_linear_at_core(
     st: &KestrelStageParams,
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
@@ -1742,19 +2455,17 @@ fn eval_bridge_linear_at(
     alpha_b_right: Option<&[Q64Ext]>,
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    kn: &KnProjection,
-    eta_next: &[Q64Ext],
     gamma: Q64Ext,
 ) -> Q64Ext {
     let lay = &st.layout;
     let g1 = gamma;
     let g2 = g1.mul(gamma);
     let g3 = g2.mul(gamma);
-    let g4 = g3.mul(gamma);
 
     let r_next_coeff = &r_next[..R128_LOG_D];
     let r_next_poly = &r_next[R128_LOG_D..];
     let eq_next_coeff = build_eq_table_q64_lsb(r_next_coeff);
+    let (eq_nc_c0, eq_nc_c1) = build_doubled_q64ext(&eq_next_coeff);
 
     let log_r = lay.r_i.trailing_zeros() as usize;
     let log_m = lay.m_i.trailing_zeros() as usize;
@@ -1762,40 +2473,9 @@ fn eval_bridge_linear_at(
     let r_cur_poly = &r_cur[R128_LOG_D..R128_LOG_D + log_r];
     let r_cur_col = &r_cur[R128_LOG_D + log_r..];
 
-    let mut total = Q64Ext::ZERO;
-
-    // ---- 1. `w_block` contribution ----
-    {
-        let b = lay.w_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.w_block.offset >> b);
-        let r_rho = &r_next_poly[..log_r];
-        let r_limb = &r_next_poly[log_r..b];
-        let limb_w = eval_gadget_weight_q64(r_limb, lay.ell_w);
-
-        // Term 2: `A_i^T alpha_a` at `(r_next_coeff, r_rho)`
-        let mut r_a = Vec::with_capacity(R128_LOG_D + log_r);
-        r_a.extend_from_slice(r_next_coeff);
-        r_a.extend_from_slice(r_rho);
-        let a_eval = st.a_tree.eval_transpose_at_q64(alpha_a, &r_a);
-
-        // Term 3: `eq(r_cur_poly, r_rho) * <eq(r_next_coeff), alpha_z>`
-        let eq_rho = eval_eq_q64_lsb(r_cur_poly, r_rho);
-        let mut az_dot = Q64ExtAcc::ZERO;
-        for i in 0..R128_D {
-            az_dot.add_mul(eq_next_coeff[i], alpha_z[i]);
-        }
-        let z_eval = eq_rho.mul(az_dot.finalize());
-
-        let w_contrib = blk_eq
-            .mul(limb_w)
-            .mul(g1.mul(a_eval).add(g2.mul(z_eval)));
-        total = total.add(w_contrib);
-    }
-
-    // Helper: compute `sum_{j=0}^{m_i-1} eq(r_j, j) * c_{i,j}` as a dense `[Q64Ext; 128]` polynomial!
+    // Helper: compute `<c_comb * eq(r_next_coeff), target>` using AVX-512 negacyclic conv-dot!
     let eval_combined_c_adj = |r_j: &[Q64Ext], target: &[Q64Ext]| -> Q64Ext {
         let eq_j = build_eq_table_q64_lsb(r_j);
-        // Combine `c_comb[idx] = sum_{j, t: nz_idx[j][t]==idx} sgn * eq_j[j]` in `32 * m_i` pure adds!
         let mut c_comb = [Q64Ext::ZERO; R128_D];
         for j in 0..lay.m_i {
             let ej = eq_j[j];
@@ -1809,33 +2489,36 @@ fn eval_bridge_linear_at(
                 }
             }
         }
-        // Compute `<eq(r_next_coeff), c_comb^adj * target>` = `<c_comb * eq(r_next_coeff), target>`!
-        // Negacyclic convolution of `c_comb` and `eq_next_coeff` against `target` in `O(128^2)` (or direct):
-        // Wait: `c_comb` has 128 entries, `target` has 128 entries -> let's compute `(c_comb * eq_next_coeff)`!
-        let mut conv = [Q64ExtAcc::ZERO; R128_D];
-        for shift in 0..R128_D {
-            let cs_v = c_comb[shift];
-            if cs_v.is_zero() {
-                continue;
-            }
-            let split = R128_D - shift;
-            for k in 0..split {
-                conv[k + shift].add_mul(cs_v, eq_next_coeff[k]);
-            }
-            let neg_cs = cs_v.neg();
-            for k in split..R128_D {
-                conv[k - split].add_mul(neg_cs, eq_next_coeff[k]);
-            }
-        }
-        let mut acc = Q64ExtAcc::ZERO;
-        for i in 0..R128_D {
-            acc.add_mul(conv[i].finalize(), target[i]);
-        }
-        acc.finalize()
+        let target_arr: &[Q64Ext; R128_D] = target.try_into().unwrap();
+        negacyclic_conv_dot_q64ext(&c_comb, &eq_next_coeff, &eq_nc_c0, &eq_nc_c1, target_arr)
     };
 
-    // ---- 2a. `t_block` contribution (`k = 0..kappa_a`) ----
-    {
+    // Run independent `w_block` (`a_tree`), `t_block` (`b_tree`), and `tb_block + z_block` in parallel!
+    let eval_w_block = || -> Q64Ext {
+        let b = lay.w_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.w_block.offset >> b);
+        let r_rho = &r_next_poly[..log_r];
+        let r_limb = &r_next_poly[log_r..b];
+        let limb_w = eval_gadget_weight_q64(r_limb, lay.ell_w);
+
+        let mut r_a = Vec::with_capacity(R128_LOG_D + log_r);
+        r_a.extend_from_slice(r_next_coeff);
+        r_a.extend_from_slice(r_rho);
+        let a_eval = st.a_tree.eval_transpose_at_q64(alpha_a, &r_a);
+
+        let eq_rho = eval_eq_q64_lsb(r_cur_poly, r_rho);
+        let mut az_dot = Q64ExtAcc::ZERO;
+        for i in 0..R128_D {
+            az_dot.add_mul(eq_next_coeff[i], alpha_z[i]);
+        }
+        let z_eval = eq_rho.mul(az_dot.finalize());
+
+        blk_eq
+            .mul(limb_w)
+            .mul(g1.mul(a_eval).add(g2.mul(z_eval)))
+    };
+
+    let eval_t_block = || -> Q64Ext {
         let b = lay.t_block.log_size;
         let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
         let r_l = &r_next_poly[..KR_LOG_ELL_G];
@@ -1863,74 +2546,106 @@ fn eval_bridge_linear_at(
         let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
         let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
 
-        let t_contrib = blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)));
-        total = total.add(t_contrib);
-    }
+        blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
+    };
 
-    // ---- 2b. Optional `tb_block` contribution (`k = kappa_a..kappa`) ----
-    if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
-        let b = tb.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
-        let r_l = &r_next_poly[..KR_LOG_ELL_G];
-        let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
-        let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
-        let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
-        debug_assert_eq!(r_j.len(), log_m);
+    let eval_tb_and_z = || -> Q64Ext {
+        let mut sub_tot = Q64Ext::ZERO;
+        if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
+            let b = tb.log_size;
+            let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
+            let r_l = &r_next_poly[..KR_LOG_ELL_G];
+            let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
+            let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
+            let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
+            debug_assert_eq!(r_j.len(), log_m);
 
-        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
-        r_b.extend_from_slice(r_next_coeff);
-        r_b.extend_from_slice(&r_next_poly[..b]);
-        let b_eval = match alpha_b_right {
-            Some(abr) => bb.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
-            None => bb.eval_transpose_at_q64(alpha_b, &r_b),
-        };
+            let mut r_b = Vec::with_capacity(R128_LOG_D + b);
+            r_b.extend_from_slice(r_next_coeff);
+            r_b.extend_from_slice(&r_next_poly[..b]);
+            let b_eval = match alpha_b_right {
+                Some(abr) => bb.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
+                None => bb.eval_transpose_at_q64(alpha_b, &r_b),
+            };
 
-        let eq_k = build_eq_table_q64_lsb(r_k);
-        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
-        for kb in 0..lay.kappa_b {
-            let k = lay.kappa_a + kb;
-            let ek = eq_k[kb];
-            for i in 0..R128_D {
-                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
+            let eq_k = build_eq_table_q64_lsb(r_k);
+            let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
+            for kb in 0..lay.kappa_b {
+                let k = lay.kappa_a + kb;
+                let ek = eq_k[kb];
+                for i in 0..R128_D {
+                    alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
+                }
             }
+            let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
+            let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+
+            sub_tot = sub_tot.add(blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval))));
         }
-        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
 
-        let tb_contrib = blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)));
-        total = total.add(tb_contrib);
-    }
+        {
+            let b = lay.z_block.log_size;
+            let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
+            let r_l = &r_next_poly[..KR_LOG_ELL_G];
+            let r_s = r_next_poly[KR_LOG_ELL_G];
+            let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
+            debug_assert_eq!(r_j.len(), log_m);
 
-    // ---- 3. `z_block` contribution ----
-    {
-        let b = lay.z_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
-        let r_l = &r_next_poly[..KR_LOG_ELL_G];
-        let r_s = r_next_poly[KR_LOG_ELL_G];
-        let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
-        debug_assert_eq!(r_j.len(), log_m);
+            let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+            let u_ext = Q64Ext { c0: 0, c1: 1 };
+            let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
 
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-        let u_ext = Q64Ext { c0: 0, c1: 1 };
-        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
+            let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
+            let t4_eval =
+                eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
 
-        // Term 3: `-g2 * <c_comb * eq_next_coeff, alpha_z>`
-        let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
-        // Term 4: `g3 * eq(r_cur_col, r_j) * eq(r_cur_coeff, r_next_coeff)`
-        let t4_eval = eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
+            let z_contrib = blk_eq
+                .mul(gad_l)
+                .mul(s_weight)
+                .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval)));
+            sub_tot = sub_tot.add(z_contrib);
+        }
+        sub_tot
+    };
 
-        let z_contrib = blk_eq
-            .mul(gad_l)
-            .mul(s_weight)
-            .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval)));
-        total = total.add(z_contrib);
-    }
+    let (w_c, (t_c, tbz_c)) = par_join(eval_w_block, || par_join(eval_t_block, eval_tb_and_z));
+    w_c.add(t_c).add(tbz_c)
+}
 
-    // ---- 4. Term 5: `g4 * (Pi_{i+1}^T eta_{i+1})~(r_next)` ----
-    let kn_eval = kn.eval_transpose_at_q64(eta_next, r_next);
-    total = total.add(g4.mul(kn_eval));
-
-    total
+/// Verifier-side $O(\log N)$ + KN evaluation of `L_i~(r_next)` for Bridge `i` sumcheck!
+#[allow(clippy::too_many_arguments)]
+fn eval_bridge_linear_at(
+    st: &KestrelStageParams,
+    cs: &[Challenge128],
+    r_cur: &[Q64Ext],
+    r_next: &[Q64Ext],
+    alpha_b: &[Q64Ext],
+    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_a: &[Q64Ext],
+    alpha_z: &[Q64Ext],
+    kn: &KnProjection,
+    eta_next: &[Q64Ext],
+    gamma: Q64Ext,
+) -> Q64Ext {
+    let (core, kn_eval) = par_join(
+        || {
+            eval_bridge_linear_at_core(
+                st,
+                cs,
+                r_cur,
+                r_next,
+                alpha_b,
+                alpha_b_right,
+                alpha_a,
+                alpha_z,
+                gamma,
+            )
+        },
+        || kn.eval_transpose_at_q64(eta_next, r_next),
+    );
+    let g2 = gamma.mul(gamma);
+    let g4 = g2.mul(g2);
+    core.add(g4.mul(kn_eval))
 }
 
 /// Derive the last chunk node `u_{k-1}` from parent `u_cur` and `u_0..u_{k-2}` in a `k`-way (`k in {2, 4}`) Tree-Ajtai fold!
@@ -2036,6 +2751,49 @@ pub fn commit_half_inner(params: &KestrelParams, w_half: &[i64]) -> KestrelHalfS
     }
 }
 
+/// Commit to a streaming `SparseOneHotWitness` under `params` without materializing a dense `i64` vector.
+pub fn commit_one_hot_inner(
+    params: &KestrelParams,
+    witness: &SparseOneHotWitness,
+) -> KestrelCommitState {
+    if let Some(st0) = params.stages.first() {
+        let (root, stage0_t_hat_a, stage0_t_hat_b) = commit_2tier_stage_one_hot(st0, witness);
+        KestrelCommitState {
+            commitment: KestrelCommitment { root },
+            stage0_t_hat_a,
+            stage0_t_hat_b,
+        }
+    } else {
+        let w = witness.to_dense_i64(params.m_len);
+        commit_inner(params, &w)
+    }
+}
+
+/// Open a `SparseOneHotWitness` at `r_query` with optional external Fiat-Shamir bridge seed,
+/// streaming Stage 0 directly from the sparse one-hot indices.
+pub fn open_one_hot_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    witness: &SparseOneHotWitness,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let w = witness.to_dense_i64(params.m_len);
+        return open_inner_impl(params, state, None, Stage0Source::Dense(&w), r_query, claim, extra_seed);
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::OneHot(witness),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
 /// Open `w~(r_query) = claim` for a Split-Root commitment `(left_state, right_state)` where
 /// `left_state` independently binds `w[0..m_len/2]` and `right_state` independently binds `w[m_len/2..m_len]`.
 pub fn open_split_inner(
@@ -2059,7 +2817,15 @@ pub fn open_split_inner(
         stage0_t_hat_a: t_a,
         stage0_t_hat_b: t_b,
     };
-    open_inner_impl(params, &combined_state, Some(&right.root), w, r_query, claim)
+    open_inner_impl(
+        params,
+        &combined_state,
+        Some(&right.root),
+        Stage0Source::Dense(w),
+        r_query,
+        claim,
+        None,
+    )
 }
 
 /// Open `w~(r_query) = claim` (LSB-first `r_query in F_{q^2}^{mu}`) using Multi-Stage KN-Reset $\Kestrel$.
@@ -2070,21 +2836,52 @@ pub fn open_inner(
     r_query: &[Q64Ext],
     claim: Q64Ext,
 ) -> KestrelProof {
-    open_inner_impl(params, state, None, w, r_query, claim)
+    open_inner_impl(params, state, None, Stage0Source::Dense(w), r_query, claim, None)
+}
+
+/// Open `w~(r_query) = claim` with an external 32-byte Fiat-Shamir bridge seed absorbed into the transcript.
+pub fn open_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w: &[i64],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: &[u8; 32],
+) -> KestrelProof {
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::Dense(w),
+        r_query,
+        claim,
+        Some(extra_seed),
+    )
+}
+
+enum Stage0Source<'a> {
+    Dense(&'a [i64]),
+    OneHot(&'a SparseOneHotWitness),
 }
 
 fn open_inner_impl(
     params: &KestrelParams,
     state: &KestrelCommitState,
     split_right_root: Option<&Q64SisNode>,
-    w: &[i64],
+    source: Stage0Source<'_>,
     r_query: &[Q64Ext],
     claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
 ) -> KestrelProof {
-    assert_eq!(w.len(), params.m_len);
+    if let Stage0Source::Dense(w) = source {
+        assert_eq!(w.len(), params.m_len);
+    }
     assert_eq!(r_query.len(), params.mu);
 
     let mut tr = Transcript::new(b"kestrel_reset_q64_v1");
+    if let Some(seed) = extra_seed {
+        tr.absorb_bytes(b"ext_seed", seed);
+    }
     state.commitment.root.absorb_into(b"u1", &mut tr);
     if let Some(ur) = split_right_root {
         ur.absorb_into(b"u1_right", &mut tr);
@@ -2099,6 +2896,10 @@ fn open_inner_impl(
 
     // Optional Stage-1 Deferred KN (`Pi_reset^{(1)}`)
     let (stage1_y, stage1_sc) = if let Some(_beta1) = params.stage1_kn_beta {
+        let w = match source {
+            Stage0Source::Dense(w) => w,
+            Stage0Source::OneHot(_) => unreachable!("stage1_kn_beta falls back to dense"),
+        };
         let kn1 = KnProjection::sample(&mut tr, b"kn1_pi", params.m_len, params.m_len);
         let y1 = kn1.apply_i64(w);
         absorb_kn_y(b"kn1_y", &y1, &mut tr);
@@ -2115,27 +2916,30 @@ fn open_inner_impl(
         (None, None)
     };
 
-    // Run all 2-tier Kestrel stages (`i = 0 .. stages.len()`)
     let mut cur_w_owned: Option<Vec<i64>> = None;
     let mut cur_t_hat_a = state.stage0_t_hat_a.clone();
     let mut cur_t_hat_b = state.stage0_t_hat_b.clone();
     let mut stage_proofs = Vec::with_capacity(params.stages.len());
 
-    for (st_idx, st) in params.stages.iter().enumerate() {
-        let cur_w: &[i64] = match &cur_w_owned {
-            Some(v) => v.as_slice(),
-            None => w,
-        };
-        let lay = &st.layout;
+    if let Some(st0) = params.stages.first() {
+        let lay = &st0.layout;
         let log_r = lay.r_i.trailing_zeros() as usize;
         let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
 
-        // 1. Compute Z_{i,j} and sample folding challenges `c_i in C_128^{m_i}`
-        let zs = compute_stage_zs(cur_w, lay.r_i, lay.m_i, r_poly);
+        let zs = match &source {
+            Stage0Source::Dense(w) => compute_stage_zs(w, lay.r_i, lay.m_i, r_poly),
+            Stage0Source::OneHot(oh) => compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, r_poly),
+        };
         let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
 
-        // 2. Fold `w_i`, decompose `w_hat` & `Z_hat`, pack into `W_{i+1}`
-        let w_hat = fold_and_decompose_w(cur_w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad);
+        let w_hat = match &source {
+            Stage0Source::Dense(w) => {
+                fold_and_decompose_w(w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad)
+            }
+            Stage0Source::OneHot(oh) => {
+                fold_and_decompose_w_one_hot(oh, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad)
+            }
+        };
         let z_hat = decompose_zs(&zs);
 
         let mut w_next = vec![0i64; lay.out_polys * R128_D];
@@ -2150,15 +2954,13 @@ fn open_inner_impl(
         }
         w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
 
-        // 3. Commit to `W_{i+1}`: next 2-tier stage OR 1-tier Tree-Ajtai tail!
-        let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
-            commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+        let (u_next, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
+            commit_2tier_stage(&params.stages[1], &w_next)
         } else {
             (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
         };
         u_next.absorb_into(b"u_next", &mut tr);
 
-        // 4. Non-circular KN denominator reset on active prefix of `W_{i+1}` (2-level composed for large `W_{i+1}`)!
         let kn_next = KnProjection::sample(
             &mut tr,
             b"kn_pi",
@@ -2168,10 +2970,9 @@ fn open_inner_impl(
         let y_next = kn_next.apply_i64(&w_next);
         absorb_kn_y(b"kn_y", &y_next, &mut tr);
 
-        // 5. Bridge `i` batched linear sumcheck over `F_{q^2}`
         let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if st_idx == 0 && split_right_root.is_some() {
+        let alpha_b_right = if split_right_root.is_some() {
             Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
         } else {
             None
@@ -2181,7 +2982,7 @@ fn open_inner_impl(
         let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
 
         let l_vec = build_bridge_linear_vec(
-            st,
+            st0,
             &cs,
             &cur_r,
             &alpha_b,
@@ -2207,11 +3008,117 @@ fn open_inner_impl(
         });
     }
 
-    // 1-tier Tree-Ajtai KN-reset Tail (`cur_w -> leaf`)
-    let mut tail_w: Vec<i64> = match cur_w_owned {
+    let tail_w_init = match cur_w_owned {
         Some(v) => v,
-        None => w.to_vec(),
+        None => match source {
+            Stage0Source::Dense(w) => w.to_vec(),
+            Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
+        },
     };
+    open_remaining_stages_and_tail(
+        params,
+        1,
+        tail_w_init,
+        cur_t_hat_a,
+        cur_t_hat_b,
+        cur_r,
+        cur_claim,
+        stage1_y,
+        stage1_sc,
+        stage_proofs,
+        tr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_remaining_stages_and_tail(
+    params: &KestrelParams,
+    start_stage: usize,
+    mut cur_w: Vec<i64>,
+    mut cur_t_hat_a: Vec<i64>,
+    mut cur_t_hat_b: Vec<i64>,
+    mut cur_r: Vec<Q64Ext>,
+    mut cur_claim: Q64Ext,
+    stage1_y: Option<Vec<i64>>,
+    stage1_sc: Option<SumcheckProofDeg2Q64>,
+    mut stage_proofs: Vec<KestrelStageProof>,
+    mut tr: Transcript,
+) -> KestrelProof {
+    for (offset, st) in params.stages.iter().skip(start_stage).enumerate() {
+        let st_idx = start_stage + offset;
+        let lay = &st.layout;
+        let log_r = lay.r_i.trailing_zeros() as usize;
+        let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
+
+        let zs = compute_stage_zs(&cur_w, lay.r_i, lay.m_i, r_poly);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+
+        let w_hat = fold_and_decompose_w(&cur_w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad);
+        let z_hat = decompose_zs(&zs);
+
+        let mut w_next = vec![0i64; lay.out_polys * R128_D];
+        let w_off = lay.w_block.offset * R128_D;
+        let t_off = lay.t_block.offset * R128_D;
+        let z_off = lay.z_block.offset * R128_D;
+        w_next[w_off..w_off + w_hat.len()].copy_from_slice(&w_hat);
+        w_next[t_off..t_off + cur_t_hat_a.len()].copy_from_slice(&cur_t_hat_a);
+        if let Some(tb) = lay.tb_block {
+            let tb_off = tb.offset * R128_D;
+            w_next[tb_off..tb_off + cur_t_hat_b.len()].copy_from_slice(&cur_t_hat_b);
+        }
+        w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
+
+        let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
+            commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+        } else {
+            (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+        };
+        u_next.absorb_into(b"u_next", &mut tr);
+
+        let kn_next = KnProjection::sample(
+            &mut tr,
+            b"kn_pi",
+            lay.active_polys * R128_D,
+            lay.out_polys * R128_D,
+        );
+        let y_next = kn_next.apply_i64(&w_next);
+        absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+        let l_vec = build_bridge_linear_vec(
+            st,
+            &cs,
+            &cur_r,
+            &alpha_b,
+            None,
+            &alpha_a,
+            &alpha_z,
+            &kn_next,
+            &eta_next,
+            gamma,
+        );
+        let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
+
+        cur_r = r_next;
+        cur_claim = bridge_sc.final_a;
+        cur_w = w_next;
+        cur_t_hat_a = next_t_hat_a;
+        cur_t_hat_b = next_t_hat_b;
+
+        stage_proofs.push(KestrelStageProof {
+            u_next,
+            y_next,
+            bridge_sc,
+        });
+    }
+
+    // 1-tier Tree-Ajtai KN-reset Tail (`cur_w -> leaf`)
+    let mut tail_w: Vec<i64> = cur_w;
     let mut cur_polys = params.tail.tree.n_polys;
     let mut tail_rounds = Vec::with_capacity(params.tail.arities.len());
 
@@ -2315,7 +3222,7 @@ pub fn verify_split_inner(
     let comm = KestrelCommitment {
         root: u_left.clone(),
     };
-    verify_inner_impl(params, &comm, Some(u_right), r_query, claim, proof)
+    verify_inner_impl(params, &comm, Some(u_right), r_query, claim, proof, None)
 }
 
 pub fn verify_inner(
@@ -2325,7 +3232,18 @@ pub fn verify_inner(
     claim: Q64Ext,
     proof: &KestrelProof,
 ) -> Result<(), VerifyError> {
-    verify_inner_impl(params, comm, None, r_query, claim, proof)
+    verify_inner_impl(params, comm, None, r_query, claim, proof, None)
+}
+
+pub fn verify_with_seed_inner(
+    params: &KestrelParams,
+    comm: &KestrelCommitment,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    extra_seed: &[u8; 32],
+) -> Result<(), VerifyError> {
+    verify_inner_impl(params, comm, None, r_query, claim, proof, Some(extra_seed))
 }
 
 fn verify_inner_impl(
@@ -2335,6 +3253,7 @@ fn verify_inner_impl(
     r_query: &[Q64Ext],
     claim: Q64Ext,
     proof: &KestrelProof,
+    extra_seed: Option<&[u8; 32]>,
 ) -> Result<(), VerifyError> {
     if r_query.len() != params.mu {
         return Err(VerifyError::CommitmentMismatch("kestrel_reset: query dimension mismatch"));
@@ -2350,6 +3269,9 @@ fn verify_inner_impl(
     }
 
     let mut tr = Transcript::new(b"kestrel_reset_q64_v1");
+    if let Some(seed) = extra_seed {
+        tr.absorb_bytes(b"ext_seed", seed);
+    }
     comm.root.absorb_into(b"u1", &mut tr);
     if let Some(ur) = split_right_root {
         ur.absorb_into(b"u1_right", &mut tr);
@@ -2398,8 +3320,94 @@ fn verify_inner_impl(
         cur_claim = final_a;
     }
 
-    // Verify all 2-tier Kestrel stages
-    for (st_idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
+    // Verify Stage 0 (if present), then hand off to shared remaining stages + tail verifier
+    if let Some((st0, st0_proof)) = params.stages.first().zip(proof.stages.first()) {
+        let lay = &st0.layout;
+        if st0_proof.u_next.kappa() != lay.kappa {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
+        }
+        if st0_proof.y_next.len() != KN_OUT {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage y_next length mismatch"));
+        }
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+        st0_proof.u_next.absorb_into(b"u_next", &mut tr);
+
+        let kn_next = KnProjection::sample(
+            &mut tr,
+            b"kn_pi",
+            lay.active_polys * R128_D,
+            lay.out_polys * R128_D,
+        );
+        absorb_kn_y(b"kn_y", &st0_proof.y_next, &mut tr);
+
+        let cfac = KnProjection::completeness_factor(lay.active_polys * R128_D);
+        let max_l2 = cfac * lay.beta_next;
+        if l2_norm_sq_i64(&st0_proof.y_next) > max_l2.saturating_mul(max_l2) {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage KN projection norm bound exceeded"));
+        }
+
+        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+        let alpha_b_right = if split_right_root.is_some() {
+            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+        } else {
+            None
+        };
+        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+        let g2 = gamma.mul(gamma);
+        let g3 = g2.mul(gamma);
+        let g4 = g3.mul(gamma);
+        let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
+        if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
+            b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
+        }
+        let rhs = b_rhs
+            .add(g3.mul(cur_claim))
+            .add(g4.mul(dot_eta_y(&eta_next, &st0_proof.y_next)));
+
+        let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
+        let (r_next, final_a, final_b) =
+            verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
+                .map_err(VerifyError::SumcheckFailed)?;
+
+        let expected_b = eval_bridge_linear_at(
+            st0,
+            &cs,
+            &cur_r,
+            &r_next,
+            &alpha_b,
+            alpha_b_right.as_deref(),
+            &alpha_a,
+            &alpha_z,
+            &kn_next,
+            &eta_next,
+            gamma,
+        );
+        if final_b != expected_b {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: bridge sumcheck final_b mismatch"));
+        }
+
+        cur_u = st0_proof.u_next.clone();
+        cur_r = r_next;
+        cur_claim = final_a;
+    }
+
+    verify_remaining_stages_and_tail(params, 1, cur_u, cur_r, cur_claim, proof, tr)
+}
+
+fn verify_remaining_stages_and_tail(
+    params: &KestrelParams,
+    start_stage: usize,
+    mut cur_u: Q64SisNode,
+    mut cur_r: Vec<Q64Ext>,
+    mut cur_claim: Q64Ext,
+    proof: &KestrelProof,
+    mut tr: Transcript,
+) -> Result<(), VerifyError> {
+    for (st, st_proof) in params.stages.iter().zip(proof.stages.iter()).skip(start_stage) {
         let lay = &st.layout;
         if st_proof.u_next.kappa() != lay.kappa {
             return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
@@ -2418,7 +3426,6 @@ fn verify_inner_impl(
         );
         absorb_kn_y(b"kn_y", &st_proof.y_next, &mut tr);
 
-        // Strict modular KN norm check (`11 * beta` flat, `121 * beta` 2-level composed)
         let cfac = KnProjection::completeness_factor(lay.active_polys * R128_D);
         let max_l2 = cfac * lay.beta_next;
         if l2_norm_sq_i64(&st_proof.y_next) > max_l2.saturating_mul(max_l2) {
@@ -2427,11 +3434,6 @@ fn verify_inner_impl(
 
         let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if st_idx == 0 && split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
-        } else {
-            None
-        };
         let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
         let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
         let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
@@ -2439,13 +3441,8 @@ fn verify_inner_impl(
         let g2 = gamma.mul(gamma);
         let g3 = g2.mul(gamma);
         let g4 = g3.mul(gamma);
-        let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
-        if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
-            if st_idx == 0 {
-                b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
-            }
-        }
-        let rhs = b_rhs
+        let rhs = cur_u
+            .dot_q64_ext(&alpha_b)
             .add(g3.mul(cur_claim))
             .add(g4.mul(dot_eta_y(&eta_next, &st_proof.y_next)));
 
@@ -2460,7 +3457,7 @@ fn verify_inner_impl(
             &cur_r,
             &r_next,
             &alpha_b,
-            alpha_b_right.as_deref(),
+            None,
             &alpha_a,
             &alpha_z,
             &kn_next,
@@ -2643,6 +3640,524 @@ fn verify_inner_impl(
     }
 
     Ok(())
+}
+
+/// Planned aligned slot for one auxiliary commitment inside Stage 0's `W_1^{joint}` zero-padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusedAuxSlot {
+    pub offset_polys: usize,
+    pub size_polys: usize,
+    pub log_size: usize,
+    pub is_two_tier: bool,
+}
+
+/// Auxiliary dense commitment opened jointly inside a fused Stage-0 Kestrel proof.
+pub struct FusedAuxOpenItem<'a> {
+    pub params: &'a KestrelParams,
+    pub state: &'a KestrelCommitState,
+    pub witness: &'a [i64],
+    pub r_query: &'a [Q64Ext],
+    pub claim: Q64Ext,
+}
+
+/// Auxiliary commitment verified jointly inside a fused Stage-0 Kestrel proof.
+pub struct FusedAuxVerifyItem<'a> {
+    pub params: &'a KestrelParams,
+    pub commitment: &'a KestrelCommitment,
+    pub r_query: &'a [Q64Ext],
+    pub claim: Q64Ext,
+}
+
+/// Deterministically plan aligned non-overlapping slots for auxiliary commitments inside the
+/// unused power-of-2 tail `[active_polys .. out_polys)` of `main_params.stages[0]`.
+///
+/// Returns `None` if fusion is inapplicable (e.g., no aux items, mismatched profile, or
+/// insufficient padding), in which case callers fall back cleanly to independent proofs.
+pub fn plan_fused_aux_slots(
+    main_params: &KestrelParams,
+    aux_params: &[&KestrelParams],
+) -> Option<Vec<FusedAuxSlot>> {
+    if aux_params.is_empty() || main_params.stages.is_empty() || main_params.stage1_kn_beta.is_some()
+    {
+        return None;
+    }
+    let st0 = &main_params.stages[0].layout;
+    let floor = st0.active_polys;
+    let mut free_end = st0.out_polys;
+    let mut slots = Vec::with_capacity(aux_params.len());
+
+    for &ap in aux_params {
+        if ap.profile != main_params.profile || ap.stage1_kn_beta.is_some() {
+            return None;
+        }
+        let (size_polys, is_two_tier) = if let Some(st_a) = ap.stages.first() {
+            (st_a.layout.out_polys, true)
+        } else {
+            (ap.tail.tree.n_polys, false)
+        };
+        if !size_polys.is_power_of_two() || size_polys == 0 {
+            return None;
+        }
+        let units = free_end / size_polys;
+        if units == 0 {
+            return None;
+        }
+        let off = (units - 1) * size_polys;
+        if off < floor {
+            return None;
+        }
+        free_end = off;
+        slots.push(FusedAuxSlot {
+            offset_polys: off,
+            size_polys,
+            log_size: size_polys.trailing_zeros() as usize,
+            is_two_tier,
+        });
+    }
+    Some(slots)
+}
+
+/// Open a primary `SparseOneHotWitness` together with one or more auxiliary dense commitments
+/// in **one single shared Kestrel opening proof** (`FusedStage0` packing all auxiliary witnesses
+/// into the free zero-padding of `W_1^{main}`, sharing Stage 1..Tail and KN reset).
+#[allow(clippy::too_many_arguments)]
+pub fn open_fused_one_hot_with_seed_inner(
+    main_params: &KestrelParams,
+    main_state: &KestrelCommitState,
+    main_witness: &SparseOneHotWitness,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxOpenItem<'_>],
+    extra_seed: &[u8; 32],
+) -> KestrelProof {
+    let aux_param_refs: Vec<&KestrelParams> = aux_items.iter().map(|a| a.params).collect();
+    let slots = plan_fused_aux_slots(main_params, &aux_param_refs)
+        .expect("plan_fused_aux_slots must succeed before calling open_fused_one_hot_with_seed");
+    assert_eq!(main_r.len(), main_params.mu);
+
+    let mut tr = Transcript::new(b"kestrel_fused_q64_v1");
+    tr.absorb_bytes(b"ext_seed", extra_seed);
+    main_state.commitment.root.absorb_into(b"u_main", &mut tr);
+    for &ri in main_r {
+        ri.absorb_into(b"rq_main", &mut tr);
+    }
+    main_claim.absorb_into(b"claim_main", &mut tr);
+    for a in aux_items {
+        assert_eq!(a.witness.len(), a.params.m_len);
+        assert_eq!(a.r_query.len(), a.params.mu);
+        a.state.commitment.root.absorb_into(b"u_aux", &mut tr);
+        for &ri in a.r_query {
+            ri.absorb_into(b"rq_aux", &mut tr);
+        }
+        a.claim.absorb_into(b"claim_aux", &mut tr);
+    }
+
+    let st0 = &main_params.stages[0];
+    let lay0 = &st0.layout;
+    let log_r0 = lay0.r_i.trailing_zeros() as usize;
+    let r0_poly = &main_r[R128_LOG_D..R128_LOG_D + log_r0];
+
+    // 1. Primary Stage-0 fold into `[0 .. lay0.active_polys * 128)`
+    let zs_main = compute_stage_zs_one_hot(main_witness, lay0.r_i, lay0.m_i, r0_poly);
+    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.m_i);
+    let w_hat_main = fold_and_decompose_w_one_hot(
+        main_witness,
+        lay0.r_i,
+        lay0.m_i,
+        &cs_main,
+        lay0.ell_w,
+        lay0.ell_w_pad,
+    );
+    let z_hat_main = decompose_zs(&zs_main);
+
+    let mut w_next = vec![0i64; lay0.out_polys * R128_D];
+    let w_off = lay0.w_block.offset * R128_D;
+    let t_off = lay0.t_block.offset * R128_D;
+    let z_off = lay0.z_block.offset * R128_D;
+    w_next[w_off..w_off + w_hat_main.len()].copy_from_slice(&w_hat_main);
+    w_next[t_off..t_off + main_state.stage0_t_hat_a.len()]
+        .copy_from_slice(&main_state.stage0_t_hat_a);
+    if let Some(tb) = lay0.tb_block {
+        let tb_off = tb.offset * R128_D;
+        w_next[tb_off..tb_off + main_state.stage0_t_hat_b.len()]
+            .copy_from_slice(&main_state.stage0_t_hat_b);
+    }
+    w_next[z_off..z_off + z_hat_main.len()].copy_from_slice(&z_hat_main);
+
+    // 2. Fold/pack each auxiliary commitment into its aligned slot `[off .. off + size)`
+    let mut aux_cs: Vec<Option<Vec<Challenge128>>> = Vec::with_capacity(aux_items.len());
+    for (a, slot) in aux_items.iter().zip(slots.iter()) {
+        let base_s = slot.offset_polys * R128_D;
+        let len_s = slot.size_polys * R128_D;
+        if slot.is_two_tier {
+            let st_a = &a.params.stages[0];
+            let lay_a = &st_a.layout;
+            let log_ra = lay_a.r_i.trailing_zeros() as usize;
+            let ra_poly = &a.r_query[R128_LOG_D..R128_LOG_D + log_ra];
+            let zs_a = compute_stage_zs(a.witness, lay_a.r_i, lay_a.m_i, ra_poly);
+            let cs_a = Challenge128::sample_vec(&mut tr, b"fold_c_aux", lay_a.m_i);
+            let w_hat_a = fold_and_decompose_w(
+                a.witness,
+                lay_a.r_i,
+                lay_a.m_i,
+                &cs_a,
+                lay_a.ell_w,
+                lay_a.ell_w_pad,
+            );
+            let z_hat_a = decompose_zs(&zs_a);
+            let dst = &mut w_next[base_s..base_s + len_s];
+            let aw_off = lay_a.w_block.offset * R128_D;
+            let at_off = lay_a.t_block.offset * R128_D;
+            let az_off = lay_a.z_block.offset * R128_D;
+            dst[aw_off..aw_off + w_hat_a.len()].copy_from_slice(&w_hat_a);
+            dst[at_off..at_off + a.state.stage0_t_hat_a.len()]
+                .copy_from_slice(&a.state.stage0_t_hat_a);
+            if let Some(tb) = lay_a.tb_block {
+                let tb_off = tb.offset * R128_D;
+                dst[tb_off..tb_off + a.state.stage0_t_hat_b.len()]
+                    .copy_from_slice(&a.state.stage0_t_hat_b);
+            }
+            dst[az_off..az_off + z_hat_a.len()].copy_from_slice(&z_hat_a);
+            aux_cs.push(Some(cs_a));
+        } else {
+            w_next[base_s..base_s + len_s].copy_from_slice(a.witness);
+            aux_cs.push(None);
+        }
+    }
+
+    // 3. One shared Stage-1 commitment `u_next` to `w_next`
+    let (u_next, next_t_hat_a, next_t_hat_b) = if main_params.stages.len() > 1 {
+        commit_2tier_stage(&main_params.stages[1], &w_next)
+    } else {
+        (main_params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+    };
+    u_next.absorb_into(b"u_next", &mut tr);
+
+    // 4. One shared KN denominator reset over the full `out_polys * 128` joint vector
+    let kn_n = lay0.out_polys * R128_D;
+    let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
+    let y_next = kn_next.apply_i64(&w_next);
+    absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+    // 5. One shared Bridge-0 linear vector & degree-2 sumcheck
+    let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+    let alpha_b_m = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay0.kappa * R128_D);
+    let alpha_a_m = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay0.kappa * R128_D);
+    let alpha_z_m = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+    let gamma_m = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+    let mut l_vec = build_bridge_linear_vec(
+        st0,
+        &cs_main,
+        main_r,
+        &alpha_b_m,
+        None,
+        &alpha_a_m,
+        &alpha_z_m,
+        &kn_next,
+        &eta_next,
+        gamma_m,
+    );
+
+    for ((a, slot), cs_opt) in aux_items.iter().zip(slots.iter()).zip(aux_cs.iter()) {
+        let delta = challenge_q64_ext(&mut tr, b"aux_delta");
+        let base_s = slot.offset_polys * R128_D;
+        let len_s = slot.size_polys * R128_D;
+        if slot.is_two_tier {
+            let st_a = &a.params.stages[0];
+            let lay_a = &st_a.layout;
+            let alpha_b_a = challenge_q64_ext_vec(&mut tr, b"aux_alpha_b", lay_a.kappa * R128_D);
+            let alpha_a_a = challenge_q64_ext_vec(&mut tr, b"aux_alpha_a", lay_a.kappa * R128_D);
+            let alpha_z_a = challenge_q64_ext_vec(&mut tr, b"aux_alpha_z", R128_D);
+            let gamma_a = challenge_q64_ext(&mut tr, b"aux_bridge_gamma");
+            let l_aux = build_bridge_linear_vec_core(
+                st_a,
+                cs_opt.as_ref().unwrap(),
+                a.r_query,
+                &alpha_b_a,
+                None,
+                &alpha_a_a,
+                &alpha_z_a,
+                gamma_a,
+            );
+            let dst = &mut l_vec[base_s..base_s + len_s];
+            for i in 0..len_s {
+                dst[i] = dst[i].add(delta.mul(l_aux[i]));
+            }
+        } else {
+            let alpha_a =
+                challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
+            let gamma_a = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
+            let t_vec = a.params.tail.tree.expand_transpose_q64(&alpha_a);
+            let eq_vec = build_eq_table_q64_lsb(a.r_query);
+            let dg = delta.mul(gamma_a);
+            let dst = &mut l_vec[base_s..base_s + len_s];
+            for i in 0..len_s {
+                dst[i] = dst[i].add(delta.mul(t_vec[i])).add(dg.mul(eq_vec[i]));
+            }
+        }
+    }
+
+    let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
+    let cur_claim = bridge_sc.final_a;
+    let mut stage_proofs = Vec::with_capacity(main_params.stages.len());
+    stage_proofs.push(KestrelStageProof {
+        u_next,
+        y_next,
+        bridge_sc,
+    });
+
+    open_remaining_stages_and_tail(
+        main_params,
+        1,
+        w_next,
+        next_t_hat_a,
+        next_t_hat_b,
+        r_next,
+        cur_claim,
+        None,
+        None,
+        stage_proofs,
+        tr,
+    )
+}
+
+/// Verify a fused Stage-0 Kestrel proof binding `main_comm` and all `aux_items` simultaneously.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fused_with_seed_inner(
+    main_params: &KestrelParams,
+    main_comm: &KestrelCommitment,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxVerifyItem<'_>],
+    proof: &KestrelProof,
+    extra_seed: &[u8; 32],
+) -> Result<(), VerifyError> {
+    let aux_param_refs: Vec<&KestrelParams> = aux_items.iter().map(|a| a.params).collect();
+    let slots = plan_fused_aux_slots(main_params, &aux_param_refs)
+        .ok_or(VerifyError::InvalidDimension("fused aux slots invalid"))?;
+    if main_r.len() != main_params.mu || main_comm.root.kappa() != main_params.profile.kappa() {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_fused: main dimension or rank mismatch",
+        ));
+    }
+    if proof.stages.len() != main_params.stages.len()
+        || proof.tail_rounds.len() != main_params.tail.arities.len()
+    {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_fused: proof stage or tail count mismatch",
+        ));
+    }
+    for a in aux_items {
+        if a.r_query.len() != a.params.mu || a.commitment.root.kappa() != a.params.profile.kappa() {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_fused: aux dimension or rank mismatch",
+            ));
+        }
+    }
+
+    let mut tr = Transcript::new(b"kestrel_fused_q64_v1");
+    tr.absorb_bytes(b"ext_seed", extra_seed);
+    main_comm.root.absorb_into(b"u_main", &mut tr);
+    for &ri in main_r {
+        ri.absorb_into(b"rq_main", &mut tr);
+    }
+    main_claim.absorb_into(b"claim_main", &mut tr);
+    for a in aux_items {
+        a.commitment.root.absorb_into(b"u_aux", &mut tr);
+        for &ri in a.r_query {
+            ri.absorb_into(b"rq_aux", &mut tr);
+        }
+        a.claim.absorb_into(b"claim_aux", &mut tr);
+    }
+
+    let st0 = &main_params.stages[0];
+    let lay0 = &st0.layout;
+    let st0_proof = &proof.stages[0];
+    if st0_proof.u_next.kappa() != lay0.kappa || st0_proof.y_next.len() != KN_OUT {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_fused: stage0 u_next or y_next mismatch",
+        ));
+    }
+
+    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.m_i);
+    let mut aux_cs: Vec<Option<Vec<Challenge128>>> = Vec::with_capacity(aux_items.len());
+    for (a, slot) in aux_items.iter().zip(slots.iter()) {
+        if slot.is_two_tier {
+            let lay_a = &a.params.stages[0].layout;
+            aux_cs.push(Some(Challenge128::sample_vec(&mut tr, b"fold_c_aux", lay_a.m_i)));
+        } else {
+            aux_cs.push(None);
+        }
+    }
+
+    st0_proof.u_next.absorb_into(b"u_next", &mut tr);
+
+    let kn_n = lay0.out_polys * R128_D;
+    let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
+    absorb_kn_y(b"kn_y", &st0_proof.y_next, &mut tr);
+
+    let beta_joint = ((kn_n as f64).sqrt() * 128.0).ceil() as u128;
+    let cfac = KnProjection::completeness_factor(kn_n);
+    let max_l2 = cfac * beta_joint;
+    if l2_norm_sq_i64(&st0_proof.y_next) > max_l2.saturating_mul(max_l2) {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_fused: stage0 KN projection norm bound exceeded",
+        ));
+    }
+
+    let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+    let alpha_b_m = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay0.kappa * R128_D);
+    let alpha_a_m = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay0.kappa * R128_D);
+    let alpha_z_m = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+    let gamma_m = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+    let gm2 = gamma_m.mul(gamma_m);
+    let gm3 = gm2.mul(gamma_m);
+    let gm4 = gm3.mul(gamma_m);
+    let mut rhs = main_comm
+        .root
+        .dot_q64_ext(&alpha_b_m)
+        .add(gm3.mul(main_claim))
+        .add(gm4.mul(dot_eta_y(&eta_next, &st0_proof.y_next)));
+
+    enum AuxVerifyChallenge {
+        TwoTier {
+            delta: Q64Ext,
+            alpha_b: Vec<Q64Ext>,
+            alpha_a: Vec<Q64Ext>,
+            alpha_z: Vec<Q64Ext>,
+            gamma: Q64Ext,
+        },
+        Direct {
+            delta: Q64Ext,
+            alpha: Vec<Q64Ext>,
+            gamma: Q64Ext,
+        },
+    }
+    let mut aux_chals = Vec::with_capacity(aux_items.len());
+    for (a, slot) in aux_items.iter().zip(slots.iter()) {
+        let delta = challenge_q64_ext(&mut tr, b"aux_delta");
+        if slot.is_two_tier {
+            let lay_a = &a.params.stages[0].layout;
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"aux_alpha_b", lay_a.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"aux_alpha_a", lay_a.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"aux_alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"aux_bridge_gamma");
+            let g3 = gamma.mul(gamma).mul(gamma);
+            let term = a.commitment.root.dot_q64_ext(&alpha_b).add(g3.mul(a.claim));
+            rhs = rhs.add(delta.mul(term));
+            aux_chals.push(AuxVerifyChallenge::TwoTier {
+                delta,
+                alpha_b,
+                alpha_a,
+                alpha_z,
+                gamma,
+            });
+        } else {
+            let alpha = challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
+            let term = a.commitment.root.dot_q64_ext(&alpha).add(gamma.mul(a.claim));
+            rhs = rhs.add(delta.mul(term));
+            aux_chals.push(AuxVerifyChallenge::Direct {
+                delta,
+                alpha,
+                gamma,
+            });
+        }
+    }
+
+    let mu_next = kn_n.trailing_zeros() as usize;
+    let (r_next, final_a, final_b) =
+        verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
+            .map_err(VerifyError::SumcheckFailed)?;
+
+    let r_next_coeff = &r_next[..R128_LOG_D];
+    let r_next_poly = &r_next[R128_LOG_D..];
+    let (main_b, aux_b) = par_join(
+        || {
+            eval_bridge_linear_at(
+                st0,
+                &cs_main,
+                main_r,
+                &r_next,
+                &alpha_b_m,
+                None,
+                &alpha_a_m,
+                &alpha_z_m,
+                &kn_next,
+                &eta_next,
+                gamma_m,
+            )
+        },
+        || {
+            let mut acc = Q64Ext::ZERO;
+            for (((a, slot), cs_opt), chal) in aux_items
+                .iter()
+                .zip(slots.iter())
+                .zip(aux_cs.iter())
+                .zip(aux_chals.iter())
+            {
+                let blk_eq = eval_eq_bits_q64(
+                    &r_next_poly[slot.log_size..],
+                    slot.offset_polys >> slot.log_size,
+                );
+                let mut r_sub = Vec::with_capacity(R128_LOG_D + slot.log_size);
+                r_sub.extend_from_slice(r_next_coeff);
+                r_sub.extend_from_slice(&r_next_poly[..slot.log_size]);
+                match chal {
+                    AuxVerifyChallenge::TwoTier {
+                        delta,
+                        alpha_b,
+                        alpha_a,
+                        alpha_z,
+                        gamma,
+                    } => {
+                        let eval_aux = eval_bridge_linear_at_core(
+                            &a.params.stages[0],
+                            cs_opt.as_ref().unwrap(),
+                            a.r_query,
+                            &r_sub,
+                            alpha_b,
+                            None,
+                            alpha_a,
+                            alpha_z,
+                            *gamma,
+                        );
+                        acc = acc.add(delta.mul(blk_eq).mul(eval_aux));
+                    }
+                    AuxVerifyChallenge::Direct {
+                        delta,
+                        alpha,
+                        gamma,
+                    } => {
+                        let t_eval = a.params.tail.tree.eval_transpose_at_q64(alpha, &r_sub);
+                        let eq_eval = eval_eq_q64_lsb(a.r_query, &r_sub);
+                        let eval_aux = t_eval.add(gamma.mul(eq_eval));
+                        acc = acc.add(delta.mul(blk_eq).mul(eval_aux));
+                    }
+                }
+            }
+            acc
+        },
+    );
+    let expected_b = main_b.add(aux_b);
+
+    if final_b != expected_b {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_fused: bridge sumcheck final_b mismatch",
+        ));
+    }
+
+    verify_remaining_stages_and_tail(
+        main_params,
+        1,
+        st0_proof.u_next.clone(),
+        r_next,
+        final_a,
+        proof,
+        tr,
+    )
 }
 
 // =============================================================================
@@ -2874,5 +4389,189 @@ mod tests {
         let mut bad_right = right_st.root.clone();
         bad_right.polys[0][0] = q_add(bad_right.polys[0][0], 1);
         assert!(verify_split_inner(&params, &left_st.root, &bad_right, &r_q, claim, &proof).is_err());
+    }
+
+    #[test]
+    fn test_sparse_one_hot_bit_exact_and_gadget_b8_points() {
+        let seed = [0x5Au8; 32];
+        let ext_seed = [0xA5u8; 32];
+        let num_cols = 5usize; // padded to 8
+        let t_len = 1usize << 11; // 2048 cycles
+        let k_len = 16usize; // K = 16 -> poly_len = 2^15 -> m_len = 8 * 2^15 = 2^18
+        let m_len = num_cols.next_power_of_two() * t_len * k_len;
+        let params = KestrelParams::setup(&seed, m_len, KestrelProfile::Profile128, 1, None);
+
+        let mut prng = FastPrng::from_seed(&seed, 777);
+        let mut hot_indices = Vec::with_capacity(num_cols);
+        for _ in 0..num_cols {
+            let mut col = vec![u8::MAX; t_len];
+            for item in col.iter_mut() {
+                let r = prng.next_u64();
+                if r & 7 != 0 {
+                    *item = (r % (k_len as u64)) as u8;
+                }
+            }
+            hot_indices.push(col);
+        }
+        let oh = SparseOneHotWitness {
+            num_cols,
+            t_len,
+            k_len,
+            hot_indices,
+        };
+        let dense = oh.to_dense_i64(m_len);
+
+        let st_oh = commit_one_hot_inner(&params, &oh);
+        let st_dn = commit_inner(&params, &dense);
+        assert_eq!(st_oh.commitment, st_dn.commitment, "one-hot root must match dense bit-exactly");
+        assert_eq!(st_oh.stage0_t_hat_a, st_dn.stage0_t_hat_a);
+        assert_eq!(st_oh.stage0_t_hat_b, st_dn.stage0_t_hat_b);
+
+        let mut tr = Transcript::new(b"test_oh_q");
+        let r_q = challenge_q64_ext_vec(&mut tr, b"rq", params.mu);
+        let claim = eval_mle_i64_q64_lsb(&dense, &r_q);
+
+        let pf_oh = open_one_hot_with_seed_inner(&params, &st_oh, &oh, &r_q, claim, Some(&ext_seed));
+        let pf_dn = open_with_seed_inner(&params, &st_dn, &dense, &r_q, claim, &ext_seed);
+        assert_eq!(pf_oh.to_bytes(), pf_dn.to_bytes(), "one-hot proof must match dense bit-exactly");
+        assert!(verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &ext_seed).is_ok());
+        let bad_seed = [0xA4u8; 32];
+        assert!(verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &bad_seed).is_err());
+
+        // Gadget base-2^8 point for F_q and Q64Ext polynomials
+        let len = 1usize << 12;
+        let f_base: Vec<u64> = (0..len).map(|_| q_canon(prng.next_u64())).collect();
+        let w_base = decompose_q64_poly_b8(&f_base);
+        let r_poly = challenge_q64_ext_vec(&mut tr, b"r_poly", 12);
+        let eq_poly = build_eq_table_q64_lsb(&r_poly);
+        let mut expected_base = Q64Ext::ZERO;
+        for i in 0..len {
+            expected_base = expected_base.add(eq_poly[i].scale_base(f_base[i]));
+        }
+        let (r_gad, c_base) = gadget_b8_point_q64();
+        let mut r_full = r_poly.clone();
+        r_full.extend_from_slice(&r_gad);
+        assert_eq!(eval_mle_i64_q64_lsb(&w_base, &r_full), expected_base.mul(c_base));
+
+        let f_ext: Vec<Q64Ext> = (0..len)
+            .map(|_| Q64Ext { c0: q_canon(prng.next_u64()), c1: q_canon(prng.next_u64()) })
+            .collect();
+        let w_ext = decompose_q64_ext_poly_b8(&f_ext);
+        let mut expected_ext = Q64Ext::ZERO;
+        for i in 0..len {
+            expected_ext = expected_ext.add(eq_poly[i].mul(f_ext[i]));
+        }
+        let (r_gad_ext, c_ext) = gadget_b8_point_ext2();
+        let mut r_full_ext = r_poly;
+        r_full_ext.extend_from_slice(&r_gad_ext);
+        assert_eq!(eval_mle_i64_q64_lsb(&w_ext, &r_full_ext), expected_ext.mul(c_ext));
+    }
+
+    #[test]
+    fn test_fused_one_hot_and_aux_both_modes_and_tamper() {
+        let seed = [0x61u8; 32];
+        let ext_seed = [0x99u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 777);
+
+        // Test BOTH DirectTailTree (aux m_len = 2^14 -> 128p) AND TwoTierStage0 (Jolt 40-col ratio: main 2^24, aux 2^19)
+        for &(t_len, num_cols, aux_m_len) in &[
+            (1usize << 11, 10usize, 1usize << 14),
+            (1usize << 14, 40usize, 1usize << 19),
+        ] {
+            let k_len = 16usize;
+            let main_m_len = (num_cols.next_power_of_two()) * t_len * k_len;
+            let main_params = KestrelParams::setup(&seed, main_m_len, KestrelProfile::Profile128, 1, None);
+            let aux_params = KestrelParams::setup(&seed, aux_m_len, KestrelProfile::Profile128, 2, None);
+            let slots = plan_fused_aux_slots(&main_params, &[&aux_params]).expect("must fit in padding");
+            assert_eq!(slots[0].is_two_tier, !aux_params.stages.is_empty());
+
+            let mut hot_indices = vec![vec![u8::MAX; t_len]; num_cols];
+            for c in 0..num_cols {
+                for t in 0..t_len {
+                    if (prng.next_u64() & 3) != 0 {
+                        hot_indices[c][t] = (prng.next_u64() % k_len as u64) as u8;
+                    }
+                }
+            }
+            let oh = SparseOneHotWitness { num_cols, t_len, k_len, hot_indices };
+            let main_state = commit_one_hot_inner(&main_params, &oh);
+            let main_dense = oh.to_dense_i64(main_m_len);
+
+            let aux_w: Vec<i64> = (0..aux_m_len)
+                .map(|_| ((prng.next_u64() % 255) as i64) - 127)
+                .collect();
+            let aux_state = commit_inner(&aux_params, &aux_w);
+
+            let mut tr = Transcript::new(b"fused_test");
+            let r_main = challenge_q64_ext_vec(&mut tr, b"rm", main_params.mu);
+            let claim_main = eval_mle_i64_q64_lsb(&main_dense, &r_main);
+            let r_aux = challenge_q64_ext_vec(&mut tr, b"ra", aux_params.mu);
+            let claim_aux = eval_mle_i64_q64_lsb(&aux_w, &r_aux);
+
+            let proof = open_fused_one_hot_with_seed_inner(
+                &main_params,
+                &main_state,
+                &oh,
+                &r_main,
+                claim_main,
+                &[FusedAuxOpenItem {
+                    params: &aux_params,
+                    state: &aux_state,
+                    witness: &aux_w,
+                    r_query: &r_aux,
+                    claim: claim_aux,
+                }],
+                &ext_seed,
+            );
+            let bytes = proof.to_bytes();
+            let dec = KestrelProof::from_bytes(&bytes, &main_params).expect("wire decode");
+
+            let verify_items = [FusedAuxVerifyItem {
+                params: &aux_params,
+                commitment: &aux_state.commitment,
+                r_query: &r_aux,
+                claim: claim_aux,
+            }];
+            verify_fused_with_seed_inner(
+                &main_params,
+                &main_state.commitment,
+                &r_main,
+                claim_main,
+                &verify_items,
+                &dec,
+                &ext_seed,
+            )
+            .expect("honest fused proof must verify");
+
+            // Tamper 1: wrong aux claim must fail
+            let bad_aux_items = [FusedAuxVerifyItem {
+                params: &aux_params,
+                commitment: &aux_state.commitment,
+                r_query: &r_aux,
+                claim: claim_aux.add(Q64Ext::ONE),
+            }];
+            assert!(verify_fused_with_seed_inner(
+                &main_params,
+                &main_state.commitment,
+                &r_main,
+                claim_main,
+                &bad_aux_items,
+                &dec,
+                &ext_seed,
+            )
+            .is_err());
+
+            // Tamper 2: wrong main claim must fail
+            assert!(verify_fused_with_seed_inner(
+                &main_params,
+                &main_state.commitment,
+                &r_main,
+                claim_main.add(Q64Ext::ONE),
+                &verify_items,
+                &dec,
+                &ext_seed,
+            )
+            .is_err());
+        }
     }
 }

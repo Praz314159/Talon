@@ -16,11 +16,13 @@ pub mod error;
 pub mod wire;
 
 pub use engine::{
-    decompose_i64_b8, gadget_decompose_q64_b8, linf_norm_i64, KestrelCommitState,
-    KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof,
-    KestrelStageLayout, KestrelStageParams, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, Q64SisNode,
-    Q64TreeAjtai, KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF,
+    decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8, gadget_b8_point_ext2,
+    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, plan_fused_aux_slots,
+    FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, KestrelCommitState, KestrelCommitment,
+    KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, KestrelStageLayout,
+    KestrelStageParams, KestrelStageProof, KestrelTailKnReset, KestrelTailParams,
+    KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, Q64SisNode, Q64TreeAjtai,
+    SparseOneHotWitness, KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF,
 };
 pub use error::VerifyError;
 
@@ -30,6 +32,15 @@ use talon_math::field::q64::Q64Ext;
 /// Commit to a signed integer witness `w` of length `params.m_len`.
 pub fn commit(params: &KestrelParams, w: &[i64], cfg: &ProverConfig) -> KestrelCommitState {
     with_threads(cfg.threads, || engine::commit_inner(params, w))
+}
+
+/// Commit to a streaming [`SparseOneHotWitness`] without materializing a dense `i64` buffer.
+pub fn commit_one_hot(
+    params: &KestrelParams,
+    witness: &SparseOneHotWitness,
+    cfg: &ProverConfig,
+) -> KestrelCommitState {
+    with_threads(cfg.threads, || engine::commit_one_hot_inner(params, witness))
 }
 
 /// Open a committed witness `w` at multilinear point `r` with claimed value `claim`.
@@ -44,6 +55,36 @@ pub fn open(
     with_threads(cfg.threads, || engine::open_inner(params, state, w, r, claim))
 }
 
+/// Open a committed witness `w` with an external 32-byte Fiat-Shamir bridge seed.
+pub fn open_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w: &[i64],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_with_seed_inner(params, state, w, r, claim, seed)
+    })
+}
+
+/// Open a streaming [`SparseOneHotWitness`] with an optional 32-byte Fiat-Shamir bridge seed.
+pub fn open_one_hot_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    witness: &SparseOneHotWitness,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: Option<&[u8; 32]>,
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_one_hot_with_seed_inner(params, state, witness, r, claim, seed)
+    })
+}
+
 /// Verify an opening proof against `commitment`, `r`, and `claim`.
 pub fn verify(
     params: &KestrelParams,
@@ -55,6 +96,21 @@ pub fn verify(
 ) -> Result<(), VerifyError> {
     with_threads(cfg.threads, || {
         engine::verify_inner(params, commitment, r, claim, proof)
+    })
+}
+
+/// Verify an opening proof bound to an external 32-byte Fiat-Shamir bridge seed.
+pub fn verify_with_seed(
+    params: &KestrelParams,
+    commitment: &KestrelCommitment,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        engine::verify_with_seed_inner(params, commitment, r, claim, proof, seed)
     })
 }
 
@@ -94,5 +150,56 @@ pub fn verify_split(
 ) -> Result<(), VerifyError> {
     with_threads(cfg.threads, || {
         engine::verify_split_inner(params, u_left, u_right, r, claim, proof)
+    })
+}
+
+/// Open a primary [`SparseOneHotWitness`] together with auxiliary dense commitments in ONE single
+/// shared Kestrel opening proof (packing auxiliaries into Stage 0's unused power-of-2 tail).
+#[allow(clippy::too_many_arguments)]
+pub fn open_fused_one_hot_with_seed(
+    main_params: &KestrelParams,
+    main_state: &KestrelCommitState,
+    main_witness: &SparseOneHotWitness,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxOpenItem<'_>],
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_fused_one_hot_with_seed_inner(
+            main_params,
+            main_state,
+            main_witness,
+            main_r,
+            main_claim,
+            aux_items,
+            seed,
+        )
+    })
+}
+
+/// Verify a fused Stage-0 Kestrel proof binding `main_comm` and all `aux_items` simultaneously.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fused_with_seed(
+    main_params: &KestrelParams,
+    main_comm: &KestrelCommitment,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxVerifyItem<'_>],
+    proof: &KestrelProof,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        engine::verify_fused_with_seed_inner(
+            main_params,
+            main_comm,
+            main_r,
+            main_claim,
+            aux_items,
+            proof,
+            seed,
+        )
     })
 }
