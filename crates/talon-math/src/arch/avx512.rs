@@ -1,0 +1,1759 @@
+//! **512-bit AVX-512F/DQ/BW/VL Vectorized Arithmetic, NTT, Sumcheck & Adjoint Kernels**
+//! for 64-bit Goldilocks (`2^64 - 2^32 + 1`), Solinas-2 (`2^64 - 2^34 + 1`),
+//! Crandall `Q64` (`2^64 - 59`) / `Q64Ext`, and 31-bit Montgomery `S648` NTTs.
+//!
+//! All kernels are strictly bit-exact with scalar reference implementations and gated
+//! on runtime `avx512f + avx512dq + avx512bw + avx512vl` detection.
+
+/// Runtime check for full AVX-512F/DQ/BW/VL support (AMD Zen 4/5, Intel Ice Lake / Sapphire Rapids+).
+#[inline]
+pub fn has_avx512_q64() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
+pub mod x86 {
+    use std::arch::x86_64::*;
+
+    use crate::field::goldilocks::{gl_add_nc, gl_mul_nc, gl_sub_nc, GOLDILOCKS_P};
+    use crate::field::q64::{p2_add_nc, p2_mul_nc, p2_sub_nc, Q64Ext, P2, Q64_P, R128_D};
+    use crate::ring::s648::{S648_D, S648_N81};
+
+    const GL_EPS: u64 = 0xFFFF_FFFF;
+    const P2_EPS: u64 = 0x0000_0003_FFFF_FFFF;
+    const Q64_C: u64 = 59;
+
+    // =========================================================================
+    // 1. Exact 8-wide 64x64 -> 128-bit multiply using `vpmuludq`
+    // =========================================================================
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn mul64x64_to_128_x8(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
+        unsafe {
+            let mask32 = _mm512_set1_epi64(0xFFFF_FFFFu64 as i64);
+            let one = _mm512_set1_epi64(1);
+            let a_hi = _mm512_srli_epi64(a, 32);
+            let b_hi = _mm512_srli_epi64(b, 32);
+            let ll = _mm512_mul_epu32(a, b);
+            let lh = _mm512_mul_epu32(a, b_hi);
+            let hl = _mm512_mul_epu32(a_hi, b);
+            let hh = _mm512_mul_epu32(a_hi, b_hi);
+
+            let mid_lo =
+                _mm512_add_epi64(_mm512_and_si512(lh, mask32), _mm512_and_si512(hl, mask32));
+            let mid_hi = _mm512_add_epi64(_mm512_srli_epi64(lh, 32), _mm512_srli_epi64(hl, 32));
+            let lo = _mm512_add_epi64(ll, _mm512_slli_epi64(mid_lo, 32));
+            let c0 = _mm512_cmplt_epu64_mask(lo, ll);
+            let hi0 = _mm512_add_epi64(hh, mid_hi);
+            let hi1 = _mm512_add_epi64(hi0, _mm512_srli_epi64(mid_lo, 32));
+            let hi = _mm512_mask_add_epi64(hi1, c0, hi1, one);
+            (lo, hi)
+        }
+    }
+
+    // =========================================================================
+    // 2. 8-wide Goldilocks (`P = 2^64 - 2^32 + 1`) Arithmetic, MAC & NTTs
+    // =========================================================================
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_add_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let eps = _mm512_set1_epi64(GL_EPS as i64);
+            let s1 = _mm512_add_epi64(a, b);
+            let c1 = _mm512_cmplt_epu64_mask(s1, a);
+            let s2 = _mm512_mask_add_epi64(s1, c1, s1, eps);
+            let c2 = _mm512_cmplt_epu64_mask(s2, s1);
+            _mm512_mask_add_epi64(s2, c2, s2, eps)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_sub_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let eps = _mm512_set1_epi64(GL_EPS as i64);
+            let d1 = _mm512_sub_epi64(a, b);
+            let b1 = _mm512_cmplt_epu64_mask(a, b);
+            let d2 = _mm512_mask_sub_epi64(d1, b1, d1, eps);
+            let b2 = _mm512_cmpgt_epu64_mask(d2, d1);
+            _mm512_mask_sub_epi64(d2, b2, d2, eps)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_reduce128_nc_x8(lo: __m512i, hi: __m512i) -> __m512i {
+        unsafe {
+            let eps = _mm512_set1_epi64(GL_EPS as i64);
+            let x_mid = _mm512_and_si512(hi, eps);
+            let x_top = _mm512_srli_epi64(hi, 32);
+
+            let t0 = _mm512_sub_epi64(lo, x_top);
+            let b0 = _mm512_cmplt_epu64_mask(lo, x_top);
+            let t0 = _mm512_mask_sub_epi64(t0, b0, t0, eps);
+
+            let prod = _mm512_sub_epi64(_mm512_slli_epi64(x_mid, 32), x_mid);
+            let t1 = _mm512_add_epi64(t0, prod);
+            let c1 = _mm512_cmplt_epu64_mask(t1, t0);
+            let t2 = _mm512_mask_add_epi64(t1, c1, t1, eps);
+            let c2 = _mm512_cmplt_epu64_mask(t2, t1);
+            _mm512_mask_add_epi64(t2, c2, t2, eps)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_mul_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let (lo, hi) = mul64x64_to_128_x8(a, b);
+            gl_reduce128_nc_x8(lo, hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_canon_x8(a: __m512i) -> __m512i {
+        unsafe {
+            let vp = _mm512_set1_epi64(GOLDILOCKS_P as i64);
+            let ge = _mm512_cmpge_epu64_mask(a, vp);
+            _mm512_mask_sub_epi64(a, ge, a, vp)
+        }
+    }
+
+    /// 8-wide AVX-512 pointwise MAC: `acc[i] = gl_add_nc(acc[i], gl_mul_nc(a[i], b[i]))` for slices of length multiple of 8!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
+        debug_assert_eq!(acc.len(), a.len());
+        debug_assert_eq!(acc.len(), b.len());
+        debug_assert_eq!(acc.len() % 8, 0);
+        unsafe {
+            let mut i = 0usize;
+            while i < acc.len() {
+                let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
+                let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
+                let vacc = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+                let prod = gl_mul_nc_x8(va, vb);
+                let res = gl_add_nc_x8(vacc, prod);
+                _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, res);
+                i += 8;
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Goldilocks 128-point negacyclic forward NTT!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_ntt128_fwd_avx512(
+        a: &mut [u64; R128_D],
+        psi_pow: &[u64; R128_D],
+        tw_fwd: &[u64; R128_D],
+    ) {
+        unsafe {
+            // 1. 8-wide twist by `psi_pow`
+            for blk in 0..(R128_D / 8) {
+                let off = blk * 8;
+                let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
+                let vp = _mm512_loadu_si512(psi_pow.as_ptr().add(off) as *const __m512i);
+                _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, gl_mul_nc_x8(va, vp));
+            }
+            // 2. Bit-reverse
+            bit_reverse_128(a);
+            // 3. Stages 0, 1, 2 (half = 1, 2, 4): scalar (short L1 register loops)
+            let mut base = 0usize;
+            while base < R128_D {
+                let u = a[base];
+                let v = a[base + 1];
+                a[base] = gl_add_nc(u, v);
+                a[base + 1] = gl_sub_nc(u, v);
+                base += 2;
+            }
+            for st in 1..3 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw = &tw_fwd[half..len];
+                let mut base = 0usize;
+                while base < R128_D {
+                    let u0 = a[base];
+                    let v0 = a[base + half];
+                    a[base] = gl_add_nc(u0, v0);
+                    a[base + half] = gl_sub_nc(u0, v0);
+                    for j in 1..half {
+                        let u = a[base + j];
+                        let v = gl_mul_nc(a[base + j + half], tw[j]);
+                        a[base + j] = gl_add_nc(u, v);
+                        a[base + j + half] = gl_sub_nc(u, v);
+                    }
+                    base += len;
+                }
+            }
+            // 4. Stages 3, 4, 5, 6 (half = 8, 16, 32, 64): pure 8-wide AVX-512!
+            for st in 3..7 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw_ptr = tw_fwd.as_ptr().add(half);
+                let mut base = 0usize;
+                while base < R128_D {
+                    let mut j = 0usize;
+                    while j < half {
+                        let u = _mm512_loadu_si512(a.as_ptr().add(base + j) as *const __m512i);
+                        let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
+                        let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
+                        let v = gl_mul_nc_x8(w, t);
+                        _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                        _mm512_storeu_si512(
+                            a.as_mut_ptr().add(base + j + half) as *mut __m512i,
+                            gl_sub_nc_x8(u, v),
+                        );
+                        j += 8;
+                    }
+                    base += len;
+                }
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Goldilocks 128-point negacyclic inverse NTT (canonical output)!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_ntt128_inv_avx512(
+        a: &mut [u64; R128_D],
+        psi_inv_pow: &[u64; R128_D],
+        tw_inv: &[u64; R128_D],
+    ) {
+        unsafe {
+            bit_reverse_128(a);
+            let mut base = 0usize;
+            while base < R128_D {
+                let u = a[base];
+                let v = a[base + 1];
+                a[base] = gl_add_nc(u, v);
+                a[base + 1] = gl_sub_nc(u, v);
+                base += 2;
+            }
+            for st in 1..3 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw = &tw_inv[half..len];
+                let mut base = 0usize;
+                while base < R128_D {
+                    let u0 = a[base];
+                    let v0 = a[base + half];
+                    a[base] = gl_add_nc(u0, v0);
+                    a[base + half] = gl_sub_nc(u0, v0);
+                    for j in 1..half {
+                        let u = a[base + j];
+                        let v = gl_mul_nc(a[base + j + half], tw[j]);
+                        a[base + j] = gl_add_nc(u, v);
+                        a[base + j + half] = gl_sub_nc(u, v);
+                    }
+                    base += len;
+                }
+            }
+            for st in 3..7 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw_ptr = tw_inv.as_ptr().add(half);
+                let mut base = 0usize;
+                while base < R128_D {
+                    let mut j = 0usize;
+                    while j < half {
+                        let u = _mm512_loadu_si512(a.as_ptr().add(base + j) as *const __m512i);
+                        let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
+                        let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
+                        let v = gl_mul_nc_x8(w, t);
+                        _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                        _mm512_storeu_si512(
+                            a.as_mut_ptr().add(base + j + half) as *mut __m512i,
+                            gl_sub_nc_x8(u, v),
+                        );
+                        j += 8;
+                    }
+                    base += len;
+                }
+            }
+            // 8-wide untwist + canonicalize
+            for blk in 0..(R128_D / 8) {
+                let off = blk * 8;
+                let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
+                let vp = _mm512_loadu_si512(psi_inv_pow.as_ptr().add(off) as *const __m512i);
+                let res = gl_canon_x8(gl_mul_nc_x8(va, vp));
+                _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, res);
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Goldilocks 2048-point cyclic forward/inverse NTT (stages 3..11 fully 8-wide!).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_ntt2048_avx512(
+        a: &mut [u64; 2048],
+        bit_rev: &[(usize, usize)],
+        roots: &[Vec<u64>],
+        inv_n: Option<u64>,
+    ) {
+        unsafe {
+            for &(i, j) in bit_rev {
+                a.swap(i, j);
+            }
+            // Stage 0 (len = 2, half = 1, root = 1): zero muls!
+            let mut i = 0usize;
+            while i < 2048 {
+                let u = a[i];
+                let v = a[i + 1];
+                a[i] = gl_add_nc(u, v);
+                a[i + 1] = gl_sub_nc(u, v);
+                i += 2;
+            }
+            // Stages 1..3 (half = 2, 4)
+            for stage in 1..3 {
+                let half = 1usize << stage;
+                let len = half << 1;
+                let r = &roots[stage];
+                let mut base = 0usize;
+                while base < 2048 {
+                    let u0 = a[base];
+                    let v0 = a[base + half];
+                    a[base] = gl_add_nc(u0, v0);
+                    a[base + half] = gl_sub_nc(u0, v0);
+                    for j in 1..half {
+                        let u = a[base + j];
+                        let v = gl_mul_nc(a[base + j + half], r[j]);
+                        a[base + j] = gl_add_nc(u, v);
+                        a[base + j + half] = gl_sub_nc(u, v);
+                    }
+                    base += len;
+                }
+            }
+            // Stages 3..11 (half = 8, 16, 32, 64, 128, 256, 512, 1024): 100% 8-wide AVX-512!
+            for stage in 3..11 {
+                let half = 1usize << stage;
+                let len = half << 1;
+                let r_ptr = roots[stage].as_ptr();
+                let mut base = 0usize;
+                while base < 2048 {
+                    let mut j = 0usize;
+                    while j < half {
+                        let u = _mm512_loadu_si512(a.as_ptr().add(base + j) as *const __m512i);
+                        let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
+                        let t = _mm512_loadu_si512(r_ptr.add(j) as *const __m512i);
+                        let v = gl_mul_nc_x8(w, t);
+                        _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                        _mm512_storeu_si512(
+                            a.as_mut_ptr().add(base + j + half) as *mut __m512i,
+                            gl_sub_nc_x8(u, v),
+                        );
+                        j += 8;
+                    }
+                    base += len;
+                }
+            }
+            if let Some(scale) = inv_n {
+                let vs = _mm512_set1_epi64(scale as i64);
+                let mut off = 0usize;
+                while off < 2048 {
+                    let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
+                    let res = gl_canon_x8(gl_mul_nc_x8(va, vs));
+                    _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, res);
+                    off += 8;
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 3. 8-wide Solinas-2 (`P2 = 2^64 - 2^34 + 1`) Arithmetic, MAC & NTTs
+    // =========================================================================
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_add_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let eps = _mm512_set1_epi64(P2_EPS as i64);
+            let s1 = _mm512_add_epi64(a, b);
+            let c1 = _mm512_cmplt_epu64_mask(s1, a);
+            let s2 = _mm512_mask_add_epi64(s1, c1, s1, eps);
+            let c2 = _mm512_cmplt_epu64_mask(s2, s1);
+            _mm512_mask_add_epi64(s2, c2, s2, eps)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_sub_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let eps = _mm512_set1_epi64(P2_EPS as i64);
+            let d1 = _mm512_sub_epi64(a, b);
+            let b1 = _mm512_cmplt_epu64_mask(a, b);
+            let d2 = _mm512_mask_sub_epi64(d1, b1, d1, eps);
+            let b2 = _mm512_cmpgt_epu64_mask(d2, d1);
+            _mm512_mask_sub_epi64(d2, b2, d2, eps)
+        }
+    }
+
+    /// Exact 8-wide non-canonical Solinas-2 reduction of `(lo, hi)` mod `P2 = 2^64 - 2^34 + 1`!
+    /// Uses identity `2^64 == 2^34 - 1 (mod P2)` and `2^94 == 2^34 - 2^30 - 1 (mod P2)` — ZERO multiplies!
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_reduce128_nc_x8(lo: __m512i, hi: __m512i) -> __m512i {
+        unsafe {
+            let mask30 = _mm512_set1_epi64(((1u64 << 30) - 1) as i64);
+            let hi_lo30 = _mm512_and_si512(hi, mask30);
+            let hi_hi34 = _mm512_srli_epi64(hi, 30);
+
+            // term1 = hi_lo30 * (2^34 - 1) < 2^64
+            let term1 = _mm512_sub_epi64(_mm512_slli_epi64(hi_lo30, 34), hi_lo30);
+            let s1 = p2_add_nc_x8(lo, term1);
+            // subtract hi_hi34 * 2^30 < 2^64
+            let s2 = p2_sub_nc_x8(s1, _mm512_slli_epi64(hi_hi34, 30));
+
+            let hi2_lo30 = _mm512_and_si512(hi_hi34, mask30);
+            let hi2_hi4 = _mm512_srli_epi64(hi_hi34, 30); // <= 15
+
+            // term2 = hi2_lo30 * (2^34 - 1) < 2^64
+            let term2 = _mm512_sub_epi64(_mm512_slli_epi64(hi2_lo30, 34), hi2_lo30);
+            let s3 = p2_add_nc_x8(s2, term2);
+
+            // term3 = hi2_hi4 * (2^34 - 2^30 - 1) < 2^38
+            let t3_a = _mm512_sub_epi64(
+                _mm512_slli_epi64(hi2_hi4, 34),
+                _mm512_slli_epi64(hi2_hi4, 30),
+            );
+            let term3 = _mm512_sub_epi64(t3_a, hi2_hi4);
+            p2_add_nc_x8(s3, term3)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_mul_nc_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let (lo, hi) = mul64x64_to_128_x8(a, b);
+            p2_reduce128_nc_x8(lo, hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_canon_x8(a: __m512i) -> __m512i {
+        unsafe {
+            let vp = _mm512_set1_epi64(P2 as i64);
+            let ge = _mm512_cmpge_epu64_mask(a, vp);
+            _mm512_mask_sub_epi64(a, ge, a, vp)
+        }
+    }
+
+    /// 8-wide AVX-512 pointwise MAC mod `P2 = 2^64 - 2^34 + 1`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
+        debug_assert_eq!(acc.len(), a.len());
+        debug_assert_eq!(acc.len(), b.len());
+        debug_assert_eq!(acc.len() % 8, 0);
+        unsafe {
+            let mut i = 0usize;
+            while i < acc.len() {
+                let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
+                let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
+                let vacc = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+                let prod = p2_mul_nc_x8(va, vb);
+                let res = p2_add_nc_x8(vacc, prod);
+                _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, res);
+                i += 8;
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Solinas-2 128-point negacyclic forward NTT!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_ntt128_fwd_avx512(
+        a: &mut [u64; R128_D],
+        psi_pow: &[u64; R128_D],
+        tw_fwd: &[u64; R128_D],
+    ) {
+        unsafe {
+            for blk in 0..(R128_D / 8) {
+                let off = blk * 8;
+                let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
+                let vp = _mm512_loadu_si512(psi_pow.as_ptr().add(off) as *const __m512i);
+                _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, p2_mul_nc_x8(va, vp));
+            }
+            bit_reverse_128(a);
+            let mut base = 0usize;
+            while base < R128_D {
+                let u = a[base];
+                let v = a[base + 1];
+                a[base] = p2_add_nc(u, v);
+                a[base + 1] = p2_sub_nc(u, v);
+                base += 2;
+            }
+            for st in 1..3 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw = &tw_fwd[half..len];
+                let mut base = 0usize;
+                while base < R128_D {
+                    let u0 = a[base];
+                    let v0 = a[base + half];
+                    a[base] = p2_add_nc(u0, v0);
+                    a[base + half] = p2_sub_nc(u0, v0);
+                    for j in 1..half {
+                        let u = a[base + j];
+                        let v = p2_mul_nc(a[base + j + half], tw[j]);
+                        a[base + j] = p2_add_nc(u, v);
+                        a[base + j + half] = p2_sub_nc(u, v);
+                    }
+                    base += len;
+                }
+            }
+            for st in 3..7 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw_ptr = tw_fwd.as_ptr().add(half);
+                let mut base = 0usize;
+                while base < R128_D {
+                    let mut j = 0usize;
+                    while j < half {
+                        let u = _mm512_loadu_si512(a.as_ptr().add(base + j) as *const __m512i);
+                        let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
+                        let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
+                        let v = p2_mul_nc_x8(w, t);
+                        _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, p2_add_nc_x8(u, v));
+                        _mm512_storeu_si512(
+                            a.as_mut_ptr().add(base + j + half) as *mut __m512i,
+                            p2_sub_nc_x8(u, v),
+                        );
+                        j += 8;
+                    }
+                    base += len;
+                }
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Solinas-2 128-point negacyclic inverse NTT (canonical output)!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn p2_ntt128_inv_avx512(
+        a: &mut [u64; R128_D],
+        psi_inv_pow: &[u64; R128_D],
+        tw_inv: &[u64; R128_D],
+    ) {
+        unsafe {
+            bit_reverse_128(a);
+            let mut base = 0usize;
+            while base < R128_D {
+                let u = a[base];
+                let v = a[base + 1];
+                a[base] = p2_add_nc(u, v);
+                a[base + 1] = p2_sub_nc(u, v);
+                base += 2;
+            }
+            for st in 1..3 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw = &tw_inv[half..len];
+                let mut base = 0usize;
+                while base < R128_D {
+                    let u0 = a[base];
+                    let v0 = a[base + half];
+                    a[base] = p2_add_nc(u0, v0);
+                    a[base + half] = p2_sub_nc(u0, v0);
+                    for j in 1..half {
+                        let u = a[base + j];
+                        let v = p2_mul_nc(a[base + j + half], tw[j]);
+                        a[base + j] = p2_add_nc(u, v);
+                        a[base + j + half] = p2_sub_nc(u, v);
+                    }
+                    base += len;
+                }
+            }
+            for st in 3..7 {
+                let half = 1usize << st;
+                let len = half << 1;
+                let tw_ptr = tw_inv.as_ptr().add(half);
+                let mut base = 0usize;
+                while base < R128_D {
+                    let mut j = 0usize;
+                    while j < half {
+                        let u = _mm512_loadu_si512(a.as_ptr().add(base + j) as *const __m512i);
+                        let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
+                        let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
+                        let v = p2_mul_nc_x8(w, t);
+                        _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, p2_add_nc_x8(u, v));
+                        _mm512_storeu_si512(
+                            a.as_mut_ptr().add(base + j + half) as *mut __m512i,
+                            p2_sub_nc_x8(u, v),
+                        );
+                        j += 8;
+                    }
+                    base += len;
+                }
+            }
+            for blk in 0..(R128_D / 8) {
+                let off = blk * 8;
+                let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
+                let vp = _mm512_loadu_si512(psi_inv_pow.as_ptr().add(off) as *const __m512i);
+                let res = p2_canon_x8(p2_mul_nc_x8(va, vp));
+                _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, res);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn bit_reverse_128(a: &mut [u64; R128_D]) {
+        const BITREV128: [u8; 128] = [
+            0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120,
+            4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124,
+            2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122,
+            6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126,
+            1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121,
+            5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125,
+            3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123,
+            7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127,
+        ];
+        for i in 0..R128_D {
+            let j = BITREV128[i] as usize;
+            if i < j {
+                a.swap(i, j);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 4. 8-wide Crandall `Q64` (`q = 2^64 - 59`) & `Q64Ext` (`u^2 - 2`) Sumcheck
+    // =========================================================================
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64_add_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let vc = _mm512_set1_epi64(Q64_C as i64);
+            let vq = _mm512_set1_epi64(Q64_P as i64);
+            let s1 = _mm512_add_epi64(a, b);
+            let c1 = _mm512_cmplt_epu64_mask(s1, a);
+            let s2 = _mm512_mask_add_epi64(s1, c1, s1, vc);
+            let c2 = _mm512_cmplt_epu64_mask(s2, s1);
+            let s3 = _mm512_mask_add_epi64(s2, c2, s2, vc);
+            let ge = _mm512_cmpge_epu64_mask(s3, vq);
+            _mm512_mask_sub_epi64(s3, ge, s3, vq)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64_sub_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let vc = _mm512_set1_epi64(Q64_C as i64);
+            let d1 = _mm512_sub_epi64(a, b);
+            let b1 = _mm512_cmplt_epu64_mask(a, b);
+            // When `a < b` (both canonical < q), `a - b + q = d1 - 59` (guaranteed no underflow since `a - b + 2^64 >= 2^64 - (q-1) = 60 > 59`!)
+            _mm512_mask_sub_epi64(d1, b1, d1, vc)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64_reduce128_x8(lo: __m512i, hi: __m512i) -> __m512i {
+        unsafe {
+            let v59 = _mm512_set1_epi64(Q64_C as i64);
+            let vq = _mm512_set1_epi64(Q64_P as i64);
+            let one = _mm512_set1_epi64(1);
+            let m_lo = _mm512_mul_epu32(hi, v59);
+            let m_hi = _mm512_mul_epu32(_mm512_srli_epi64(hi, 32), v59);
+            let mid_lo = _mm512_add_epi64(m_lo, _mm512_slli_epi64(m_hi, 32));
+            let c_mid = _mm512_cmplt_epu64_mask(mid_lo, m_lo);
+            let mid_hi0 = _mm512_srli_epi64(m_hi, 32);
+            let mid_hi = _mm512_mask_add_epi64(mid_hi0, c_mid, mid_hi0, one);
+
+            let s1 = _mm512_add_epi64(lo, mid_lo);
+            let c1 = _mm512_cmplt_epu64_mask(s1, lo);
+            let carry_cnt = _mm512_mask_add_epi64(mid_hi, c1, mid_hi, one); // <= 60
+            let carry = _mm512_mul_epu32(carry_cnt, v59); // <= 3540
+            let s2 = _mm512_add_epi64(s1, carry);
+            let c2 = _mm512_cmplt_epu64_mask(s2, s1);
+            let s3 = _mm512_mask_add_epi64(s2, c2, s2, v59);
+            let ge = _mm512_cmpge_epu64_mask(s3, vq);
+            _mm512_mask_sub_epi64(s3, ge, s3, vq)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64_mul_x8(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let (lo, hi) = mul64x64_to_128_x8(a, b);
+            q64_reduce128_x8(lo, hi)
+        }
+    }
+
+    /// 8-wide Karatsuba `Q64Ext` multiply in `F_q[u]/(u^2 - 2)` (only 3 `q64_mul_x8`s!).
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64ext_mul_x8(
+        a0: __m512i,
+        a1: __m512i,
+        b0: __m512i,
+        b1: __m512i,
+    ) -> (__m512i, __m512i) {
+        unsafe {
+            let t0 = q64_mul_x8(a0, b0);
+            let t1 = q64_mul_x8(a1, b1);
+            let sa = q64_add_x8(a0, a1);
+            let sb = q64_add_x8(b0, b1);
+            let t2 = q64_mul_x8(sa, sb);
+            let c0 = q64_add_x8(t0, q64_add_x8(t1, t1));
+            let c1 = q64_sub_x8(q64_sub_x8(t2, t0), t1);
+            (c0, c1)
+        }
+    }
+
+    /// Load 8 `Q64Ext`s from `slice[off..off+8]` into SoA `(c0_vec, c1_vec)`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn load8_q64ext_soa(ptr: *const Q64Ext) -> (__m512i, __m512i) {
+        unsafe {
+            // `Q64Ext` is `#[repr(C)]` or 2×u64 contiguous (`c0, c1`); deinterleave with `permutex2var`!
+            let p = ptr as *const u64;
+            let v0 = _mm512_loadu_si512(p as *const __m512i); // [e0.c0, e0.c1, e1.c0, e1.c1, e2.c0, e2.c1, e3.c0, e3.c1]
+            let v1 = _mm512_loadu_si512(p.add(8) as *const __m512i); // [e4.c0, e4.c1, e5.c0, e5.c1, e6.c0, e6.c1, e7.c0, e7.c1]
+            let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let c0 = _mm512_permutex2var_epi64(v0, idx_even, v1);
+            let c1 = _mm512_permutex2var_epi64(v0, idx_odd, v1);
+            (c0, c1)
+        }
+    }
+
+    /// Store SoA `(c0_vec, c1_vec)` into 8 `Q64Ext`s at `ptr[0..8]`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn store8_q64ext_soa(ptr: *mut Q64Ext, c0: __m512i, c1: __m512i) {
+        unsafe {
+            let p = ptr as *mut u64;
+            let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+            let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+            let v0 = _mm512_permutex2var_epi64(c0, idx_lo, c1);
+            let v1 = _mm512_permutex2var_epi64(c0, idx_hi, c1);
+            _mm512_storeu_si512(p as *mut __m512i, v0);
+            _mm512_storeu_si512(p.add(8) as *mut __m512i, v1);
+        }
+    }
+
+    /// Load 8 pairs `(arr[2*i], arr[2*i+1])` for `i in 0..8` (`16` `Q64Ext`s) into `(even_c0, even_c1, odd_c0, odd_c1)`!
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn load8_pairs_q64ext_soa(
+        ptr: *const Q64Ext,
+    ) -> (__m512i, __m512i, __m512i, __m512i) {
+        unsafe {
+            // 16 Q64Ext = 32 u64s = 4 __m512i registers!
+            // Each __m512i holds 2 pairs: [e0.c0, e0.c1, o0.c0, o0.c1, e1.c0, e1.c1, o1.c0, o1.c1]
+            let p = ptr as *const u64;
+            let w0 = _mm512_loadu_si512(p as *const __m512i);
+            let w1 = _mm512_loadu_si512(p.add(8) as *const __m512i);
+            let w2 = _mm512_loadu_si512(p.add(16) as *const __m512i);
+            let w3 = _mm512_loadu_si512(p.add(24) as *const __m512i);
+            // First extract all c0s and c1s across w0..w1 (8 elements: e0,o0,e1,o1,e2,o2,e3,o3) and w2..w3 (e4..o7)
+            let idx_c0 = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let idx_c1 = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let c0_lo = _mm512_permutex2var_epi64(w0, idx_c0, w1); // [e0,o0,e1,o1,e2,o2,e3,o3].c0
+            let c0_hi = _mm512_permutex2var_epi64(w2, idx_c0, w3); // [e4,o4,e5,o5,e6,o6,e7,o7].c0
+            let c1_lo = _mm512_permutex2var_epi64(w0, idx_c1, w1);
+            let c1_hi = _mm512_permutex2var_epi64(w2, idx_c1, w3);
+            let e_c0 = _mm512_permutex2var_epi64(c0_lo, idx_c0, c0_hi);
+            let o_c0 = _mm512_permutex2var_epi64(c0_lo, idx_c1, c0_hi);
+            let e_c1 = _mm512_permutex2var_epi64(c1_lo, idx_c0, c1_hi);
+            let o_c1 = _mm512_permutex2var_epi64(c1_lo, idx_c1, c1_hi);
+            (e_c0, e_c1, o_c0, o_c1)
+        }
+    }
+
+    /// Horizontal sum of 8 canonical `Q64` lanes in `__m512i` -> `u64` mod `Q64_P`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn hsum_q64_x8(v: __m512i) -> u64 {
+        unsafe {
+            let mut tmp = [0u64; 8];
+            _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, v);
+            let mut s = 0u64;
+            for &x in &tmp {
+                s = crate::field::q64::q_add(s, x);
+            }
+            s
+        }
+    }
+
+    /// 8-wide AVX-512 Round-k evaluation for `prove_deg2_q64_small`: computes `(g0, g2)` over `[start..end)`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn sumcheck_roundk_eval_avx512(
+        a: &[Q64Ext],
+        b: &[Q64Ext],
+        start: usize,
+        end: usize,
+    ) -> (Q64Ext, Q64Ext) {
+        unsafe {
+            let mut g0_c0 = _mm512_setzero_si512();
+            let mut g0_c1 = _mm512_setzero_si512();
+            let mut g2_c0 = _mm512_setzero_si512();
+            let mut g2_c1 = _mm512_setzero_si512();
+
+            let mut i = start;
+            let end8 = start + ((end - start) & !7);
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            while i < end8 {
+                let (a0_0, a0_1, a1_0, a1_1) = load8_pairs_q64ext_soa(ap.add(2 * i));
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+
+                let (p0_0, p0_1) = q64ext_mul_x8(a0_0, a0_1, b0_0, b0_1);
+                g0_c0 = q64_add_x8(g0_c0, p0_0);
+                g0_c1 = q64_add_x8(g0_c1, p0_1);
+
+                let a2_0 = q64_sub_x8(q64_add_x8(a1_0, a1_0), a0_0);
+                let a2_1 = q64_sub_x8(q64_add_x8(a1_1, a1_1), a0_1);
+                let b2_0 = q64_sub_x8(q64_add_x8(b1_0, b1_0), b0_0);
+                let b2_1 = q64_sub_x8(q64_add_x8(b1_1, b1_1), b0_1);
+                let (p2_0, p2_1) = q64ext_mul_x8(a2_0, a2_1, b2_0, b2_1);
+                g2_c0 = q64_add_x8(g2_c0, p2_0);
+                g2_c1 = q64_add_x8(g2_c1, p2_1);
+                i += 8;
+            }
+
+            let mut g0 = Q64Ext {
+                c0: hsum_q64_x8(g0_c0),
+                c1: hsum_q64_x8(g0_c1),
+            };
+            let mut g2 = Q64Ext {
+                c0: hsum_q64_x8(g2_c0),
+                c1: hsum_q64_x8(g2_c1),
+            };
+            while i < end {
+                let a0 = a[2 * i];
+                let a1 = a[2 * i + 1];
+                let b0 = b[2 * i];
+                let b1 = b[2 * i + 1];
+                g0 = g0.add(a0.mul(b0));
+                let a2 = a1.add(a1).sub(a0);
+                let b2 = b1.add(b1).sub(b0);
+                g2 = g2.add(a2.mul(b2));
+                i += 1;
+            }
+            (g0, g2)
+        }
+    }
+
+    /// 8-wide AVX-512 Round-k fold for `prove_deg2_q64_small`: folds pairs `(2*i, 2*i+1)` into `(a_dst, b_dst)`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn sumcheck_roundk_fold_avx512(
+        a_src: &[Q64Ext],
+        b_src: &[Q64Ext],
+        a_dst: &mut [Q64Ext],
+        b_dst: &mut [Q64Ext],
+        base: usize,
+        r: Q64Ext,
+    ) {
+        unsafe {
+            let n = a_dst.len();
+            let r0 = _mm512_set1_epi64(r.c0 as i64);
+            let r1 = _mm512_set1_epi64(r.c1 as i64);
+            let ap = a_src.as_ptr();
+            let bp = b_src.as_ptr();
+            let adp = a_dst.as_mut_ptr();
+            let bdp = b_dst.as_mut_ptr();
+            let n8 = n & !7;
+            let mut off = 0usize;
+            while off < n8 {
+                let i = base + off;
+                let (a0_0, a0_1, a1_0, a1_1) = load8_pairs_q64ext_soa(ap.add(2 * i));
+                let da0 = q64_sub_x8(a1_0, a0_0);
+                let da1 = q64_sub_x8(a1_1, a0_1);
+                let (ma0, ma1) = q64ext_mul_x8(r0, r1, da0, da1);
+                store8_q64ext_soa(adp.add(off), q64_add_x8(a0_0, ma0), q64_add_x8(a0_1, ma1));
+
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+                let db0 = q64_sub_x8(b1_0, b0_0);
+                let db1 = q64_sub_x8(b1_1, b0_1);
+                let (mb0, mb1) = q64ext_mul_x8(r0, r1, db0, db1);
+                store8_q64ext_soa(bdp.add(off), q64_add_x8(b0_0, mb0), q64_add_x8(b0_1, mb1));
+                off += 8;
+            }
+            while off < n {
+                let i = base + off;
+                let a0 = a_src[2 * i];
+                let a1 = a_src[2 * i + 1];
+                a_dst[off] = a0.add(r.mul(a1.sub(a0)));
+                let b0 = b_src[2 * i];
+                let b1 = b_src[2 * i + 1];
+                b_dst[off] = b0.add(r.mul(b1.sub(b0)));
+                off += 1;
+            }
+        }
+    }
+
+    /// Convert 8 signed `i64`s (`|v| < q`) into canonical `F_q` lanes in `__m512i`!
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn q64_from_i64_x8(v: __m512i) -> __m512i {
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let vq = _mm512_set1_epi64(Q64_P as i64);
+            let neg = _mm512_cmplt_epi64_mask(v, zero);
+            // For negative `v` (`-q < v < 0`): `v.wrapping_add(Q64_P) == Q64_P - |v|`!
+            _mm512_mask_add_epi64(v, neg, v, vq)
+        }
+    }
+
+    /// 8-wide AVX-512 Round-0 evaluation (`a_small: &[i64]`, `b: &[Q64Ext]`) for `prove_deg2_q64_small`!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn sumcheck_round0_eval_avx512(
+        a_small: &[i64],
+        b: &[Q64Ext],
+        start: usize,
+        end: usize,
+    ) -> (Q64Ext, Q64Ext) {
+        unsafe {
+            let mut g0_c0 = _mm512_setzero_si512();
+            let mut g0_c1 = _mm512_setzero_si512();
+            let mut g2_c0 = _mm512_setzero_si512();
+            let mut g2_c1 = _mm512_setzero_si512();
+
+            let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let ap = a_small.as_ptr();
+            let bp = b.as_ptr();
+            let end8 = start + ((end - start) & !7);
+            let mut i = start;
+            while i < end8 {
+                let aw0 = _mm512_loadu_si512(ap.add(2 * i) as *const __m512i);
+                let aw1 = _mm512_loadu_si512(ap.add(2 * i + 8) as *const __m512i);
+                let a0_i = _mm512_permutex2var_epi64(aw0, idx_even, aw1);
+                let a1_i = _mm512_permutex2var_epi64(aw0, idx_odd, aw1);
+                let a2_i = _mm512_sub_epi64(_mm512_add_epi64(a1_i, a1_i), a0_i);
+
+                let a0_q = q64_from_i64_x8(a0_i);
+                let a2_q = q64_from_i64_x8(a2_i);
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+
+                g0_c0 = q64_add_x8(g0_c0, q64_mul_x8(b0_0, a0_q));
+                g0_c1 = q64_add_x8(g0_c1, q64_mul_x8(b0_1, a0_q));
+
+                let b2_0 = q64_sub_x8(q64_add_x8(b1_0, b1_0), b0_0);
+                let b2_1 = q64_sub_x8(q64_add_x8(b1_1, b1_1), b0_1);
+                g2_c0 = q64_add_x8(g2_c0, q64_mul_x8(b2_0, a2_q));
+                g2_c1 = q64_add_x8(g2_c1, q64_mul_x8(b2_1, a2_q));
+                i += 8;
+            }
+
+            let mut g0 = Q64Ext {
+                c0: hsum_q64_x8(g0_c0),
+                c1: hsum_q64_x8(g0_c1),
+            };
+            let mut g2 = Q64Ext {
+                c0: hsum_q64_x8(g2_c0),
+                c1: hsum_q64_x8(g2_c1),
+            };
+            while i < end {
+                let a0 = a_small[2 * i];
+                let a1 = a_small[2 * i + 1];
+                let b0 = b[2 * i];
+                let b1 = b[2 * i + 1];
+                if a0 != 0 {
+                    g0 = g0.add(b0.scale_i64(a0));
+                }
+                let a2 = 2 * a1 - a0;
+                if a2 != 0 {
+                    g2 = g2.add(b1.add(b1).sub(b0).scale_i64(a2));
+                }
+                i += 1;
+            }
+            (g0, g2)
+        }
+    }
+
+    /// 8-wide AVX-512 Round-0 fold (`a_small: &[i64]`, `b: &[Q64Ext]`) for `prove_deg2_q64_small`!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn sumcheck_round0_fold_avx512(
+        a_small: &[i64],
+        b_src: &[Q64Ext],
+        a_dst: &mut [Q64Ext],
+        b_dst: &mut [Q64Ext],
+        base: usize,
+        r0: Q64Ext,
+    ) {
+        unsafe {
+            let n = a_dst.len();
+            let vr0 = _mm512_set1_epi64(r0.c0 as i64);
+            let vr1 = _mm512_set1_epi64(r0.c1 as i64);
+            let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+            let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+            let ap = a_small.as_ptr();
+            let bp = b_src.as_ptr();
+            let adp = a_dst.as_mut_ptr();
+            let bdp = b_dst.as_mut_ptr();
+            let n8 = n & !7;
+            let mut off = 0usize;
+            while off < n8 {
+                let i = base + off;
+                let aw0 = _mm512_loadu_si512(ap.add(2 * i) as *const __m512i);
+                let aw1 = _mm512_loadu_si512(ap.add(2 * i + 8) as *const __m512i);
+                let a0_i = _mm512_permutex2var_epi64(aw0, idx_even, aw1);
+                let a1_i = _mm512_permutex2var_epi64(aw0, idx_odd, aw1);
+                let da_q = q64_from_i64_x8(_mm512_sub_epi64(a1_i, a0_i));
+                let a0_q = q64_from_i64_x8(a0_i);
+                let fa0 = q64_add_x8(a0_q, q64_mul_x8(vr0, da_q));
+                let fa1 = q64_mul_x8(vr1, da_q);
+                store8_q64ext_soa(adp.add(off), fa0, fa1);
+
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+                let db0 = q64_sub_x8(b1_0, b0_0);
+                let db1 = q64_sub_x8(b1_1, b0_1);
+                let (mb0, mb1) = q64ext_mul_x8(vr0, vr1, db0, db1);
+                store8_q64ext_soa(bdp.add(off), q64_add_x8(b0_0, mb0), q64_add_x8(b0_1, mb1));
+                off += 8;
+            }
+            while off < n {
+                let i = base + off;
+                let a0 = a_small[2 * i];
+                let a1 = a_small[2 * i + 1];
+                a_dst[off] = Q64Ext::from_i64(a0).add(r0.scale_i64(a1 - a0));
+                let b0 = b_src[2 * i];
+                let b1 = b_src[2 * i + 1];
+                b_dst[off] = b0.add(r0.mul(b1.sub(b0)));
+                off += 1;
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 `adjT` kernel for Bridge 1 (`c0..c0+8` contiguous in `aext`, `B8_W1 = 256` scaling)!
+    /// Computes `out_chunk[dc * 2*ms + j] = sum_t ±aext[(k<<2) + c0 + dc]` and `out_chunk[dc * 2*ms + ms + j] = 256 * val`!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn adj_t_8cols_avx512(
+        aext: &[Q64Ext],
+        c0: usize,
+        cs_pos: &[[u8; 40]],
+        cs_sgn: &[[i8; 40]],
+        out_chunk: &mut [Q64Ext],
+        ms: usize,
+    ) {
+        debug_assert_eq!(out_chunk.len(), 8 * 2 * ms);
+        let slot_stride = 2 * ms;
+        unsafe {
+            let v256 = _mm512_set1_epi64(256);
+            let aext_ptr = aext.as_ptr();
+            let mut val0 = [0u64; 8];
+            let mut val1 = [0u64; 8];
+            let mut sc0 = [0u64; 8];
+            let mut sc1 = [0u64; 8];
+            for j in 0..ms {
+                let pos = &cs_pos[j];
+                let sgn = &cs_sgn[j];
+                let mut acc0 = _mm512_setzero_si512();
+                let mut acc1 = _mm512_setzero_si512();
+                for t in 0..40 {
+                    let k = pos[t] as usize;
+                    let sg = sgn[t];
+                    let signed_s = if (k & 1) == 0 { sg } else { -sg };
+                    let (v0, v1) = load8_q64ext_soa(aext_ptr.add((k << 2) + c0));
+                    if signed_s > 0 {
+                        acc0 = q64_add_x8(acc0, v0);
+                        acc1 = q64_add_x8(acc1, v1);
+                    } else {
+                        acc0 = q64_sub_x8(acc0, v0);
+                        acc1 = q64_sub_x8(acc1, v1);
+                    }
+                }
+                let s0 = q64_mul_x8(acc0, v256);
+                let s1 = q64_mul_x8(acc1, v256);
+                _mm512_storeu_si512(val0.as_mut_ptr() as *mut __m512i, acc0);
+                _mm512_storeu_si512(val1.as_mut_ptr() as *mut __m512i, acc1);
+                _mm512_storeu_si512(sc0.as_mut_ptr() as *mut __m512i, s0);
+                _mm512_storeu_si512(sc1.as_mut_ptr() as *mut __m512i, s1);
+                for dc in 0..8 {
+                    let base = dc * slot_stride + j;
+                    out_chunk[base] = Q64Ext { c0: val0[dc], c1: val1[dc] };
+                    out_chunk[base + ms] = Q64Ext { c0: sc0[dc], c1: sc1[dc] };
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 5. 8-wide AVX-512 31-bit Montgomery `S648` NTT (`ExactS648Mul64` `quot`)
+    // =========================================================================
+
+    /// 8-wide 31-bit Montgomery multiply: inputs `a, b in [0, p)` (`p < 2^31`) in low 32 bits of `u64` lanes!
+    /// `pinv = -p^{-1} mod 2^32`. Returns `a * b * 2^{-32} mod p` in `[0, p)` (3 `vpmuludq`, ZERO divisions!).
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn mont31_mul_x8(a: __m512i, b: __m512i, vp: __m512i, vpinv: __m512i) -> __m512i {
+        unsafe {
+            let prod = _mm512_mul_epu32(a, b); // < p^2 < 2^62
+            let m = _mm512_mul_epu32(prod, vpinv); // low 32 bits = (prod * pinv) mod 2^32
+            let mp = _mm512_mul_epu32(m, vp);
+            let t = _mm512_srli_epi64(_mm512_add_epi64(prod, mp), 32); // < 2p
+            let ge = _mm512_cmpge_epu64_mask(t, vp);
+            _mm512_mask_sub_epi64(t, ge, t, vp)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn mod31_add_x8(a: __m512i, b: __m512i, vp: __m512i) -> __m512i {
+        unsafe {
+            let s = _mm512_add_epi64(a, b);
+            let ge = _mm512_cmpge_epu64_mask(s, vp);
+            _mm512_mask_sub_epi64(s, ge, s, vp)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn mod31_sub_x8(a: __m512i, b: __m512i, vp: __m512i) -> __m512i {
+        unsafe {
+            let d = _mm512_sub_epi64(a, b);
+            let lt = _mm512_cmplt_epu64_mask(a, b);
+            _mm512_mask_add_epi64(d, lt, d, vp)
+        }
+    }
+
+    /// 8-wide AVX-512 Montgomery radix-3 forward `S648` NTT!
+    /// All twiddles (`w3_m`, `r3_a1_m`, `r3_a2_m`) are pre-scaled by `R = 2^32 mod p`.
+    /// Input `buf: &mut [__m512i; 81]` holds Levels 0..2 output in standard `[0, p)` (or Montgomery form);
+    /// Output is in the SAME domain (standard if inputs are standard, Montgomery if inputs are Montgomery)!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn ntt648_radix3_fwd_mont_avx512(
+        buf: &mut [__m512i; S648_N81],
+        p: u64,
+        pinv: u64,
+        w3_m: u64,
+        r3_a1_m: &[Vec<[u64; 8]>; 4],
+        r3_a2_m: &[Vec<[u64; 8]>; 4],
+    ) {
+        unsafe {
+            let vp = _mm512_set1_epi64(p as i64);
+            let vpinv = _mm512_set1_epi64(pinv as i64);
+            let vw3 = _mm512_set1_epi64(w3_m as i64);
+            let mut step = 27usize;
+            for s in 0..4 {
+                let n_blks = r3_a1_m[s].len();
+                let stride = step * 3;
+                for blk in 0..n_blks {
+                    let a1 = _mm512_loadu_si512(r3_a1_m[s][blk].as_ptr() as *const __m512i);
+                    let a2 = _mm512_loadu_si512(r3_a2_m[s][blk].as_ptr() as *const __m512i);
+                    let base = blk * stride;
+                    for j in 0..step {
+                        let i0 = base + j;
+                        let i1 = i0 + step;
+                        let i2 = i1 + step;
+                        let x0 = buf[i0];
+                        let t1 = mont31_mul_x8(buf[i1], a1, vp, vpinv);
+                        let t2 = mont31_mul_x8(buf[i2], a2, vp, vpinv);
+                        let sum12 = mod31_add_x8(t1, t2, vp);
+                        let y0 = mod31_add_x8(x0, sum12, vp);
+                        let diff12 = mod31_sub_x8(t1, t2, vp);
+                        let d = mont31_mul_x8(diff12, vw3, vp, vpinv);
+                        let y1 = mod31_add_x8(mod31_sub_x8(x0, t2, vp), d, vp);
+                        let y2 = mod31_sub_x8(mod31_sub_x8(x0, t1, vp), d, vp);
+                        buf[i0] = y0;
+                        buf[i1] = y1;
+                        buf[i2] = y2;
+                    }
+                }
+                step /= 3;
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Levels 0..2 + radix-3 forward `S648` NTT on `i16` coefficients, returning Montgomery-ready `[__m512i; 81]`!
+    /// Twiddles `w6_m`, `l1_m`, `l2_m` are pre-scaled by `R = 2^32 mod p`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn ntt648_fwd_i16_avx512(
+        coeffs: &[i16; S648_D],
+        p: u64,
+        pinv: u64,
+        w6_m: u64,
+        l1_m: [u64; 2],
+        l2_m: [u64; 4],
+        w3_m: u64,
+        r3_a1_m: &[Vec<[u64; 8]>; 4],
+        r3_a2_m: &[Vec<[u64; 8]>; 4],
+    ) -> [__m512i; S648_N81] {
+        unsafe {
+            let mut buf = [_mm512_setzero_si512(); S648_N81];
+            let p_i = p as i64;
+            let mont_sc = |a: u64, b_m: u64| -> u64 {
+                let prod = a * b_m;
+                let m = ((prod as u32).wrapping_mul(pinv as u32)) as u64;
+                let t = (prod + m * p) >> 32;
+                if t >= p { t - p } else { t }
+            };
+            let add_p = |a: u64, b: u64| -> u64 {
+                let s = a + b;
+                if s >= p { s - p } else { s }
+            };
+            let sub_p = |a: u64, b: u64| -> u64 {
+                if a >= b { a - b } else { a + p - b }
+            };
+            let mut row = [0u64; 8];
+            for i in 0..S648_N81 {
+                let mut v = [0u64; 8];
+                for k in 0..8 {
+                    let c = coeffs[i + S648_N81 * k] as i64;
+                    v[k] = if c >= 0 { c as u64 } else { (c + p_i) as u64 };
+                }
+                let mut l0 = [0u64; 8];
+                for j in 0..4 {
+                    let a = v[j];
+                    let b = v[j + 4];
+                    let t = mont_sc(b, w6_m);
+                    l0[j] = add_p(a, t);
+                    l0[j + 4] = sub_p(add_p(a, b), t);
+                }
+                let mut l1 = [0u64; 8];
+                for blk in 0..2 {
+                    let z = l1_m[blk];
+                    let base = blk * 4;
+                    for j in 0..2 {
+                        let a = l0[base + j];
+                        let b = l0[base + j + 2];
+                        let t = mont_sc(b, z);
+                        l1[base + j] = add_p(a, t);
+                        l1[base + j + 2] = sub_p(a, t);
+                    }
+                }
+                for blk in 0..4 {
+                    let z = l2_m[blk];
+                    let base = blk * 2;
+                    let a = l1[base];
+                    let b = l1[base + 1];
+                    let t = mont_sc(b, z);
+                    row[base] = add_p(a, t);
+                    row[base + 1] = sub_p(a, t);
+                }
+                buf[i] = _mm512_loadu_si512(row.as_ptr() as *const __m512i);
+            }
+            ntt648_radix3_fwd_mont_avx512(&mut buf, p, pinv, w3_m, r3_a1_m, r3_a2_m);
+            buf
+        }
+    }
+
+    /// 8-wide AVX-512 Levels 0..2 + radix-3 forward `S648` NTT on small `i64` coefficients (`|c| < p`)!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn ntt648_fwd_i64_avx512(
+        coeffs: &[i64; S648_D],
+        p: u64,
+        pinv: u64,
+        w6_m: u64,
+        l1_m: [u64; 2],
+        l2_m: [u64; 4],
+        w3_m: u64,
+        r3_a1_m: &[Vec<[u64; 8]>; 4],
+        r3_a2_m: &[Vec<[u64; 8]>; 4],
+    ) -> [__m512i; S648_N81] {
+        unsafe {
+            let mut buf = [_mm512_setzero_si512(); S648_N81];
+            let p_i = p as i64;
+            let mont_sc = |a: u64, b_m: u64| -> u64 {
+                let prod = a * b_m;
+                let m = ((prod as u32).wrapping_mul(pinv as u32)) as u64;
+                let t = (prod + m * p) >> 32;
+                if t >= p { t - p } else { t }
+            };
+            let add_p = |a: u64, b: u64| -> u64 {
+                let s = a + b;
+                if s >= p { s - p } else { s }
+            };
+            let sub_p = |a: u64, b: u64| -> u64 {
+                if a >= b { a - b } else { a + p - b }
+            };
+            let mut row = [0u64; 8];
+            for i in 0..S648_N81 {
+                let mut v = [0u64; 8];
+                for k in 0..8 {
+                    let c = coeffs[i + S648_N81 * k];
+                    v[k] = if c >= 0 && c < p_i {
+                        c as u64
+                    } else if c < 0 && c > -p_i {
+                        (c + p_i) as u64
+                    } else {
+                        c.rem_euclid(p_i) as u64
+                    };
+                }
+                let mut l0 = [0u64; 8];
+                for j in 0..4 {
+                    let a = v[j];
+                    let b = v[j + 4];
+                    let t = mont_sc(b, w6_m);
+                    l0[j] = add_p(a, t);
+                    l0[j + 4] = sub_p(add_p(a, b), t);
+                }
+                let mut l1 = [0u64; 8];
+                for blk in 0..2 {
+                    let z = l1_m[blk];
+                    let base = blk * 4;
+                    for j in 0..2 {
+                        let a = l0[base + j];
+                        let b = l0[base + j + 2];
+                        let t = mont_sc(b, z);
+                        l1[base + j] = add_p(a, t);
+                        l1[base + j + 2] = sub_p(a, t);
+                    }
+                }
+                for blk in 0..4 {
+                    let z = l2_m[blk];
+                    let base = blk * 2;
+                    let a = l1[base];
+                    let b = l1[base + 1];
+                    let t = mont_sc(b, z);
+                    row[base] = add_p(a, t);
+                    row[base + 1] = sub_p(a, t);
+                }
+                buf[i] = _mm512_loadu_si512(row.as_ptr() as *const __m512i);
+            }
+            ntt648_radix3_fwd_mont_avx512(&mut buf, p, pinv, w3_m, r3_a1_m, r3_a2_m);
+            buf
+        }
+    }
+
+    /// 8-wide AVX-512 Montgomery MAC: `acc[i] = mod31_add(acc[i], mont31_mul(a[i], b[i]))` over all `i in 0..81`!
+    /// Remember: if `a` and `b` are in standard `[0, p)` form, `mont31_mul(a, b) = a * b * R^{-1} mod p`,
+    /// so multiply the final reduced accumulator ONCE by `R mod p` (only 81 ops total — ZERO extra muls in loop!!).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn ntt648_mont_mac_avx512(
+        acc: &mut [__m512i; S648_N81],
+        a: &[__m512i; S648_N81],
+        b: &[__m512i; S648_N81],
+        p: u64,
+        pinv: u64,
+    ) {
+        unsafe {
+            let vp = _mm512_set1_epi64(p as i64);
+            let vpinv = _mm512_set1_epi64(pinv as i64);
+            for i in 0..S648_N81 {
+                let prod = mont31_mul_x8(a[i], b[i], vp, vpinv);
+                acc[i] = mod31_add_x8(acc[i], prod, vp);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 6. 8-wide AVX-512 `KN(32, 32)` Transpose & Verifier MLE Kernel
+    //    Uses pre-signed 16 KiB L1 tables (`(b << 6) | (sign << 5) | bucket`)
+    //    + hardware `vpgatherqq` + 128-bit carry-add -> ONE reduction per 32 blocks!
+    // =========================================================================
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn splitmix64_x8(mut z: __m512i) -> __m512i {
+        unsafe {
+        let c1 = _mm512_set1_epi64(0xBF58_476D_1CE4_E5B9u64 as i64);
+        let c2 = _mm512_set1_epi64(0x94D0_49BB_1331_11EBu64 as i64);
+        z = _mm512_mullo_epi64(_mm512_xor_si512(z, _mm512_srli_epi64(z, 30)), c1);
+        z = _mm512_mullo_epi64(_mm512_xor_si512(z, _mm512_srli_epi64(z, 27)), c2);
+        _mm512_xor_si512(z, _mm512_srli_epi64(z, 31))
+        }
+    }
+
+    /// Evaluate 8 consecutive columns `(base..base+8)` of `Pi^T * eta_signed` in parallel!
+    /// `eta0_signed` / `eta1_signed` have length 2048:
+    ///   `eta_signed[(b << 6) | bucket]      = +eta[(b << 5) | bucket] mod q`
+    ///   `eta_signed[(b << 6) | 32 | bucket] = -eta[(b << 5) | bucket] mod q`
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn kn_col8_dot_eta_x8(
+        k0: u64,
+        k1: u64,
+        x_base: u64,
+        eta0_ptr: *const i64,
+        eta1_ptr: *const i64,
+    ) -> (__m512i, __m512i) {
+        unsafe {
+            let xv = _mm512_add_epi64(
+                _mm512_set1_epi64(x_base as i64),
+                _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7),
+            );
+            let mul_g = _mm512_set1_epi64(0x9E37_79B9_7F4A_7C15u64 as i64);
+            let vk0 = _mm512_set1_epi64(k0 as i64);
+            let base = _mm512_xor_si512(_mm512_mullo_epi64(xv, mul_g), vk0);
+            let d1 = _mm512_set1_epi64((k1 | 1) as i64);
+            let d2 = _mm512_set1_epi64(((k1 ^ 0xA076_1D64_78BD_642Fu64) | 1) as i64);
+            let mut w0 = splitmix64_x8(base);
+            let mut w1 = splitmix64_x8(_mm512_add_epi64(base, d1));
+            let mut w2 = splitmix64_x8(_mm512_add_epi64(base, d2));
+
+            let mask63 = _mm512_set1_epi64(63);
+            let mask15 = _mm512_set1_epi64(15);
+            let one = _mm512_set1_epi64(1);
+            let mut s0_lo = _mm512_setzero_si512();
+            let mut s0_hi = _mm512_setzero_si512();
+            let mut s1_lo = _mm512_setzero_si512();
+            let mut s1_hi = _mm512_setzero_si512();
+
+            macro_rules! accum_block {
+                ($b:expr, $bits6:expr) => {{
+                    let idx = _mm512_or_si512(_mm512_set1_epi64(($b << 6) as i64), $bits6);
+                    let v0 = _mm512_i64gather_epi64::<8>(idx, eta0_ptr);
+                    let v1 = _mm512_i64gather_epi64::<8>(idx, eta1_ptr);
+                    let n0 = _mm512_add_epi64(s0_lo, v0);
+                    let c0 = _mm512_cmplt_epu64_mask(n0, s0_lo);
+                    s0_lo = n0;
+                    s0_hi = _mm512_mask_add_epi64(s0_hi, c0, s0_hi, one);
+                    let n1 = _mm512_add_epi64(s1_lo, v1);
+                    let c1 = _mm512_cmplt_epu64_mask(n1, s1_lo);
+                    s1_lo = n1;
+                    s1_hi = _mm512_mask_add_epi64(s1_hi, c1, s1_hi, one);
+                }};
+            }
+
+            for b in 0..10usize {
+                accum_block!(b, _mm512_and_si512(w0, mask63));
+                w0 = _mm512_srli_epi64(w0, 6);
+            }
+            for b in 10..20usize {
+                accum_block!(b, _mm512_and_si512(w1, mask63));
+                w1 = _mm512_srli_epi64(w1, 6);
+            }
+            for b in 20..30usize {
+                accum_block!(b, _mm512_and_si512(w2, mask63));
+                w2 = _mm512_srli_epi64(w2, 6);
+            }
+            let rem = _mm512_or_si512(
+                _mm512_and_si512(w0, mask15),
+                _mm512_or_si512(
+                    _mm512_slli_epi64(_mm512_and_si512(w1, mask15), 4),
+                    _mm512_slli_epi64(_mm512_and_si512(w2, mask15), 8),
+                ),
+            );
+            accum_block!(30usize, _mm512_and_si512(rem, mask63));
+            accum_block!(31usize, _mm512_and_si512(_mm512_srli_epi64(rem, 6), mask63));
+
+            (q64_reduce128_x8(s0_lo, s0_hi), q64_reduce128_x8(s1_lo, s1_hi))
+        }
+    }
+
+    /// 8-wide AVX-512 `dst[off] += (Pi^T eta_signed)[x_base + off]` for `off in 0..dst.len()`!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn kn_add_scaled_transpose_avx512(
+        k0: u64,
+        k1: u64,
+        x_base: usize,
+        eta0_signed: &[u64; 2048],
+        eta1_signed: &[u64; 2048],
+        dst: &mut [Q64Ext],
+    ) {
+        unsafe {
+            let n = dst.len();
+            let n8 = n & !7;
+            let e0p = eta0_signed.as_ptr() as *const i64;
+            let e1p = eta1_signed.as_ptr() as *const i64;
+            let dp = dst.as_mut_ptr();
+            let mut off = 0usize;
+            while off < n8 {
+                let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, e0p, e1p);
+                let (d0, d1) = load8_q64ext_soa(dp.add(off));
+                store8_q64ext_soa(dp.add(off), q64_add_x8(d0, c0), q64_add_x8(d1, c1));
+                off += 8;
+            }
+            // Tail (`< 8` elements)
+            while off < n {
+                let x = (x_base + off) as u64;
+                let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, x, e0p, e1p);
+                let mut t0 = [0u64; 8];
+                let mut t1 = [0u64; 8];
+                _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
+                _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
+                let rem = n - off;
+                for r in 0..rem {
+                    dst[off + r] = dst[off + r].add(Q64Ext { c0: t0[r], c1: t1[r] });
+                }
+                break;
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 verifier block evaluation: `sum_{off=0..len} (Pi^T eta)[x_base + off] * eq_lo[off]`!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn kn_eval_transpose_block_avx512(
+        k0: u64,
+        k1: u64,
+        x_base: usize,
+        len: usize,
+        eta0_signed: &[u64; 2048],
+        eta1_signed: &[u64; 2048],
+        eq_lo: &[Q64Ext],
+    ) -> Q64Ext {
+        unsafe {
+            let e0p = eta0_signed.as_ptr() as *const i64;
+            let e1p = eta1_signed.as_ptr() as *const i64;
+            let eqp = eq_lo.as_ptr();
+            let mut acc0 = _mm512_setzero_si512();
+            let mut acc1 = _mm512_setzero_si512();
+            let n8 = len & !7;
+            let mut off = 0usize;
+            while off < n8 {
+                let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, e0p, e1p);
+                let (q0, q1) = load8_q64ext_soa(eqp.add(off));
+                let (p0, p1) = q64ext_mul_x8(c0, c1, q0, q1);
+                acc0 = q64_add_x8(acc0, p0);
+                acc1 = q64_add_x8(acc1, p1);
+                off += 8;
+            }
+            let mut out = Q64Ext {
+                c0: hsum_q64_x8(acc0),
+                c1: hsum_q64_x8(acc1),
+            };
+            if off < len {
+                let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, e0p, e1p);
+                let mut t0 = [0u64; 8];
+                let mut t1 = [0u64; 8];
+                _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
+                _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
+                for r in 0..(len - off) {
+                    out = out.add(Q64Ext { c0: t0[r], c1: t1[r] }.mul(eq_lo[off + r]));
+                }
+            }
+            out
+        }
+    }
+
+    /// 8-wide AVX-512 `w_row` binary-evaluation adjoint accumulation:
+    /// For each `c in 0..162`, adds `(-1)^c * sum_{b in bits} alpha_e_ext[b + c]` into `row_w[(c << 2) + u]`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn add_alpha_e_row_weights_avx512(
+        ae_c0: &[u64; 324],
+        ae_c1: &[u64; 324],
+        bits: &[usize],
+        row_w: &mut [Q64Ext; S648_D],
+        u: usize,
+    ) {
+        unsafe {
+            let one = _mm512_set1_epi64(1);
+            let p0 = ae_c0.as_ptr();
+            let p1 = ae_c1.as_ptr();
+            let mut c_blk = 0usize;
+            while c_blk < 160 {
+                let mut s0_lo = _mm512_setzero_si512();
+                let mut s0_hi = _mm512_setzero_si512();
+                let mut s1_lo = _mm512_setzero_si512();
+                let mut s1_hi = _mm512_setzero_si512();
+                for &b in bits {
+                    let off = b + c_blk;
+                    let v0 = _mm512_loadu_si512(p0.add(off) as *const __m512i);
+                    let v1 = _mm512_loadu_si512(p1.add(off) as *const __m512i);
+                    let n0 = _mm512_add_epi64(s0_lo, v0);
+                    let m0 = _mm512_cmplt_epu64_mask(n0, s0_lo);
+                    s0_lo = n0;
+                    s0_hi = _mm512_mask_add_epi64(s0_hi, m0, s0_hi, one);
+                    let n1 = _mm512_add_epi64(s1_lo, v1);
+                    let m1 = _mm512_cmplt_epu64_mask(n1, s1_lo);
+                    s1_lo = n1;
+                    s1_hi = _mm512_mask_add_epi64(s1_hi, m1, s1_hi, one);
+                }
+                let r0 = q64_reduce128_x8(s0_lo, s0_hi);
+                let r1 = q64_reduce128_x8(s1_lo, s1_hi);
+                let mut t0 = [0u64; 8];
+                let mut t1 = [0u64; 8];
+                _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, r0);
+                _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, r1);
+                for k in 0..8 {
+                    let c = c_blk + k;
+                    let v = Q64Ext { c0: t0[k], c1: t1[k] };
+                    let sv = if (c & 1) == 0 { v } else { v.neg() };
+                    row_w[(c << 2) + u] = row_w[(c << 2) + u].add(sv);
+                }
+                c_blk += 8;
+            }
+            for c in 160..162 {
+                let mut acc = crate::field::q64::Q64ExtAcc::ZERO;
+                for &b in bits {
+                    acc.add_assign(Q64Ext {
+                        c0: *ae_c0.get_unchecked(b + c),
+                        c1: *ae_c1.get_unchecked(b + c),
+                    });
+                }
+                let v = acc.finalize();
+                let sv = if (c & 1) == 0 { v } else { v.neg() };
+                row_w[(c << 2) + u] = row_w[(c << 2) + u].add(sv);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::has_avx512_q64;
+    use super::x86::*;
+    use crate::field::goldilocks::{gl_add_nc, gl_canon, gl_mul_nc, gl_sub_nc, GOLDILOCKS_P};
+    use crate::field::q64::{
+        p2_add_nc, p2_canon, p2_mul_nc, p2_sub_nc, q_add, q_mul, q_sub, DualNegacyclicNtt128,
+        Q64Ext, P2, Q64_P, R128_D,
+    };
+    use crate::transcript::FastPrng;
+    use std::arch::x86_64::*;
+
+    #[test]
+    fn test_avx512_q64_gl_p2_sumcheck_bit_exact() {
+        if !has_avx512_q64() {
+            return;
+        }
+        let mut prng = FastPrng::from_seed(&[0x5Au8; 32], 123);
+        unsafe {
+            // 1. Goldilocks, P2, Q64, Q64Ext arithmetic including extreme edge values!
+            let edges_gl = [0u64, 1, 2, GOLDILOCKS_P - 1, GOLDILOCKS_P, u64::MAX - 1, u64::MAX, 0x1234_5678_9abc_def0];
+            let edges_p2 = [0u64, 1, 2, P2 - 1, P2, u64::MAX - 1, u64::MAX, 0xdead_beef_cafe_babe];
+            let edges_q = [0u64, 1, 2, Q64_P - 1, Q64_P - 2, 1u64 << 63, 0x8000_0000_0000_0001, 0x1234_5678_9abc_def0];
+
+            for round in 0..200 {
+                let mut a = [0u64; 8];
+                let mut b = [0u64; 8];
+                for i in 0..8 {
+                    if round == 0 {
+                        a[i] = edges_gl[i];
+                        b[i] = edges_gl[7 - i];
+                    } else if round == 1 {
+                        a[i] = edges_gl[i];
+                        b[i] = edges_gl[i];
+                    } else {
+                        a[i] = prng.next_u64();
+                        b[i] = prng.next_u64();
+                    }
+                }
+                let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
+                let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
+                let mut out = [0u64; 8];
+
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_mul_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], gl_canon(gl_mul_nc(a[i], b[i])), "gl_mul mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_add_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], gl_canon(gl_add_nc(a[i], b[i])), "gl_add mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_sub_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], gl_canon(gl_sub_nc(a[i], b[i])), "gl_sub mismatch");
+                }
+
+                // P2
+                if round == 0 {
+                    a = edges_p2;
+                    for i in 0..8 { b[i] = edges_p2[7 - i]; }
+                } else if round == 1 {
+                    a = edges_p2;
+                    b = edges_p2;
+                }
+                let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
+                let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_mul_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], p2_canon(p2_mul_nc(a[i], b[i])), "p2_mul mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_add_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], p2_canon(p2_add_nc(a[i], b[i])), "p2_add mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_sub_nc_x8(va, vb)));
+                for i in 0..8 {
+                    assert_eq!(out[i], p2_canon(p2_sub_nc(a[i], b[i])), "p2_sub mismatch");
+                }
+
+                // Q64 canonical inputs
+                for i in 0..8 {
+                    if round == 0 {
+                        a[i] = edges_q[i];
+                        b[i] = edges_q[7 - i];
+                    } else if round == 1 {
+                        a[i] = edges_q[i];
+                        b[i] = edges_q[i];
+                    } else {
+                        a[i] = prng.next_u64() % Q64_P;
+                        b[i] = prng.next_u64() % Q64_P;
+                    }
+                }
+                let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
+                let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, q64_mul_x8(va, vb));
+                for i in 0..8 {
+                    assert_eq!(out[i], q_mul(a[i], b[i]), "q64_mul mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, q64_add_x8(va, vb));
+                for i in 0..8 {
+                    assert_eq!(out[i], q_add(a[i], b[i]), "q64_add mismatch");
+                }
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, q64_sub_x8(va, vb));
+                for i in 0..8 {
+                    assert_eq!(out[i], q_sub(a[i], b[i]), "q64_sub mismatch");
+                }
+            }
+
+            // 2. DualNegacyclicNtt128 forward + inverse bit-exactness
+            let ntt = DualNegacyclicNtt128::new();
+            let mut p1_a = [0u64; R128_D];
+            let mut p2_a = [0u64; R128_D];
+            for i in 0..R128_D {
+                p1_a[i] = prng.next_u64() % GOLDILOCKS_P;
+                p2_a[i] = prng.next_u64() % P2;
+            }
+            let p1_orig = p1_a;
+            let p2_orig = p2_a;
+            gl_ntt128_fwd_avx512(&mut p1_a, &ntt.psi1_pow, &ntt.tw1_fwd);
+            gl_ntt128_inv_avx512(&mut p1_a, &ntt.psi1_inv_pow, &ntt.tw1_inv);
+            assert_eq!(p1_a, p1_orig, "gl_ntt128 roundtrip mismatch");
+
+            p2_ntt128_fwd_avx512(&mut p2_a, &ntt.psi2_pow, &ntt.tw2_fwd);
+            p2_ntt128_inv_avx512(&mut p2_a, &ntt.psi2_inv_pow, &ntt.tw2_inv);
+            assert_eq!(p2_a, p2_orig, "p2_ntt128 roundtrip mismatch");
+
+            // 3. Sumcheck round 0 & round k bit-exactness vs scalar!
+            let n = 64usize;
+            let a_i: Vec<i64> = (0..n).map(|_| (prng.next_u64() % 2001) as i64 - 1000).collect();
+            let b_e: Vec<Q64Ext> = (0..n)
+                .map(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+                .collect();
+            let (vg0, vg2) = sumcheck_round0_eval_avx512(&a_i, &b_e, 0, n / 2);
+            let (mut sg0, mut sg2) = (Q64Ext::ZERO, Q64Ext::ZERO);
+            for i in 0..(n / 2) {
+                sg0 = sg0.add(b_e[2 * i].scale_i64(a_i[2 * i]));
+                let a2 = 2 * a_i[2 * i + 1] - a_i[2 * i];
+                let b2 = b_e[2 * i + 1].add(b_e[2 * i + 1]).sub(b_e[2 * i]);
+                sg2 = sg2.add(b2.scale_i64(a2));
+            }
+            assert_eq!(vg0, sg0, "round0 g0 mismatch");
+            assert_eq!(vg2, sg2, "round0 g2 mismatch");
+
+            let r0 = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+            let mut va_next = vec![Q64Ext::ZERO; n / 2];
+            let mut vb_next = vec![Q64Ext::ZERO; n / 2];
+            sumcheck_round0_fold_avx512(&a_i, &b_e, &mut va_next, &mut vb_next, 0, r0);
+            for i in 0..(n / 2) {
+                let ea = Q64Ext::from_i64(a_i[2 * i]).add(r0.scale_i64(a_i[2 * i + 1] - a_i[2 * i]));
+                let eb = b_e[2 * i].add(r0.mul(b_e[2 * i + 1].sub(b_e[2 * i])));
+                assert_eq!(va_next[i], ea, "round0 fold a mismatch");
+                assert_eq!(vb_next[i], eb, "round0 fold b mismatch");
+            }
+
+            let (vkg0, vkg2) = sumcheck_roundk_eval_avx512(&va_next, &vb_next, 0, n / 4);
+            let (mut skg0, mut skg2) = (Q64Ext::ZERO, Q64Ext::ZERO);
+            for i in 0..(n / 4) {
+                skg0 = skg0.add(va_next[2 * i].mul(vb_next[2 * i]));
+                let a2 = va_next[2 * i + 1].add(va_next[2 * i + 1]).sub(va_next[2 * i]);
+                let b2 = vb_next[2 * i + 1].add(vb_next[2 * i + 1]).sub(vb_next[2 * i]);
+                skg2 = skg2.add(a2.mul(b2));
+            }
+            assert_eq!(vkg0, skg0, "roundk g0 mismatch");
+            assert_eq!(vkg2, skg2, "roundk g2 mismatch");
+        }
+    }
+}

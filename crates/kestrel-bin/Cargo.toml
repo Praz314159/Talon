@@ -1,0 +1,11 @@
+[package]
+name = "kestrel-bin"
+description = "Kestrel-Bin: O(log M)-RAM streaming post-quantum binary-field lattice polynomial commitment scheme."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+talon-math = { path = "../talon-math" }
+kestrel-pcs = { path = "../kestrel-pcs" }

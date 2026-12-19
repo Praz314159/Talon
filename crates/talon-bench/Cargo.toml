@@ -1,0 +1,13 @@
+[package]
+name = "talon-bench"
+description = "Unified benchmark CLI for Kestrel, Kestrel-Bin, and Peregrine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+talon-math = { path = "../talon-math" }
+kestrel-pcs = { path = "../kestrel-pcs" }
+kestrel-bin = { path = "../kestrel-bin" }
+peregrine = { path = "../peregrine" }

@@ -1,0 +1,10 @@
+[package]
+name = "kestrel-pcs"
+description = "Kestrel: Linear-time post-quantum lattice polynomial commitment scheme with modular Kane-Nelson denominator reset."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+talon-math = { path = "../talon-math" }

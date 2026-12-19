@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check workspace (zero warnings)
+        run: cargo check --workspace --all-targets
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Run release test suite
+        run: cargo test --workspace --release
+      - name: Smoke test talon-bench CLI
+        run: cargo run --release -p talon-bench -- --suite all --max-mu 20 --packed

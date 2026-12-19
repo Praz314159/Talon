@@ -1,0 +1,623 @@
+//! Hardware-accelerated unstructured Kane–Nelson `KN(32, 32)` sparse JL projections
+//! (1-level flat and 2-level composed `O(sqrt(N))`-verifiable projections over `Z` and `F_{q^2}`).
+
+use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
+use crate::field::q64::{build_eq_table_q64_lsb, q_reduce128, Q64Ext, Q64ExtAcc, Q64_P};
+#[cfg(target_arch = "x86_64")]
+use crate::field::q64::q_neg;
+use crate::transcript::Transcript;
+use crate::wire::packed_signed_bytes;
+
+#[inline(always)]
+fn q_reduce_i128(v: i128) -> u64 {
+    if v >= 0 {
+        q_reduce128(v as u128)
+    } else {
+        let r = q_reduce128(v.unsigned_abs());
+        if r == 0 { 0 } else { Q64_P - r }
+    }
+}
+
+/// Number of hash blocks `s = 32` in `KN(32, 32)`.
+pub const KN_S: usize = 32;
+/// Buckets per block `B = 32` in `KN(32, 32)`.
+pub const KN_B: usize = 32;
+/// Output dimension `n_out = s * B = 1024`.
+pub const KN_OUT: usize = KN_S * KN_B;
+/// Exact completeness factor `||Pi w||_2 <= 10 * ||w||_2` (Theorem 3.7).
+pub const KN_COMPLETENESS_FACTOR: u128 = 10;
+/// Exact soundness slack `||w*||_2 <= 5 * beta` for 1-level `KN(32, 32)`.
+pub const KN_SOUNDNESS_FACTOR: u128 = 5;
+
+/// Squared Euclidean norm `||v||_2^2` in `u128`.
+#[inline]
+pub fn l2_norm_sq_i64(v: &[i64]) -> u128 {
+    let mut s = 0u128;
+    for &x in v {
+        let a = x.unsigned_abs() as u128;
+        s += a * a;
+    }
+    s
+}
+
+/// Exact unstructured `KN(32, 32)` matrix (`s = 32`, `B = 32`, `n_out = 1024`),
+/// streamed deterministically from a 32-byte Fiat–Shamir seed with ZERO heap matrix storage!
+#[derive(Clone, Debug)]
+pub struct Kn32x32 {
+    pub seed: [u8; 32],
+    pub active_len: usize,
+}
+
+impl Kn32x32 {
+    pub fn sample(tr: &mut Transcript, label: &[u8], active_len: usize) -> Self {
+        let seed = tr.challenge_seed(label);
+        Self { seed, active_len }
+    }
+
+    /// Generate 3 packed `u64` words (192 bits = 32 buckets x (5-bit slot + 1-bit sign))
+    /// for coordinate `x`, using fast splitmix64 keyed by `(k0, k1, x)`.
+    #[inline(always)]
+    fn col_words(k0: u64, k1: u64, x: u64) -> (u64, u64, u64) {
+        #[inline(always)]
+        fn mix(mut z: u64) -> u64 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let base = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
+        let w0 = mix(base);
+        let w1 = mix(base.wrapping_add(k1 | 1));
+        let w2 = mix(base.wrapping_add((k1 ^ 0xA076_1D64_78BD_642F) | 1));
+        (w0, w1, w2)
+    }
+
+    #[inline(always)]
+    fn keys(&self) -> (u64, u64) {
+        let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
+            ^ u64::from_le_bytes(self.seed[16..24].try_into().unwrap());
+        (k0, k1)
+    }
+
+    /// Prover: compute exact `y = Pi * w in Z^{1024}` (parallelized across chunks of `w[..active_len]`).
+    pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
+        let n = self.active_len;
+        debug_assert!(w.len() >= n);
+        let (k0, k1) = self.keys();
+        const CHUNK: usize = 8192;
+        let n_chunks = (n + CHUNK - 1) / CHUNK;
+
+        let partials: Vec<[i128; KN_OUT]> = if n_chunks >= 2 {
+            par_map_range(n_chunks, |ci| {
+                let start = ci * CHUNK;
+                let end = (start + CHUNK).min(n);
+                let mut loc = [0i128; KN_OUT];
+                for x in start..end {
+                    let v = w[x];
+                    if v == 0 {
+                        continue;
+                    }
+                    let vi = v as i128;
+                    let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
+                    for b in 0..10 {
+                        let idx = (b << 5) | ((w0 & 31) as usize);
+                        let m = -(((w0 >> 5) & 1) as i128);
+                        loc[idx] += (vi ^ m).wrapping_sub(m);
+                        w0 >>= 6;
+                    }
+                    for b in 10..20 {
+                        let idx = (b << 5) | ((w1 & 31) as usize);
+                        let m = -(((w1 >> 5) & 1) as i128);
+                        loc[idx] += (vi ^ m).wrapping_sub(m);
+                        w1 >>= 6;
+                    }
+                    for b in 20..30 {
+                        let idx = (b << 5) | ((w2 & 31) as usize);
+                        let m = -(((w2 >> 5) & 1) as i128);
+                        loc[idx] += (vi ^ m).wrapping_sub(m);
+                        w2 >>= 6;
+                    }
+                    let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+                    let i30 = (30 << 5) | ((rem & 31) as usize);
+                    let m30 = -(((rem >> 5) & 1) as i128);
+                    loc[i30] += (vi ^ m30).wrapping_sub(m30);
+                    let rem2 = rem >> 6;
+                    let i31 = (31 << 5) | ((rem2 & 31) as usize);
+                    let m31 = -(((rem2 >> 5) & 1) as i128);
+                    loc[i31] += (vi ^ m31).wrapping_sub(m31);
+                }
+                loc
+            })
+        } else {
+            let mut loc = [0i128; KN_OUT];
+            for x in 0..n {
+                let v = w[x];
+                if v == 0 {
+                    continue;
+                }
+                let vi = v as i128;
+                let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
+                for b in 0..10 {
+                    let idx = (b << 5) | ((w0 & 31) as usize);
+                    let m = -(((w0 >> 5) & 1) as i128);
+                    loc[idx] += (vi ^ m).wrapping_sub(m);
+                    w0 >>= 6;
+                }
+                for b in 10..20 {
+                    let idx = (b << 5) | ((w1 & 31) as usize);
+                    let m = -(((w1 >> 5) & 1) as i128);
+                    loc[idx] += (vi ^ m).wrapping_sub(m);
+                    w1 >>= 6;
+                }
+                for b in 20..30 {
+                    let idx = (b << 5) | ((w2 & 31) as usize);
+                    let m = -(((w2 >> 5) & 1) as i128);
+                    loc[idx] += (vi ^ m).wrapping_sub(m);
+                    w2 >>= 6;
+                }
+                let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+                let i30 = (30 << 5) | ((rem & 31) as usize);
+                let m30 = -(((rem >> 5) & 1) as i128);
+                loc[i30] += (vi ^ m30).wrapping_sub(m30);
+                let rem2 = rem >> 6;
+                let i31 = (31 << 5) | ((rem2 & 31) as usize);
+                let m31 = -(((rem2 >> 5) & 1) as i128);
+                loc[i31] += (vi ^ m31).wrapping_sub(m31);
+            }
+            vec![loc]
+        };
+
+        let mut out = vec![0i64; KN_OUT];
+        for p in partials {
+            for i in 0..KN_OUT {
+                out[i] += p[i] as i64;
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn col_dot_eta(k0: u64, k1: u64, x: u64, eta0: &[i128; KN_OUT], eta1: &[i128; KN_OUT]) -> Q64Ext {
+        let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x);
+        let mut s0 = 0i128;
+        let mut s1 = 0i128;
+        for b in 0..10 {
+            let idx = (b << 5) | ((w0 & 31) as usize);
+            let m = -(((w0 >> 5) & 1) as i128);
+            s0 += (eta0[idx] ^ m).wrapping_sub(m);
+            s1 += (eta1[idx] ^ m).wrapping_sub(m);
+            w0 >>= 6;
+        }
+        for b in 10..20 {
+            let idx = (b << 5) | ((w1 & 31) as usize);
+            let m = -(((w1 >> 5) & 1) as i128);
+            s0 += (eta0[idx] ^ m).wrapping_sub(m);
+            s1 += (eta1[idx] ^ m).wrapping_sub(m);
+            w1 >>= 6;
+        }
+        for b in 20..30 {
+            let idx = (b << 5) | ((w2 & 31) as usize);
+            let m = -(((w2 >> 5) & 1) as i128);
+            s0 += (eta0[idx] ^ m).wrapping_sub(m);
+            s1 += (eta1[idx] ^ m).wrapping_sub(m);
+            w2 >>= 6;
+        }
+        let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+        let i30 = (30 << 5) | ((rem & 31) as usize);
+        let m30 = -(((rem >> 5) & 1) as i128);
+        s0 += (eta0[i30] ^ m30).wrapping_sub(m30);
+        s1 += (eta1[i30] ^ m30).wrapping_sub(m30);
+        let rem2 = rem >> 6;
+        let i31 = (31 << 5) | ((rem2 & 31) as usize);
+        let m31 = -(((rem2 >> 5) & 1) as i128);
+        s0 += (eta0[i31] ^ m31).wrapping_sub(m31);
+        s1 += (eta1[i31] ^ m31).wrapping_sub(m31);
+        Q64Ext {
+            c0: q_reduce_i128(s0),
+            c1: q_reduce_i128(s1),
+        }
+    }
+
+    /// Branchless L1-cached serial `apply_i64` (used inside parallel outer-block loops of `Kn2Level`).
+    pub fn apply_i64_serial(&self, w: &[i64]) -> Vec<i64> {
+        let n = self.active_len;
+        debug_assert!(w.len() >= n);
+        let (k0, k1) = self.keys();
+        let mut loc = [0i64; KN_OUT];
+        for x in 0..n {
+            let v = w[x];
+            if v == 0 {
+                continue;
+            }
+            let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
+            for b in 0..10 {
+                let idx = (b << 5) | ((w0 & 31) as usize);
+                let m = -(((w0 >> 5) & 1) as i64);
+                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                w0 >>= 6;
+            }
+            for b in 10..20 {
+                let idx = (b << 5) | ((w1 & 31) as usize);
+                let m = -(((w1 >> 5) & 1) as i64);
+                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                w1 >>= 6;
+            }
+            for b in 20..30 {
+                let idx = (b << 5) | ((w2 & 31) as usize);
+                let m = -(((w2 >> 5) & 1) as i64);
+                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                w2 >>= 6;
+            }
+            let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+            let i30 = (30 << 5) | ((rem & 31) as usize);
+            let m30 = -(((rem >> 5) & 1) as i64);
+            loc[i30] = loc[i30].wrapping_add((v ^ m30).wrapping_sub(m30));
+            let rem2 = rem >> 6;
+            let i31 = (31 << 5) | ((rem2 & 31) as usize);
+            let m31 = -(((rem2 >> 5) & 1) as i64);
+            loc[i31] = loc[i31].wrapping_add((v ^ m31).wrapping_sub(m31));
+        }
+        loc.to_vec()
+    }
+
+    /// Build L1-resident pre-signed `2048`-entry tables `(eta0_signed, eta1_signed)` for 8-wide AVX-512 gather!
+    #[cfg(target_arch = "x86_64")]
+    fn build_signed_eta_tables(eta: &[Q64Ext], gamma: Q64Ext) -> ([u64; 2048], [u64; 2048]) {
+        let mut e0 = [0u64; 2048];
+        let mut e1 = [0u64; 2048];
+        for b in 0..32usize {
+            let src_base = b << 5;
+            let dst_base = b << 6;
+            for bucket in 0..32usize {
+                let g = eta[src_base + bucket].mul(gamma);
+                e0[dst_base + bucket] = g.c0;
+                e0[dst_base + 32 + bucket] = q_neg(g.c0);
+                e1[dst_base + bucket] = g.c1;
+                e1[dst_base + 32 + bucket] = q_neg(g.c1);
+            }
+        }
+        (e0, e1)
+    }
+
+    /// Serial `add_scaled_transpose_into` (used inside parallel outer-block loops of `Kn2Level`).
+    pub fn add_scaled_transpose_into_serial(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
+        debug_assert_eq!(eta.len(), KN_OUT);
+        let n = self.active_len;
+        debug_assert!(dst.len() >= n);
+        let (k0, k1) = self.keys();
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            let (e0, e1) = Self::build_signed_eta_tables(eta, gamma);
+            unsafe {
+                crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                    k0, k1, 0, &e0, &e1, &mut dst[..n],
+                );
+            }
+            return;
+        }
+        let mut eta0 = [0i128; KN_OUT];
+        let mut eta1 = [0i128; KN_OUT];
+        for i in 0..KN_OUT {
+            let g = eta[i].mul(gamma);
+            eta0[i] = g.c0 as i128;
+            eta1[i] = g.c1 as i128;
+        }
+        for x in 0..n {
+            let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
+            dst[x] = dst[x].add(v);
+        }
+    }
+
+    /// Prover: add `gamma * (Pi^T eta)[x]` into `dst[0..active_len]` (parallelized, L1-cached `eta`, AVX-512 8-wide!).
+    pub fn add_scaled_transpose_into(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
+        debug_assert_eq!(eta.len(), KN_OUT);
+        let n = self.active_len;
+        debug_assert!(dst.len() >= n);
+        let (k0, k1) = self.keys();
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            let (e0, e1) = Self::build_signed_eta_tables(eta, gamma);
+            if n >= 16384 {
+                let nt = num_threads();
+                let blk = (((n + nt - 1) / nt) + 7) & !7;
+                std::thread::scope(|s| {
+                    let e0r = &e0;
+                    let e1r = &e1;
+                    for (t, chunk) in dst[..n].chunks_mut(blk).enumerate() {
+                        let base = t * blk;
+                        s.spawn(move || unsafe {
+                            crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                                k0, k1, base, e0r, e1r, chunk,
+                            );
+                        });
+                    }
+                });
+            } else {
+                unsafe {
+                    crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
+                        k0, k1, 0, &e0, &e1, &mut dst[..n],
+                    );
+                }
+            }
+            return;
+        }
+        // Pre-multiply `eta` by `gamma` ONCE (only 1024 muls!) so inner loop has ZERO field muls!
+        let mut eta0 = [0i128; KN_OUT];
+        let mut eta1 = [0i128; KN_OUT];
+        for i in 0..KN_OUT {
+            let g = eta[i].mul(gamma);
+            eta0[i] = g.c0 as i128;
+            eta1[i] = g.c1 as i128;
+        }
+        if n >= 16384 {
+            let nt = num_threads();
+            let blk = (n + nt - 1) / nt;
+            std::thread::scope(|s| {
+                for (t, chunk) in dst[..n].chunks_mut(blk).enumerate() {
+                    let base = t * blk;
+                    s.spawn(move || {
+                        for (off, slot) in chunk.iter_mut().enumerate() {
+                            let v = Self::col_dot_eta(k0, k1, (base + off) as u64, &eta0, &eta1);
+                            *slot = slot.add(v);
+                        }
+                    });
+                }
+            });
+        } else {
+            for x in 0..n {
+                let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
+                dst[x] = dst[x].add(v);
+            }
+        }
+    }
+
+    /// Verifier: evaluate `(Pi^T eta)~(r)` over `[0..active_len)` (parallelized + AVX-512 8-wide!).
+    pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
+        debug_assert_eq!(eta.len(), KN_OUT);
+        let n = self.active_len;
+        let (k0, k1) = self.keys();
+        // Split `r` into `r_lo` (low half) and `r_hi` (high half) so `eq` tables stay tiny in L1/L2 cache!
+        let mu = r.len();
+        let lo_bits = (mu / 2).min(12);
+        let eq_lo = build_eq_table_q64_lsb(&r[..lo_bits]);
+        let eq_hi = build_eq_table_q64_lsb(&r[lo_bits..]);
+        let lo_len = 1usize << lo_bits;
+        let n_hi = (n + lo_len - 1) / lo_len;
+
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            let (e0, e1) = Self::build_signed_eta_tables(eta, Q64Ext::ONE);
+            let eval_block_avx = |hi: usize| -> Q64Ext {
+                let start = hi * lo_len;
+                let len = (start + lo_len).min(n) - start;
+                let s = unsafe {
+                    crate::arch::avx512::x86::kn_eval_transpose_block_avx512(
+                        k0, k1, start, len, &e0, &e1, &eq_lo,
+                    )
+                };
+                s.mul(eq_hi[hi])
+            };
+            return if n >= 65536 {
+                let sums = par_map_range(n_hi, eval_block_avx);
+                let mut tot = Q64Ext::ZERO;
+                for s in sums {
+                    tot = tot.add(s);
+                }
+                tot
+            } else {
+                let mut tot = Q64Ext::ZERO;
+                for hi in 0..n_hi {
+                    tot = tot.add(eval_block_avx(hi));
+                }
+                tot
+            };
+        }
+
+        let mut eta0 = [0i128; KN_OUT];
+        let mut eta1 = [0i128; KN_OUT];
+        for i in 0..KN_OUT {
+            eta0[i] = eta[i].c0 as i128;
+            eta1[i] = eta[i].c1 as i128;
+        }
+        let eval_block = |hi: usize| -> Q64Ext {
+            let start = hi * lo_len;
+            let end = (start + lo_len).min(n);
+            let mut acc = Q64ExtAcc::ZERO;
+            for x in start..end {
+                let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
+                acc.add_mul(v, eq_lo[x - start]);
+            }
+            acc.finalize().mul(eq_hi[hi])
+        };
+
+        if n >= 65536 {
+            let sums = par_map_range(n_hi, eval_block);
+            let mut tot = Q64Ext::ZERO;
+            for s in sums {
+                tot = tot.add(s);
+            }
+            tot
+        } else {
+            let mut tot = Q64Ext::ZERO;
+            for hi in 0..n_hi {
+                tot = tot.add(eval_block(hi));
+            }
+            tot
+        }
+    }
+}
+
+/// **2-Level Composed Modular Kane–Nelson Projection** $\bm \Pi^{(2)} = \bm P_2 \cdot (\bm I_m \otimes \bm P_1)$:
+/// - Exact 128-bit CLT-free completeness ($\|\bm y\|_2 \le 121\,\|\bm w\|_2$, error $< 2^{-128}$) via Jensen's inequality.
+/// - Exact 128-bit CLT-free modular soundness ($\|\bm y \bmod q\|_2 \le 5\,\theta \implies \|\bm w\|_2 < \theta$, error $< 2^{-128}$).
+/// - **Sublinear verifier MLE evaluation** in $O(n_{\mathrm{in}} + 1024 m) = O(\sqrt{N_{W_2}}) = O(M^{1/4})$ operations (`~0.3–1.1 ms`!).
+#[derive(Clone, Debug)]
+pub struct Kn2Level {
+    pub p1: Kn32x32,
+    pub p2: Kn32x32,
+    pub n_in: usize,     // power of 2
+    pub log_n_in: usize,
+    pub m_blks: usize,   // ceil(active_len / n_in)
+}
+
+impl Kn2Level {
+    /// Sample a balanced 2-level composed `KN(32, 32)` for `active_len <= padded_len` (power of 2).
+    pub fn sample(tr: &mut Transcript, label: &[u8], active_len: usize, padded_len: usize) -> Self {
+        debug_assert!(padded_len.is_power_of_two() && active_len <= padded_len);
+        // Balance `n_in` against `1024 * m_blks`: target `n_in ~ 32 * sqrt(active_len)`.
+        let target = (32.0 * (active_len as f64).sqrt()).ceil() as usize;
+        let n_in = target.next_power_of_two().max(1024).min(padded_len);
+        let log_n_in = n_in.trailing_zeros() as usize;
+        let m_blks = (active_len + n_in - 1) / n_in;
+        let p1 = Kn32x32::sample(tr, label, n_in);
+        let p2 = Kn32x32::sample(tr, label, m_blks * KN_OUT);
+        Self {
+            p1,
+            p2,
+            n_in,
+            log_n_in,
+            m_blks,
+        }
+    }
+
+    /// Prover: compute exact `y = P_2 (I_m (x) P_1) w in Z^{1024}` (parallel across `m_blks`!).
+    pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
+        let total = self.m_blks * self.n_in;
+        debug_assert!(w.len() >= total);
+        let z_blocks: Vec<Vec<i64>> = par_map_range(self.m_blks, |j| {
+            self.p1.apply_i64_serial(&w[j * self.n_in..(j + 1) * self.n_in])
+        });
+        let mut z = Vec::with_capacity(self.m_blks * KN_OUT);
+        for mut zb in z_blocks {
+            z.append(&mut zb);
+        }
+        self.p2.apply_i64(&z)
+    }
+
+    /// Prover: add `gamma * (Pi^{(2)T} eta)[x]` into `dst[0..m_blks * n_in]` in parallel across `m_blks`!
+    pub fn add_scaled_transpose_into(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
+        let total = self.m_blks * self.n_in;
+        debug_assert!(dst.len() >= total);
+        let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
+        self.p2.add_scaled_transpose_into(&mut alpha_all, eta, gamma);
+        par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {
+            let alpha_j = &alpha_all[j * KN_OUT..(j + 1) * KN_OUT];
+            self.p1
+                .add_scaled_transpose_into_serial(blk_dst, alpha_j, Q64Ext::ONE);
+        });
+    }
+
+    /// Verifier: exact sublinear $O(n_{\mathrm{in}} + 1024 m)$ evaluation of `(Pi^{(2)T} eta)~(r)`!
+    pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
+        let r_in = &r[..self.log_n_in];
+        let r_blk = &r[self.log_n_in..];
+        let eq_blk = build_eq_table_q64_lsb(r_blk);
+
+        // 1. Expand `alpha_all = P_2^T eta` (length `m_blks * 1024`)
+        let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
+        self.p2.add_scaled_transpose_into(&mut alpha_all, eta, Q64Ext::ONE);
+
+        // 2. Fold across `j = 0..m_blks` using `eq(r_blk, j)` into a single 1024-vector `alpha_folded`!
+        let mut alpha_folded = [Q64Ext::ZERO; KN_OUT];
+        for row in 0..KN_OUT {
+            let mut acc = Q64ExtAcc::ZERO;
+            for j in 0..self.m_blks {
+                acc.add_mul(eq_blk[j], alpha_all[j * KN_OUT + row]);
+            }
+            alpha_folded[row] = acc.finalize();
+        }
+
+        // 3. Evaluate `P_1^T alpha_folded` at `r_in` (`n_in` cols)!
+        self.p1.eval_transpose_at_q64(&alpha_folded, r_in)
+    }
+}
+
+/// Threshold above which `KnProjection` switches automatically from flat 1-level `KN(32, 32)` to
+/// 2-level composed `Kn2Level` for sublinear $O(M^{1/4})$ verification!
+pub const KN_2LEVEL_THRESHOLD: usize = 131_072;
+
+/// Unified modular Kane–Nelson projection:
+/// - `Flat(Kn32x32)` for small witnesses (`< 131,072` scalars): `||y||_2 <= 11 * beta`, extraction factor `5`.
+/// - `Composed2(Kn2Level)` for large witnesses (`>= 131,072` scalars): `||y||_2 <= 121 * beta`, extraction factor `25` (`121/5 = 24.2`).
+#[derive(Clone, Debug)]
+pub enum KnProjection {
+    Flat(Kn32x32),
+    Composed2(Kn2Level),
+}
+
+impl KnProjection {
+    pub fn sample(tr: &mut Transcript, label: &[u8], active_len: usize, padded_len: usize) -> Self {
+        if active_len >= KN_2LEVEL_THRESHOLD {
+            Self::Composed2(Kn2Level::sample(tr, label, active_len, padded_len))
+        } else {
+            Self::Flat(Kn32x32::sample(tr, label, active_len))
+        }
+    }
+
+    #[inline]
+    pub fn completeness_factor(active_len: usize) -> u128 {
+        if active_len >= KN_2LEVEL_THRESHOLD { 121 } else { 11 }
+    }
+
+    #[inline]
+    pub fn extraction_factor(active_len: usize) -> u128 {
+        // Soundness gives `||W*||_2 < (completeness / soundness_c) * beta`:
+        // Flat: `11 / sqrt(5) < 5`; Composed2: `121 / 5 = 24.2 < 25`!
+        if active_len >= KN_2LEVEL_THRESHOLD { 25 } else { 5 }
+    }
+
+    pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
+        match self {
+            Self::Flat(k) => k.apply_i64(w),
+            Self::Composed2(k) => k.apply_i64(w),
+        }
+    }
+
+    pub fn add_scaled_transpose_into(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
+        match self {
+            Self::Flat(k) => k.add_scaled_transpose_into(dst, eta, gamma),
+            Self::Composed2(k) => k.add_scaled_transpose_into(dst, eta, gamma),
+        }
+    }
+
+    pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
+        match self {
+            Self::Flat(k) => k.eval_transpose_at_q64(eta, r),
+            Self::Composed2(k) => k.eval_transpose_at_q64(eta, r),
+        }
+    }
+
+}
+
+/// Absorb `y in Z^{1024}` into Fiat–Shamir transcript and return its exact packed wire size.
+pub fn absorb_kn_y(label: &[u8], y: &[i64], tr: &mut Transcript) {
+    let mut buf = Vec::with_capacity(y.len() * 8);
+    for &v in y {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    tr.absorb_bytes(label, &buf);
+}
+
+/// Exact packed wire bytes for `y in Z^{1024}` given verifier-enforced L2 norm bound `max_l2`:
+/// Every coordinate satisfies `|y_i| <= max_l2`, so signed bit width is `ceil(log2(max_l2 + 1)) + 1`.
+#[inline]
+pub fn kn_y_wire_bytes(max_l2: u128) -> usize {
+    let bits = if max_l2 == 0 {
+        2
+    } else {
+        (128 - max_l2.leading_zeros()) + 1
+    };
+    packed_signed_bytes(KN_OUT, bits)
+}
+
+/// Dot product `<eta, y>` over `F_{q^2}`.
+#[inline]
+pub fn dot_eta_y(eta: &[Q64Ext], y: &[i64]) -> Q64Ext {
+    debug_assert_eq!(eta.len(), y.len());
+    let mut acc = Q64ExtAcc::ZERO;
+    for i in 0..eta.len() {
+        acc.add_scaled_i64(eta[i], y[i]);
+    }
+    acc.finalize()
+}
+

@@ -1,0 +1,371 @@
+//! Unified benchmark CLI for the Talon lattice-ZK suite:
+//! - `pcs`:       Kestrel prime-field KN-reset PCS ($q = 2^{64} - 59$)
+//! - `bin`:       Kestrel-Bin v2 (`120b` PQ, $\kappa_S = 2$, 2p)
+//! - `bin-r1`:    Kestrel-Bin Rank-1 (`R1Strict` 3p & `R1Fast` 2p)
+//! - `peregrine`: Peregrine Falcon-512 signature aggregation (Epoch mode)
+//!
+//! Usage:
+//!   talon-bench [--suite pcs|bin|bin-r1|peregrine|all] [--threads N] [--packed] [--profile] [--max-mu N]
+
+use std::time::Instant;
+
+use kestrel_bin::{
+    commit_with_profile as bin_commit_prof, open_with_profile as bin_open_prof,
+    verify as bin_verify, BinaryWitness, KestrelBinParams,
+};
+use kestrel_pcs::{
+    commit as pcs_commit, open as pcs_open, verify as pcs_verify, KestrelParams, KestrelProfile,
+};
+use peregrine::{
+    EpochRegistry, FalconRecord, FalconSignature, PeregrineAggregator, PeregrineParams, FALCON_N,
+    FALCON_Q,
+};
+use talon_math::config::ProverConfig;
+use talon_math::field::ext_field::mod_inv_const;
+use talon_math::field::f2_162::{eval_mle_f2_162_lsb, F2_162};
+use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
+use talon_math::ring::s648::{has_avx512bw, pack_witness_f2_to_s648};
+use talon_math::transcript::FastPrng;
+
+struct Cli {
+    suite: String,
+    threads: Option<usize>,
+    packed: bool,
+    profile: bool,
+    max_mu: usize,
+}
+
+fn parse_cli() -> Cli {
+    let mut cli = Cli {
+        suite: "bin-r1".to_string(),
+        threads: None,
+        packed: false,
+        profile: false,
+        max_mu: 26,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--suite" if i + 1 < args.len() => {
+                cli.suite = args[i + 1].clone();
+                i += 2;
+            }
+            "--threads" if i + 1 < args.len() => {
+                cli.threads = Some(args[i + 1].parse().expect("--threads expects an integer"));
+                i += 2;
+            }
+            "--max-mu" if i + 1 < args.len() => {
+                cli.max_mu = args[i + 1].parse().expect("--max-mu expects an integer");
+                i += 2;
+            }
+            "--packed" => {
+                cli.packed = true;
+                i += 1;
+            }
+            "--profile" => {
+                cli.profile = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: talon-bench [--suite pcs|bin|bin-r1|peregrine|all] [--threads N] [--packed] [--profile] [--max-mu N]"
+                );
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    cli
+}
+
+fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
+    println!(
+        "\n=== Kestrel Prime-Field KN-Reset PCS (threads={}, AVX-512={}) ===",
+        cfg.resolved_threads(),
+        talon_math::arch::avx512::has_avx512_q64()
+    );
+    let seed = [0x42u8; 32];
+    for &(label, mu, profile) in &[
+        ("2^20 P128", 20usize, KestrelProfile::Profile128),
+        ("2^20 P160", 20, KestrelProfile::Profile160),
+        ("2^22 P160", 22, KestrelProfile::Profile160),
+        ("2^24 P160", 24, KestrelProfile::Profile160),
+        ("2^26 P160", 26, KestrelProfile::Profile160),
+    ] {
+        if mu > max_mu {
+            continue;
+        }
+        let m_len = 1usize << mu;
+        let params = KestrelParams::setup(&seed, m_len, profile, 2, None);
+        let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
+        let w: Vec<i64> = (0..m_len)
+            .map(|_| ((prng.next_u64() % 256) as i64) - 128)
+            .collect();
+        let r: Vec<Q64Ext> = (0..mu)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq = build_eq_table_q64_lsb(&r);
+        let mut claim = Q64Ext::ZERO;
+        for i in 0..m_len {
+            claim = claim.add(eq[i].scale_i64(w[i]));
+        }
+
+        let t0 = Instant::now();
+        let st = pcs_commit(&params, &w, cfg);
+        let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let proof = pcs_open(&params, &st, &w, &r, claim, cfg);
+        let op_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let bytes = proof.to_bytes();
+        let dec = kestrel_pcs::KestrelProof::from_bytes(&bytes, &params)
+            .expect("canonical decode failed");
+        let t2 = Instant::now();
+        pcs_verify(&params, &st.commitment, &r, claim, &dec, cfg).expect("verify failed");
+        let vf_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "{label:12} | proof={:6.1} KiB (wire) | cm={:6.1}ms | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
+            (bytes.len() as f64) / 1024.0,
+            cm_ms,
+            op_ms,
+            cm_ms + op_ms,
+            vf_ms,
+        );
+    }
+}
+
+fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
+    tag: &str,
+    mu: usize,
+    profile: KestrelProfile,
+    cfg: &ProverConfig,
+    packed: bool,
+    show_prof: bool,
+) {
+    let seed = [0x42u8; 32];
+    let params = KestrelBinParams::<KAPPA_S, NP>::setup(mu, profile, &seed);
+    let mut prng = FastPrng::from_seed(&seed, 777 + mu as u64);
+    let w1: Vec<F2_162> = (0..params.layout.n_elems)
+        .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+        .collect();
+    let r_query: Vec<F2_162> = (0..mu)
+        .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+        .collect();
+    let claim = eval_mle_f2_162_lsb(&w1, &r_query);
+
+    let bits = params.total_bits();
+    let mb = (bits as f64) / (8.0 * 1e6);
+
+    let run_one = |label: &str, wit: BinaryWitness<'_>| {
+        let (st, cprof) = bin_commit_prof(&params, wit, cfg);
+        let (proof, oprof) = bin_open_prof(&params, &st, wit, &r_query, claim, cfg);
+        let bytes = proof.to_bytes();
+        let dec = kestrel_bin::KestrelBinProof::<KAPPA_S, NP>::from_bytes(&bytes, &params)
+            .expect("canonical decode failed");
+        let tv = Instant::now();
+        bin_verify(&params, &st.commitment, &r_query, claim, &dec, cfg).expect("verify failed");
+        let vf_ms = tv.elapsed().as_secs_f64() * 1e3;
+
+        if show_prof {
+            println!(
+                "  [{label} cm] a1={:.1}ms pack_t={:.1}ms s2_left={:.1}ms",
+                cprof.stage1_ajtai_ms, cprof.pack_t_ms, cprof.stage2_left_ms
+            );
+            println!(
+                "  [{label} op] z1={:.1} fold={:.1} quot={:.1} slift={:.1} s2_r+kn={:.1} buildL={:.1} (adjT={:.1} w_row={:.1} kn={:.1}) b1_sc={:.1} s2_op={:.1}",
+                oprof.z1_ms,
+                oprof.fold_ms,
+                oprof.quot_ms,
+                oprof.s_lift_ms,
+                oprof.stage2_right_kn_ms,
+                oprof.build_l_adj_t_ms + oprof.build_l_w_row_ms + oprof.build_l_kn_ms,
+                oprof.build_l_adj_t_ms,
+                oprof.build_l_w_row_ms,
+                oprof.build_l_kn_ms,
+                oprof.bridge1_sc_ms,
+                oprof.stage2_open_ms,
+            );
+        }
+        let cm_mbs = mb / (cprof.total_ms * 1e-3);
+        println!(
+            "2^{mu:<2} {label:12} | {:6.1}M b ({:5.1} MB) | proof={:6.1} KiB | cm={:6.1}ms ({:6.1} MB/s) | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
+            (bits as f64) / 1e6,
+            mb,
+            (bytes.len() as f64) / 1024.0,
+            cprof.total_ms,
+            cm_mbs,
+            oprof.total_ms,
+            cprof.total_ms + oprof.total_ms,
+            vf_ms,
+        );
+    };
+
+    run_one(tag, BinaryWitness::F2Slice(&w1));
+    if packed {
+        let w1_pk = pack_witness_f2_to_s648(&w1);
+        run_one(&format!("{tag}*"), BinaryWitness::PackedS648(&w1_pk));
+    }
+}
+
+fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
+    println!(
+        "\n=== Kestrel-Bin v2 (120b PQ, kappa_S=2, NP=2, threads={}, AVX-512BW={}) ===",
+        cfg.resolved_threads(),
+        has_avx512bw()
+    );
+    for &mu in &[20usize, 22, 23, 24] {
+        if mu <= max_mu {
+            run_bin_case::<2, 2>("V2-P128", mu, KestrelProfile::Profile128, cfg, packed, prof);
+        }
+    }
+}
+
+fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
+    println!(
+        "\n=== Kestrel-Bin Rank-1 (100b PQ, kappa_S=1, threads={}, AVX-512BW={}) ===",
+        cfg.resolved_threads(),
+        has_avx512bw()
+    );
+    for &mu in &[20usize, 22, 23, 24] {
+        if mu <= max_mu {
+            run_bin_case::<1, 3>("R1-3p", mu, KestrelProfile::Profile128, cfg, packed, prof);
+        }
+    }
+    println!("---");
+    for &mu in &[20usize, 22, 23, 24] {
+        if mu <= max_mu {
+            run_bin_case::<1, 2>("R1-2p", mu, KestrelProfile::Profile128, cfg, packed, prof);
+        }
+    }
+}
+
+fn bench_peregrine(cfg: &ProverConfig, max_mu: usize) {
+    println!(
+        "\n=== Peregrine Falcon-512 Epoch Aggregation (threads={}) ===",
+        cfg.resolved_threads()
+    );
+    talon_math::config::with_threads(cfg.threads, || {
+        for &n_sigs in &[256usize, 4096, 32768] {
+            let log_n = n_sigs.trailing_zeros() as usize;
+            if log_n + 9 > max_mu {
+                continue;
+            }
+            let params = PeregrineParams::new_128bit(n_sigs);
+            let agg = PeregrineAggregator::setup(params);
+            let mut prng = FastPrng::from_seed(&[0x77u8; 32], n_sigs as u64);
+            let mut target = [0i64; FALCON_N];
+            for c in &mut target {
+                *c = (prng.next_u64() % (FALCON_Q as u64)) as i64;
+            }
+            let mut target_ntt = [0i32; FALCON_N];
+            for j in 0..FALCON_N {
+                target_ntt[j] = target[j] as i32;
+            }
+            agg.ntt12289.forward(&mut target_ntt);
+
+            let mut pks = vec![[0i64; FALCON_N]; n_sigs];
+            let bitmask = vec![true; n_sigs];
+            let mut sigs = Vec::with_capacity(n_sigs);
+            for i in 0..n_sigs {
+                let mut s1 = [0i64; FALCON_N];
+                let mut s2 = [0i64; FALCON_N];
+                for j in 0..FALCON_N {
+                    s1[j] = ((prng.next_u64() % 201) as i64) - 100;
+                    s2[j] = ((prng.next_u64() % 201) as i64) - 100;
+                }
+                let mut s1_ntt = [0i32; FALCON_N];
+                let mut s2_ntt = [0i32; FALCON_N];
+                for j in 0..FALCON_N {
+                    s1_ntt[j] = s1[j] as i32;
+                    s2_ntt[j] = s2[j] as i32;
+                }
+                agg.ntt12289.forward(&mut s1_ntt);
+                agg.ntt12289.forward(&mut s2_ntt);
+                while s2_ntt.iter().any(|&v| (v as i64).rem_euclid(FALCON_Q) == 0) {
+                    s2[0] += 1;
+                    for j in 0..FALCON_N {
+                        s2_ntt[j] = s2[j] as i32;
+                    }
+                    agg.ntt12289.forward(&mut s2_ntt);
+                }
+                let mut h_ntt = [0i32; FALCON_N];
+                for j in 0..FALCON_N {
+                    let s2v = (s2_ntt[j] as i64).rem_euclid(FALCON_Q);
+                    let num = (target_ntt[j] as i64 - s1_ntt[j] as i64).rem_euclid(FALCON_Q);
+                    let inv = mod_inv_const(s2v as u64, FALCON_Q as u64) as i64;
+                    h_ntt[j] = ((num * inv) % FALCON_Q) as i32;
+                }
+                agg.ntt12289.inverse(&mut h_ntt);
+                for j in 0..FALCON_N {
+                    pks[i][j] = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
+                }
+                let sig = FalconSignature { s1, s2 };
+                debug_assert!(sig.verify_native(
+                    &FalconRecord {
+                        pk_h: pks[i],
+                        target_c: target
+                    },
+                    &agg.ntt12289
+                ));
+                sigs.push(Some(sig));
+            }
+
+            let registry = EpochRegistry::build(&agg.pcs, &pks);
+            let vk = registry.verifier_key();
+            let t0 = Instant::now();
+            let proof = agg
+                .aggregate_epoch(&registry, &target, &bitmask, &sigs)
+                .expect("aggregate_epoch failed");
+            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let bytes = proof.to_bytes();
+            let dec = peregrine::EpochPeregrineProof::from_bytes(&bytes)
+                .expect("EpochPeregrineProof decode failed");
+            let t1 = Instant::now();
+            agg.verify_epoch(&vk, &target, &bitmask, &dec)
+                .expect("verify_epoch failed");
+            let ver_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            println!(
+                "N={n_sigs:<5} | proof={:6.1} KiB (wire) | prove={:7.1}ms ({:7.0} sigs/s) | ver={:5.2}ms",
+                (bytes.len() as f64) / 1024.0,
+                prove_ms,
+                (n_sigs as f64) / (prove_ms * 1e-3),
+                ver_ms,
+            );
+        }
+    });
+}
+
+fn main() {
+    let cli = parse_cli();
+    let cfg = match cli.threads {
+        Some(n) => ProverConfig::with_threads(n),
+        None => ProverConfig::auto(),
+    };
+    match cli.suite.as_str() {
+        "pcs" => bench_pcs(&cfg, cli.max_mu),
+        "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile),
+        "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile),
+        "peregrine" => bench_peregrine(&cfg, cli.max_mu),
+        "all" => {
+            bench_pcs(&cfg, cli.max_mu);
+            bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile);
+            bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile);
+            bench_peregrine(&cfg, cli.max_mu);
+        }
+        other => {
+            eprintln!("Unknown --suite '{other}' (expected pcs|bin|bin-r1|peregrine|all)");
+            std::process::exit(2);
+        }
+    }
+}

@@ -1,0 +1,164 @@
+//! # `kestrel-bin`
+//!
+//! **Kestrel-Bin**: $O(\log M)$-RAM streaming post-quantum binary-field lattice polynomial
+//! commitment scheme over $\F_{2^{162}}$ and the 14/15-bit cyclotomic superring
+//! $S_{648} = \Z[Y]/(Y^{648} - Y^{324} + 1)$, unified with Split-Root `kestrel-pcs`.
+//!
+//! Const-generic over `(KAPPA_S, NP)` with three standard security presets:
+//! - [`KestrelBinV2Params`] (`KAPPA_S = 2, NP = 2`, $q_1 \approx 2^{28.34}$): `120b` PQ Core-SVP.
+//! - [`KestrelBinR1StrictParams`] (`KAPPA_S = 1, NP = 3`, $q_1 \approx 2^{41.59}$): `101b` PQ strict / `127b` PQ direct.
+//! - [`KestrelBinR1FastParams`] (`KAPPA_S = 1, NP = 2`, $q_1 \approx 2^{28.34}$): `100b` PQ direct, `5 GB/s` commit.
+
+pub mod error;
+pub mod exact64;
+pub mod protocol;
+pub mod stage1;
+pub mod wire;
+
+pub use error::VerifyError;
+pub use protocol::{
+    CommitProfile, KestrelBinCommitState, KestrelBinCommitment, KestrelBinLayout,
+    KestrelBinParams, KestrelBinProof, OpenProfile,
+};
+pub use stage1::BinaryWitness;
+
+use talon_math::config::{with_threads, ProverConfig};
+use talon_math::field::f2_162::F2_162;
+
+/// 120-bit PQ preset ($\kappa_S = 2$, $2$ primes `[17497, 19441]`).
+pub type KestrelBinV2Params = KestrelBinParams<2, 2>;
+/// 100-bit strict Rank-1 preset ($\kappa_S = 1$, $3$ primes `[9721, 17497, 19441]`).
+pub type KestrelBinR1StrictParams = KestrelBinParams<1, 3>;
+/// 100-bit fast Rank-1 preset ($\kappa_S = 1$, $2$ primes `[17497, 19441]`).
+pub type KestrelBinR1FastParams = KestrelBinParams<1, 2>;
+
+/// Commit to a binary witness (`F2Slice` or native zero-pack `PackedS648`).
+pub fn commit<const KAPPA_S: usize, const NP: usize>(
+    params: &KestrelBinParams<KAPPA_S, NP>,
+    witness: BinaryWitness<'_>,
+    cfg: &ProverConfig,
+) -> KestrelBinCommitState<KAPPA_S, NP> {
+    commit_with_profile(params, witness, cfg).0
+}
+
+/// Commit with structured timing breakdown.
+pub fn commit_with_profile<const KAPPA_S: usize, const NP: usize>(
+    params: &KestrelBinParams<KAPPA_S, NP>,
+    witness: BinaryWitness<'_>,
+    cfg: &ProverConfig,
+) -> (KestrelBinCommitState<KAPPA_S, NP>, CommitProfile) {
+    with_threads(cfg.threads, || protocol::commit_inner(params, witness))
+}
+
+/// Open a committed binary witness at multilinear query `r_query` with claimed value `claim`.
+pub fn open<const KAPPA_S: usize, const NP: usize>(
+    params: &KestrelBinParams<KAPPA_S, NP>,
+    state: &KestrelBinCommitState<KAPPA_S, NP>,
+    witness: BinaryWitness<'_>,
+    r_query: &[F2_162],
+    claim: F2_162,
+    cfg: &ProverConfig,
+) -> KestrelBinProof<KAPPA_S, NP> {
+    open_with_profile(params, state, witness, r_query, claim, cfg).0
+}
+
+/// Open with structured timing breakdown.
+pub fn open_with_profile<const KAPPA_S: usize, const NP: usize>(
+    params: &KestrelBinParams<KAPPA_S, NP>,
+    state: &KestrelBinCommitState<KAPPA_S, NP>,
+    witness: BinaryWitness<'_>,
+    r_query: &[F2_162],
+    claim: F2_162,
+    cfg: &ProverConfig,
+) -> (KestrelBinProof<KAPPA_S, NP>, OpenProfile) {
+    with_threads(cfg.threads, || {
+        protocol::open_inner(params, state, witness, r_query, claim)
+    })
+}
+
+/// Verify a `KestrelBin` opening proof.
+pub fn verify<const KAPPA_S: usize, const NP: usize>(
+    params: &KestrelBinParams<KAPPA_S, NP>,
+    commitment: &KestrelBinCommitment,
+    r_query: &[F2_162],
+    claim: F2_162,
+    proof: &KestrelBinProof<KAPPA_S, NP>,
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        protocol::verify_inner(params, commitment, r_query, claim, proof)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_pcs::KestrelProfile;
+    use talon_math::field::f2_162::eval_mle_f2_162_lsb;
+    use talon_math::ring::s648::pack_witness_f2_to_s648;
+    use talon_math::transcript::FastPrng;
+
+    fn run_full_preset_test<const KAPPA_S: usize, const NP: usize>() {
+        let seed = [0x61u8; 32];
+        let params = KestrelBinParams::<KAPPA_S, NP>::setup(12, KestrelProfile::Profile128, &seed);
+        let mut prng = FastPrng::from_seed(&seed, 91 + (KAPPA_S * 10 + NP) as u64);
+        let w1: Vec<F2_162> = (0..params.layout.n_elems)
+            .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+            .collect();
+        let r_query: Vec<F2_162> = (0..params.layout.mu_elems)
+            .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+            .collect();
+        let claim = eval_mle_f2_162_lsb(&w1, &r_query);
+        let cfg = ProverConfig::with_threads(2);
+
+        // 1. Standard F2Slice witness + wire roundtrip + verification
+        let st = commit(&params, BinaryWitness::F2Slice(&w1), &cfg);
+        let proof = open(&params, &st, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
+        let cm_bytes = st.commitment.to_bytes();
+        let cm_dec = KestrelBinCommitment::from_bytes(&cm_bytes, &params).unwrap();
+        assert_eq!(cm_dec, st.commitment);
+        let proof_bytes = proof.to_bytes();
+        let proof_dec = KestrelBinProof::<KAPPA_S, NP>::from_bytes(&proof_bytes, &params).unwrap();
+        verify(&params, &cm_dec, &r_query, claim, &proof_dec, &cfg).unwrap();
+
+        // 2. Native S648-packed witness must match commitment & verify identically
+        let w1_pk = pack_witness_f2_to_s648(&w1);
+        let st_pk = commit(&params, BinaryWitness::PackedS648(&w1_pk), &cfg);
+        assert_eq!(st_pk.commitment, st.commitment);
+        let proof_pk = open(
+            &params,
+            &st_pk,
+            BinaryWitness::PackedS648(&w1_pk),
+            &r_query,
+            claim,
+            &cfg,
+        );
+        verify(&params, &st_pk.commitment, &r_query, claim, &proof_pk, &cfg).unwrap();
+
+        // 3. Forgery & malformed wire checks
+        assert!(verify(
+            &params,
+            &cm_dec,
+            &r_query,
+            claim.add(F2_162::ONE),
+            &proof_dec,
+            &cfg
+        )
+        .is_err());
+        let mut bad_p = proof_dec.clone();
+        bad_p.q_quot[0][0][0] += 1;
+        assert!(verify(&params, &cm_dec, &r_query, claim, &bad_p, &cfg).is_err());
+        assert!(KestrelBinProof::<KAPPA_S, NP>::from_bytes(
+            &proof_bytes[..proof_bytes.len() - 1],
+            &params
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_kestrel_bin_all_three_presets_wire_packed_and_forgery() {
+        run_full_preset_test::<2, 2>(); // V2 (120b PQ)
+        run_full_preset_test::<1, 3>(); // R1Strict (101b PQ)
+        run_full_preset_test::<1, 2>(); // R1Fast (100b PQ)
+    }
+}

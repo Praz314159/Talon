@@ -1,0 +1,9 @@
+[package]
+name = "talon-math"
+description = "SIMD-accelerated lattice-ZK arithmetic, cyclotomic NTTs, Kane-Nelson projections, sumcheck, and canonical wire codecs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

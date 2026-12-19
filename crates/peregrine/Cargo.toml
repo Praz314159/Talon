@@ -1,0 +1,10 @@
+[package]
+name = "peregrine"
+description = "Peregrine: Post-quantum Falcon-512 signature aggregation over Kestrel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+talon-math = { path = "../talon-math" }
