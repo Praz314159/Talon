@@ -789,41 +789,66 @@ impl GlTreeAjtai {
         }
         let mut out = vec![0u64; KESTREL_N_SIS];
         let mut acc_bufs = [[0u64; NTT_128]; KESTREL_KAPPA];
-        for kap in 0..KESTREL_KAPPA {
-            let row_base = kap * TREE_LEAF_POLYS;
-            let acc_buf = &mut acc_bufs[kap];
-            let mut s = 0usize;
-            while s < NTT_128 {
-                let (mut l0, mut h0) = (0u128, 0u64);
-                let (mut l1, mut h1) = (0u128, 0u64);
-                let (mut l2, mut h2) = (0u128, 0u64);
-                let (mut l3, mut h3) = (0u128, 0u64);
+        #[cfg(target_arch = "x86_64")]
+        let done_avx_mac = if talon_math::arch::avx512::has_avx512_q64() {
+            for kap in 0..KESTREL_KAPPA {
+                let row_base = kap * TREE_LEAF_POLYS;
+                let acc_buf = &mut acc_bufs[kap];
                 for idx in 0..nz_cnt {
                     let col = nz_cols[idx];
-                    let a_off = (row_base + col) * NTT_128 + s;
-                    let x_row = &x_ntt[col];
+                    let a_off = (row_base + col) * NTT_128;
                     unsafe {
-                        let ap = self.a_leaf_128.as_ptr().add(a_off);
-                        let xp = x_row.as_ptr().add(s);
-                        let (sum, c) = l0.overflowing_add((*ap as u128) * (*xp as u128));
-                        l0 = sum;
-                        h0 += c as u64;
-                        let (sum, c) = l1.overflowing_add((*ap.add(1) as u128) * (*xp.add(1) as u128));
-                        l1 = sum;
-                        h1 += c as u64;
-                        let (sum, c) = l2.overflowing_add((*ap.add(2) as u128) * (*xp.add(2) as u128));
-                        l2 = sum;
-                        h2 += c as u64;
-                        let (sum, c) = l3.overflowing_add((*ap.add(3) as u128) * (*xp.add(3) as u128));
-                        l3 = sum;
-                        h3 += c as u64;
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(
+                            acc_buf,
+                            &self.a_leaf_128[a_off..a_off + NTT_128],
+                            &x_ntt[col],
+                        );
                     }
                 }
-                acc_buf[s] = gl_reduce_u128_hi_nc(l0, h0);
-                acc_buf[s + 1] = gl_reduce_u128_hi_nc(l1, h1);
-                acc_buf[s + 2] = gl_reduce_u128_hi_nc(l2, h2);
-                acc_buf[s + 3] = gl_reduce_u128_hi_nc(l3, h3);
-                s += 4;
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done_avx_mac = false;
+        if !done_avx_mac {
+            for kap in 0..KESTREL_KAPPA {
+                let row_base = kap * TREE_LEAF_POLYS;
+                let acc_buf = &mut acc_bufs[kap];
+                let mut s = 0usize;
+                while s < NTT_128 {
+                    let (mut l0, mut h0) = (0u128, 0u64);
+                    let (mut l1, mut h1) = (0u128, 0u64);
+                    let (mut l2, mut h2) = (0u128, 0u64);
+                    let (mut l3, mut h3) = (0u128, 0u64);
+                    for idx in 0..nz_cnt {
+                        let col = nz_cols[idx];
+                        let a_off = (row_base + col) * NTT_128 + s;
+                        let x_row = &x_ntt[col];
+                        unsafe {
+                            let ap = self.a_leaf_128.as_ptr().add(a_off);
+                            let xp = x_row.as_ptr().add(s);
+                            let (sum, c) = l0.overflowing_add((*ap as u128) * (*xp as u128));
+                            l0 = sum;
+                            h0 += c as u64;
+                            let (sum, c) = l1.overflowing_add((*ap.add(1) as u128) * (*xp.add(1) as u128));
+                            l1 = sum;
+                            h1 += c as u64;
+                            let (sum, c) = l2.overflowing_add((*ap.add(2) as u128) * (*xp.add(2) as u128));
+                            l2 = sum;
+                            h2 += c as u64;
+                            let (sum, c) = l3.overflowing_add((*ap.add(3) as u128) * (*xp.add(3) as u128));
+                            l3 = sum;
+                            h3 += c as u64;
+                        }
+                    }
+                    acc_buf[s] = gl_reduce_u128_hi_nc(l0, h0);
+                    acc_buf[s + 1] = gl_reduce_u128_hi_nc(l1, h1);
+                    acc_buf[s + 2] = gl_reduce_u128_hi_nc(l2, h2);
+                    acc_buf[s + 3] = gl_reduce_u128_hi_nc(l3, h3);
+                    s += 4;
+                }
             }
         }
         // 3 interleaved `inverse_x2` pairs for `KESTREL_KAPPA = 6`!
@@ -1022,14 +1047,12 @@ impl GlTreeAjtai {
         let leaf_len = self.leaf_polys * KESTREL_D;
         let n_leaves = x.len() / leaf_len;
         let mut nodes: Vec<GlSisNode> = if n_leaves >= 8 {
-            let nt = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt = talon_math::config::num_threads()
                 .min(n_leaves / 2)
                 .max(1);
             let ch = (n_leaves + nt - 1) / nt;
             let mut res = vec![GlSisNode::zero(); n_leaves];
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, dst) in res.chunks_mut(ch).enumerate() {
                     let start = tid * ch;
                     let cnt = dst.len();
@@ -1053,15 +1076,13 @@ impl GlTreeAjtai {
             lvl -= 1;
             let half = nodes.len() / 2;
             if half >= 8 {
-                let nt = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt = talon_math::config::num_threads()
                     .min(half / 2)
                     .max(1);
                 let ch = (half + nt - 1) / nt;
                 let mut next = vec![GlSisNode::zero(); half];
                 let prev = &nodes;
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     for (tid, dst) in next.chunks_mut(ch).enumerate() {
                         let start = tid * ch;
                         let cnt = dst.len();
@@ -1104,20 +1125,40 @@ impl GlTreeAjtai {
         let mut b0 = [0u64; NTT_256];
         let mut b1 = [0u64; NTT_256];
         for ki in 0..KESTREL_KAPPA {
-            for s in 0..NTT_256 {
-                let (mut l0, mut h0) = (0u128, 0u64);
-                let (mut l1, mut h1) = (0u128, 0u64);
+            #[cfg(target_arch = "x86_64")]
+            let done_avx_m0 = if talon_math::arch::avx512::has_avx512_q64() {
+                b0.fill(0);
+                b1.fill(0);
                 for ko in 0..KESTREL_KAPPA {
-                    let m_val = m_rev[(ko * KESTREL_KAPPA + ki) * NTT_256 + s] as u128;
-                    let (s0, c0) = l0.overflowing_add(m_val * (w0_ntt[ko][s] as u128));
-                    l0 = s0;
-                    h0 += c0 as u64;
-                    let (s1, c1) = l1.overflowing_add(m_val * (w1_ntt[ko][s] as u128));
-                    l1 = s1;
-                    h1 += c1 as u64;
+                    let off = (ko * KESTREL_KAPPA + ki) * NTT_256;
+                    let m_sl = &m_rev[off..off + NTT_256];
+                    unsafe {
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut b0, m_sl, &w0_ntt[ko]);
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut b1, m_sl, &w1_ntt[ko]);
+                    }
                 }
-                b0[s] = gl_reduce_u128_hi_nc(l0, h0);
-                b1[s] = gl_reduce_u128_hi_nc(l1, h1);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done_avx_m0 = false;
+            if !done_avx_m0 {
+                for s in 0..NTT_256 {
+                    let (mut l0, mut h0) = (0u128, 0u64);
+                    let (mut l1, mut h1) = (0u128, 0u64);
+                    for ko in 0..KESTREL_KAPPA {
+                        let m_val = m_rev[(ko * KESTREL_KAPPA + ki) * NTT_256 + s] as u128;
+                        let (s0, c0) = l0.overflowing_add(m_val * (w0_ntt[ko][s] as u128));
+                        l0 = s0;
+                        h0 += c0 as u64;
+                        let (s1, c1) = l1.overflowing_add(m_val * (w1_ntt[ko][s] as u128));
+                        l1 = s1;
+                        h1 += c1 as u64;
+                    }
+                    b0[s] = gl_reduce_u128_hi_nc(l0, h0);
+                    b1[s] = gl_reduce_u128_hi_nc(l1, h1);
+                }
             }
             self.ntt256.inverse_x2(&mut b0, &mut b1);
             for j in 0..KESTREL_D {
@@ -1146,20 +1187,40 @@ impl GlTreeAjtai {
         let mut b0 = [0u64; NTT_256];
         let mut b1 = [0u64; NTT_256];
         for col in 0..self.leaf_polys {
-            for s in 0..NTT_256 {
-                let (mut l0, mut h0) = (0u128, 0u64);
-                let (mut l1, mut h1) = (0u128, 0u64);
+            #[cfg(target_arch = "x86_64")]
+            let done_avx_leaf = if talon_math::arch::avx512::has_avx512_q64() {
+                b0.fill(0);
+                b1.fill(0);
                 for kap in 0..KESTREL_KAPPA {
-                    let a_val = self.a_leaf_rev256[(kap * self.leaf_polys + col) * NTT_256 + s] as u128;
-                    let (s0, c0) = l0.overflowing_add(a_val * (w0_ntt[kap][s] as u128));
-                    l0 = s0;
-                    h0 += c0 as u64;
-                    let (s1, c1) = l1.overflowing_add(a_val * (w1_ntt[kap][s] as u128));
-                    l1 = s1;
-                    h1 += c1 as u64;
+                    let off = (kap * self.leaf_polys + col) * NTT_256;
+                    let a_sl = &self.a_leaf_rev256[off..off + NTT_256];
+                    unsafe {
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut b0, a_sl, &w0_ntt[kap]);
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut b1, a_sl, &w1_ntt[kap]);
+                    }
                 }
-                b0[s] = gl_reduce_u128_hi_nc(l0, h0);
-                b1[s] = gl_reduce_u128_hi_nc(l1, h1);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done_avx_leaf = false;
+            if !done_avx_leaf {
+                for s in 0..NTT_256 {
+                    let (mut l0, mut h0) = (0u128, 0u64);
+                    let (mut l1, mut h1) = (0u128, 0u64);
+                    for kap in 0..KESTREL_KAPPA {
+                        let a_val = self.a_leaf_rev256[(kap * self.leaf_polys + col) * NTT_256 + s] as u128;
+                        let (s0, c0) = l0.overflowing_add(a_val * (w0_ntt[kap][s] as u128));
+                        l0 = s0;
+                        h0 += c0 as u64;
+                        let (s1, c1) = l1.overflowing_add(a_val * (w1_ntt[kap][s] as u128));
+                        l1 = s1;
+                        h1 += c1 as u64;
+                    }
+                    b0[s] = gl_reduce_u128_hi_nc(l0, h0);
+                    b1[s] = gl_reduce_u128_hi_nc(l1, h1);
+                }
             }
             self.ntt256.inverse_x2(&mut b0, &mut b1);
             for j in 0..KESTREL_D {
@@ -1177,14 +1238,12 @@ impl GlTreeAjtai {
         for lvl in 0..self.n_levels {
             let mut next = vec![[[Gl2::ZERO; KESTREL_D]; KESTREL_KAPPA]; nodes.len() * 2];
             if nodes.len() >= 8 {
-                let nt = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt = talon_math::config::num_threads()
                     .min(nodes.len() / 2)
                     .max(1);
                 let ch = (nodes.len() + nt - 1) / nt;
                 let prev = &nodes;
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     for (tid, dst) in next.chunks_mut(ch * 2).enumerate() {
                         let start = tid * ch;
                         let cnt = dst.len() / 2;
@@ -1208,14 +1267,12 @@ impl GlTreeAjtai {
         let leaf_len = self.leaf_polys * KESTREL_D;
         let mut out = vec![Gl2::ZERO; self.n_polys * KESTREL_D];
         if nodes.len() >= 8 {
-            let nt = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt = talon_math::config::num_threads()
                 .min(nodes.len() / 2)
                 .max(1);
             let ch = (nodes.len() + nt - 1) / nt;
             let nodes_ref = &nodes;
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, dst) in out.chunks_mut(ch * leaf_len).enumerate() {
                     let start = tid * ch;
                     let cnt = dst.len() / leaf_len;
@@ -1478,14 +1535,12 @@ impl GlTreeAjtai32 {
         debug_assert!(n_leaves.is_power_of_two() && n_leaves >= 1);
         debug_assert_eq!(start_lvl + n_leaves.trailing_zeros() as usize, self.n_levels);
         let mut nodes: Vec<GlSisNode> = if n_leaves >= 4 {
-            let nt = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt = talon_math::config::num_threads()
                 .min(n_leaves)
                 .max(1);
             let ch = (n_leaves + nt - 1) / nt;
             let mut res = vec![GlSisNode::zero(); n_leaves];
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, dst) in res.chunks_mut(ch).enumerate() {
                     let start = tid * ch;
                     let cnt = dst.len();
@@ -1508,15 +1563,13 @@ impl GlTreeAjtai32 {
             lvl -= 1;
             let half = nodes.len() / 2;
             if half >= 4 {
-                let nt = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt = talon_math::config::num_threads()
                     .min(half)
                     .max(1);
                 let ch = (half + nt - 1) / nt;
                 let mut next = vec![GlSisNode::zero(); half];
                 let prev = &nodes;
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     for (tid, dst) in next.chunks_mut(ch).enumerate() {
                         let start = tid * ch;
                         let cnt = dst.len();
@@ -1733,15 +1786,13 @@ pub fn prove_deg2_gl2_small(
 
     let half0 = n / 2;
     let (g0, g2) = if half0 >= 4096 {
-        let nt = std::thread::available_parallelism()
-            .map(|x| x.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(half0 / 2048)
             .max(1);
         let chunk = (half0 + nt - 1) / nt;
         let mut partials = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO); nt];
         let a_ref = &a;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, slot) in partials.iter_mut().enumerate() {
                 let start = tid * chunk;
                 let end = (start + chunk).min(half0);
@@ -1801,53 +1852,201 @@ pub fn prove_deg2_gl2_small(
     rounds.push(SumcheckRoundDeg2Gl2 { g0, g2 });
     ch.push(r0);
 
+    let mut a_next = vec![Gl2::ZERO; half0];
     let mut b = vec![Gl2::ZERO; half0];
-    for i in 0..half0 {
-        let a0 = a[2 * i];
-        let a1 = a[2 * i + 1];
-        a[i] = a0.add(r0.mul(a1.sub(a0)));
-        let b0 = b_i64[2 * i];
-        let b1 = b_i64[2 * i + 1];
-        let diff = b1 - b0;
-        let mut res = if diff == 0 { Gl2::ZERO } else { r0.scale_i64(diff) };
-        if b0 != 0 {
-            res.c0 = gl_add(res.c0, gl_from_i64(b0));
+    if half0 >= 2048 && talon_math::config::num_threads() > 1 {
+        let nt = talon_math::config::num_threads().min(half0 / 1024).max(1);
+        let chunk = (half0 + nt - 1) / nt;
+        let a_ref = &a;
+        talon_math::config::par_scope(|s| {
+            for (tid, (a_dst, b_dst)) in a_next
+                .chunks_mut(chunk)
+                .zip(b.chunks_mut(chunk))
+                .enumerate()
+            {
+                let start = tid * chunk;
+                s.spawn(move || {
+                    #[cfg(target_arch = "x86_64")]
+                    let folded_a = if talon_math::arch::avx512::has_avx512_q64() {
+                        unsafe {
+                            talon_math::arch::avx512::x86::gl2_sc_fold_slice_avx512(
+                                a_ref, a_dst, start, r0,
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let folded_a = false;
+                    for loc in 0..a_dst.len() {
+                        let i = start + loc;
+                        if !folded_a {
+                            let a0 = a_ref[2 * i];
+                            let a1 = a_ref[2 * i + 1];
+                            a_dst[loc] = a0.add(r0.mul(a1.sub(a0)));
+                        }
+                        let b0 = b_i64[2 * i];
+                        let b1 = b_i64[2 * i + 1];
+                        let diff = b1 - b0;
+                        let mut res = if diff == 0 { Gl2::ZERO } else { r0.scale_i64(diff) };
+                        if b0 != 0 {
+                            res.c0 = gl_add(res.c0, gl_from_i64(b0));
+                        }
+                        b_dst[loc] = res;
+                    }
+                });
+            }
+        });
+    } else {
+        for i in 0..half0 {
+            let a0 = a[2 * i];
+            let a1 = a[2 * i + 1];
+            a_next[i] = a0.add(r0.mul(a1.sub(a0)));
+            let b0 = b_i64[2 * i];
+            let b1 = b_i64[2 * i + 1];
+            let diff = b1 - b0;
+            let mut res = if diff == 0 { Gl2::ZERO } else { r0.scale_i64(diff) };
+            if b0 != 0 {
+                res.c0 = gl_add(res.c0, gl_from_i64(b0));
+            }
+            b[i] = res;
         }
-        b[i] = res;
     }
-    a.truncate(half0);
+    a = a_next;
 
     for _ in 1..n_vars {
         let half = a.len() / 2;
-        let mut p0 = Gl2Acc::ZERO;
-        let mut p2 = Gl2Acc::ZERO;
-        for i in 0..half {
-            let a0 = a[2 * i];
-            let a1 = a[2 * i + 1];
-            let b0 = b[2 * i];
-            let b1 = b[2 * i + 1];
-            p0.add_assign(a0.mul(b0));
-            let a2 = a1.add(a1).sub(a0);
-            let b2 = b1.add(b1).sub(b0);
-            p2.add_assign(a2.mul(b2));
-        }
-        let g0 = p0.finalize();
-        let g2 = p2.finalize();
+        let nt_rd = if half >= 2048 {
+            talon_math::config::num_threads().min(half / 1024).max(1)
+        } else {
+            1
+        };
+        let (g0, g2) = if nt_rd > 1 {
+            let chunk = (half + nt_rd - 1) / nt_rd;
+            let a_ref = &a;
+            let b_ref = &b;
+            let partials: Vec<(Gl2, Gl2)> = talon_math::config::par_map_range(nt_rd, |tid| {
+                let start = tid * chunk;
+                let end = (start + chunk).min(half);
+                if start >= end {
+                    return (Gl2::ZERO, Gl2::ZERO);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if talon_math::arch::avx512::has_avx512_q64() {
+                    return unsafe {
+                        talon_math::arch::avx512::x86::gl2_sc_roundk_eval_avx512(
+                            a_ref, b_ref, start, end,
+                        )
+                    };
+                }
+                let mut p0 = Gl2Acc::ZERO;
+                let mut p2 = Gl2Acc::ZERO;
+                for i in start..end {
+                    let a0 = a_ref[2 * i];
+                    let a1 = a_ref[2 * i + 1];
+                    let b0 = b_ref[2 * i];
+                    let b1 = b_ref[2 * i + 1];
+                    p0.add_assign(a0.mul(b0));
+                    let a2 = a1.add(a1).sub(a0);
+                    let b2 = b1.add(b1).sub(b0);
+                    p2.add_assign(a2.mul(b2));
+                }
+                (p0.finalize(), p2.finalize())
+            });
+            let mut t0 = Gl2::ZERO;
+            let mut t2 = Gl2::ZERO;
+            for (p0, p2) in partials {
+                t0 = t0.add(p0);
+                t2 = t2.add(p2);
+            }
+            (t0, t2)
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            let res_avx = if half >= 16 && talon_math::arch::avx512::has_avx512_q64() {
+                Some(unsafe {
+                    talon_math::arch::avx512::x86::gl2_sc_roundk_eval_avx512(&a, &b, 0, half)
+                })
+            } else {
+                None
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res_avx: Option<(Gl2, Gl2)> = None;
+            if let Some(res) = res_avx {
+                res
+            } else {
+                let mut p0 = Gl2Acc::ZERO;
+                let mut p2 = Gl2Acc::ZERO;
+                for i in 0..half {
+                    let a0 = a[2 * i];
+                    let a1 = a[2 * i + 1];
+                    let b0 = b[2 * i];
+                    let b1 = b[2 * i + 1];
+                    p0.add_assign(a0.mul(b0));
+                    let a2 = a1.add(a1).sub(a0);
+                    let b2 = b1.add(b1).sub(b0);
+                    p2.add_assign(a2.mul(b2));
+                }
+                (p0.finalize(), p2.finalize())
+            }
+        };
         tr.absorb_gl2(label, &g0);
         tr.absorb_gl2(label, &g2);
         let r = tr.challenge_gl2(label);
         rounds.push(SumcheckRoundDeg2Gl2 { g0, g2 });
         ch.push(r);
-        for i in 0..half {
-            let a0 = a[2 * i];
-            let a1 = a[2 * i + 1];
-            a[i] = a0.add(r.mul(a1.sub(a0)));
-            let b0 = b[2 * i];
-            let b1 = b[2 * i + 1];
-            b[i] = b0.add(r.mul(b1.sub(b0)));
+        if nt_rd > 1 {
+            let chunk = (half + nt_rd - 1) / nt_rd;
+            let mut a_new = vec![Gl2::ZERO; half];
+            let mut b_new = vec![Gl2::ZERO; half];
+            let a_ref = &a;
+            let b_ref = &b;
+            talon_math::config::par_scope(|s| {
+                for (tid, (a_dst, b_dst)) in a_new
+                    .chunks_mut(chunk)
+                    .zip(b_new.chunks_mut(chunk))
+                    .enumerate()
+                {
+                    let start = tid * chunk;
+                    s.spawn(move || {
+                        #[cfg(target_arch = "x86_64")]
+                        if talon_math::arch::avx512::has_avx512_q64() {
+                            unsafe {
+                                talon_math::arch::avx512::x86::gl2_sc_fold_slice_avx512(
+                                    a_ref, a_dst, start, r,
+                                );
+                                talon_math::arch::avx512::x86::gl2_sc_fold_slice_avx512(
+                                    b_ref, b_dst, start, r,
+                                );
+                            }
+                            return;
+                        }
+                        for loc in 0..a_dst.len() {
+                            let i = start + loc;
+                            let a0 = a_ref[2 * i];
+                            let a1 = a_ref[2 * i + 1];
+                            a_dst[loc] = a0.add(r.mul(a1.sub(a0)));
+                            let b0 = b_ref[2 * i];
+                            let b1 = b_ref[2 * i + 1];
+                            b_dst[loc] = b0.add(r.mul(b1.sub(b0)));
+                        }
+                    });
+                }
+            });
+            a = a_new;
+            b = b_new;
+        } else {
+            for i in 0..half {
+                let a0 = a[2 * i];
+                let a1 = a[2 * i + 1];
+                a[i] = a0.add(r.mul(a1.sub(a0)));
+                let b0 = b[2 * i];
+                let b1 = b[2 * i + 1];
+                b[i] = b0.add(r.mul(b1.sub(b0)));
+            }
+            a.truncate(half);
+            b.truncate(half);
         }
-        a.truncate(half);
-        b.truncate(half);
     }
 
     (
@@ -2676,13 +2875,11 @@ impl KestrelPcs {
         let n_cols = cols.len();
         let col_stride = KESTREL_KL_STRIDE * KESTREL_D; // 32 * 64 = 2048
         let mut t_hat = vec![0i64; n_cols * col_stride];
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(n_cols)
             .max(1);
         let ch = (n_cols + nt - 1) / nt;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, dst) in t_hat.chunks_mut(ch * col_stride).enumerate() {
                 let start = tid * ch;
                 let cnt = dst.len() / col_stride;
@@ -2739,14 +2936,12 @@ impl KestrelPcs {
         let col_stride = KESTREL_KL_STRIDE * KESTREL_D;
         let n_cols = 3 * self.m_per;
         let mut t_hat_w = vec![0i64; n_cols * col_stride];
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(n_cols)
             .max(1);
         let ch = (n_cols + nt - 1) / nt;
         let m_per = self.m_per;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, dst) in t_hat_w.chunks_mut(ch * col_stride).enumerate() {
                 let start = tid * ch;
                 let cnt = dst.len() / col_stride;
@@ -2856,7 +3051,7 @@ impl KestrelPcs {
         pt1: &[Gl2],
         tr: &mut Transcript,
     ) -> KestrelOpening {
-        let prof = false;
+        let prof = std::env::var_os("PEREGRINE_PROFILE").is_some();
         let t_k = std::time::Instant::now();
         let fp0 = self.fp0;
         let col_len = self.r1 * KESTREL_D;
@@ -2871,13 +3066,11 @@ impl KestrelPcs {
 
         let z_col_stride = 32 * KESTREL_D;
         let mut z1 = vec![0i64; self.z1_polys * KESTREL_D];
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(self.m1)
             .max(1);
         let ch_m1 = (self.m1 + nt - 1) / nt;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let eq0_ref = &eq_row0;
             let eqh_ref = &eq_rowh;
             let eq1_ref = &eq_row1;
@@ -2961,13 +3154,11 @@ impl KestrelPcs {
 
         // NEON `i32` Stage-1 folding (accumulates unreduced across ALL `m1` cols, reduces mod `f_64` ONCE/row!)
         let mut w1 = vec![0i64; self.r1 * KESTREL_D];
-        let nt_r = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt_r = talon_math::config::num_threads()
             .min(self.r1 / 16)
             .max(1);
         let ch_r = (self.r1 + nt_r - 1) / nt_r;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let c1_ref = &c1;
             for (tid, dst) in w1.chunks_mut(ch_r * KESTREL_D).enumerate() {
                 let row_start = tid * ch_r;
@@ -3048,11 +3239,9 @@ impl KestrelPcs {
         let col2_stride = KESTREL_KL_STRIDE * KESTREL_D;
         let qtr_w3_len = (self.n_w3 / 4) * KESTREL_D; // exact level-2 subtree length in scalars!
         let mut t_hat_2_pad = vec![0i64; qtr_w3_len];
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let w2_ref = &w2;
-            let nt2 = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt2 = talon_math::config::num_threads()
                 .min(self.m2)
                 .max(1);
             let ch2 = (self.m2 + nt2 - 1) / nt2;
@@ -3113,9 +3302,7 @@ impl KestrelPcs {
         let eq2_row1 = build_eq_table_gl2_lsb(&pt2_p1[KESTREL_LOG_D..KESTREL_LOG_D + log_r2]);
         let mut z2_pad = vec![0i64; qtr_w3_len];
         {
-            let nt2 = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt2 = talon_math::config::num_threads()
                 .min(self.m2)
                 .max(1);
             let ch2 = (self.m2 + nt2 - 1) / nt2;
@@ -3123,7 +3310,7 @@ impl KestrelPcs {
             let w2_ref = &w2;
             let eq0_ref = &eq2_row0;
             let eq1_ref = &eq2_row1;
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, dst) in active_z2.chunks_mut(ch2 * z_col_stride).enumerate() {
                     let start = tid * ch2;
                     let cnt = dst.len() / z_col_stride;
@@ -3157,16 +3344,14 @@ impl KestrelPcs {
         let half_w3_len = (self.n_w3 / 2) * KESTREL_D;
         let mut w3 = vec![0i64; self.n_w3 * KESTREL_D];
         {
-            let nt_r2 = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
+            let nt_r2 = talon_math::config::num_threads()
                 .min(self.r2 / 8)
                 .max(1);
             let ch_r2 = (self.r2 + nt_r2 - 1) / nt_r2;
             let w2_ref = &w2;
             let c2_ref = &c2;
             let m2 = self.m2;
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, dst) in w3[..self.r2 * KESTREL_D].chunks_mut(ch_r2 * KESTREL_D).enumerate() {
                     let r_start = tid * ch_r2;
                     let r_cnt = dst.len() / KESTREL_D;
@@ -3417,15 +3602,13 @@ impl KestrelPcs {
         let z1_off = (self.s1_half + self.s1_half / 2) * KESTREL_D;
         let bases: [ExtElem; 10] = std::array::from_fn(ext_basis_elem);
         let z_col_stride = 32 * KESTREL_D;
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(self.m1)
             .max(1);
         let ch_m = (self.m1 + nt - 1) / nt;
         let z1_slice = &mut l_vec[z1_off..z1_off + self.m1 * z_col_stride];
         let m_per = self.m_per;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let eq_i0 = &eq_inner0;
             let eq_c0 = &eq_col0;
             let eq_ih = &eq_innerh;
@@ -3603,61 +3786,73 @@ impl KestrelPcs {
         let eq_col1 = build_eq_table_gl2_lsb(&pt1[KESTREL_LOG_D + log_r1..]);
         let u_gen = Gl2 { c0: 0, c1: 1 };
 
-        let l_a1 = self.a1.expand_transpose(alpha_a1);
-        let l_b1 = self.b1.expand_transpose(alpha_b1);
-        let l_bz1 = self.bz1.expand_transpose(alpha_bz1);
+        let (l_a1, l_b1, l_bz1) = talon_math::config::par_join3(
+            || self.a1.expand_transpose(alpha_a1),
+            || self.b1.expand_transpose(alpha_b1),
+            || self.bz1.expand_transpose(alpha_bz1),
+        );
 
         let mut l_vec = vec![Gl2::ZERO; self.n_w2 * KESTREL_D];
-        for i in 0..self.r1 {
+        talon_math::config::par_for_chunks_mut(&mut l_vec[..self.r1 * KESTREL_D], KESTREL_D, |i, dst| {
             let e1 = eq_row1[i];
             let off = i * KESTREL_D;
             for coef in 0..KESTREL_D {
-                l_vec[off + coef] = l_a1[off + coef].add(e1.mul(gamma_row1[coef]));
+                dst[coef] = l_a1[off + coef].add(e1.mul(gamma_row1[coef]));
             }
-        }
+        });
 
         let t1_off = self.s1_half * KESTREL_D;
         l_vec[t1_off..t1_off + l_b1.len()].copy_from_slice(&l_b1);
-        for j in 0..self.m1 {
-            for kap in 0..KESTREL_KAPPA {
-                let adj = ring_mul_adjoint_small_gl2_64(&c1[j].coeffs, &alpha_a1[kap]);
-                for l in 0..KESTREL_ELL {
-                    let g_pow = GADGET_POWS[l];
-                    let off = t1_off + (j * KESTREL_KL_STRIDE + kap * KESTREL_ELL + l) * KESTREL_D;
-                    for coef in 0..KESTREL_D {
-                        l_vec[off + coef] = l_vec[off + coef].sub(adj[coef].scale_base(g_pow));
+        let t_col_stride = KESTREL_KL_STRIDE * KESTREL_D;
+        talon_math::config::par_for_chunks_mut(
+            &mut l_vec[t1_off..t1_off + self.m1 * t_col_stride],
+            t_col_stride,
+            |j, col_dst| {
+                for kap in 0..KESTREL_KAPPA {
+                    let adj = ring_mul_adjoint_small_gl2_64(&c1[j].coeffs, &alpha_a1[kap]);
+                    for l in 0..KESTREL_ELL {
+                        let g_pow = GADGET_POWS[l];
+                        let off = (kap * KESTREL_ELL + l) * KESTREL_D;
+                        for coef in 0..KESTREL_D {
+                            col_dst[off + coef] = col_dst[off + coef].sub(adj[coef].scale_base(g_pow));
+                        }
                     }
                 }
-            }
-        }
+            },
+        );
 
         let z1_off = (self.s1_half + self.s1_half / 2) * KESTREL_D;
         l_vec[z1_off..z1_off + l_bz1.len()].copy_from_slice(&l_bz1);
-        for j in 0..self.m1 {
-            let adj1 = ring_mul_adjoint_small_gl2_64(&c1[j].coeffs, gamma_row1);
-            let slice_id = j / self.m_per;
-            let local_j = j % self.m_per;
-            let col_off = z1_off + j * 32 * KESTREL_D;
-            let claim_s = if slice_id < 3 {
-                Some(eta_1[slice_id].mul(eq_col1[local_j]))
-            } else {
-                None
-            };
-            for l in 0..KESTREL_ELL {
-                let g_pow = GADGET_POWS[l];
-                let off_c0 = col_off + (20 + l) * KESTREL_D;
-                let off_c1 = col_off + (24 + l) * KESTREL_D;
-                for coef in 0..KESTREL_D {
-                    let mut delta = adj1[coef].neg();
-                    if let Some(cs) = claim_s {
-                        delta = delta.add(cs.mul(eq_inner1[coef]));
+        let z_col_stride = 32 * KESTREL_D;
+        let m_per = self.m_per;
+        talon_math::config::par_for_chunks_mut(
+            &mut l_vec[z1_off..z1_off + self.m1 * z_col_stride],
+            z_col_stride,
+            |j, col_dst| {
+                let adj1 = ring_mul_adjoint_small_gl2_64(&c1[j].coeffs, gamma_row1);
+                let slice_id = j / m_per;
+                let local_j = j % m_per;
+                let claim_s = if slice_id < 3 {
+                    Some(eta_1[slice_id].mul(eq_col1[local_j]))
+                } else {
+                    None
+                };
+                for l in 0..KESTREL_ELL {
+                    let g_pow = GADGET_POWS[l];
+                    let off_c0 = (20 + l) * KESTREL_D;
+                    let off_c1 = (24 + l) * KESTREL_D;
+                    for coef in 0..KESTREL_D {
+                        let mut delta = adj1[coef].neg();
+                        if let Some(cs) = claim_s {
+                            delta = delta.add(cs.mul(eq_inner1[coef]));
+                        }
+                        let d_scaled = delta.scale_base(g_pow);
+                        col_dst[off_c0 + coef] = col_dst[off_c0 + coef].add(d_scaled);
+                        col_dst[off_c1 + coef] = col_dst[off_c1 + coef].add(d_scaled.mul(u_gen));
                     }
-                    let d_scaled = delta.scale_base(g_pow);
-                    l_vec[off_c0 + coef] = l_vec[off_c0 + coef].add(d_scaled);
-                    l_vec[off_c1 + coef] = l_vec[off_c1 + coef].add(d_scaled.mul(u_gen));
                 }
-            }
-        }
+            },
+        );
         l_vec
     }
 
@@ -3685,12 +3880,11 @@ impl KestrelPcs {
 
         let r_a1 = &r[..KESTREL_LOG_D + log_r1];
         let r_tz1 = &r[..KESTREL_LOG_D + 5 + log_m1];
-        let (a1_ev, b1_ev, bz1_ev) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| self.a1.eval_transpose_at(alpha_a1, r_a1));
-            let h2 = s.spawn(|| self.b1.eval_transpose_at(alpha_b1, r_tz1));
-            let h3 = s.spawn(|| self.bz1.eval_transpose_at(alpha_bz1, r_tz1));
-            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
-        });
+        let (a1_ev, b1_ev, bz1_ev) = talon_math::config::par_join3(
+            || self.a1.eval_transpose_at(alpha_a1, r_a1),
+            || self.b1.eval_transpose_at(alpha_b1, r_tz1),
+            || self.bz1.eval_transpose_at(alpha_bz1, r_tz1),
+        );
 
         let w1_pad = zero_pad_factor_gl2(&r[KESTREL_LOG_D + log_r1..total_vars - 1]);
         let w1_sel = Gl2::ONE.sub(b_top).mul(w1_pad);
@@ -3883,12 +4077,11 @@ impl KestrelPcs {
         let eq_col = build_eq_table_gl2_lsb(&pt2_p1[KESTREL_LOG_D + log_r2..]);
         let u_gen = Gl2 { c0: 0, c1: 1 };
 
-        let (l_a2, l_bt2, l_bz2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| self.a2.expand_transpose(alpha_a2));
-            let h2 = s.spawn(|| self.a3.expand_transpose_from_lvl(alpha_bt2, 2));
-            let h3 = s.spawn(|| self.a3.expand_transpose_from_lvl(alpha_bz2, 2));
-            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
-        });
+        let (l_a2, l_bt2, l_bz2) = talon_math::config::par_join3(
+            || self.a2.expand_transpose(alpha_a2),
+            || self.a3.expand_transpose_from_lvl(alpha_bt2, 2),
+            || self.a3.expand_transpose_from_lvl(alpha_bz2, 2),
+        );
 
         let mut l_vec = vec![Gl2::ZERO; self.n_w3 * KESTREL_D];
         for i in 0..self.r2 {
@@ -3958,12 +4151,11 @@ impl KestrelPcs {
 
         let r_a2 = &r[..KESTREL_LOG_D + log_r2];
         let r_qtr = &r[..total_vars - 2]; // exact quarter-W3 variables (`a3` level-2 subtree!)
-        let (a2_ev, bt2_ev, bz2_ev) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| self.a2.eval_transpose_at(alpha_a2, r_a2));
-            let h2 = s.spawn(|| self.a3.eval_transpose_from_lvl(alpha_bt2, r_qtr, 2));
-            let h3 = s.spawn(|| self.a3.eval_transpose_from_lvl(alpha_bz2, r_qtr, 2));
-            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
-        });
+        let (a2_ev, bt2_ev, bz2_ev) = talon_math::config::par_join3(
+            || self.a2.eval_transpose_at(alpha_a2, r_a2),
+            || self.a3.eval_transpose_from_lvl(alpha_bt2, r_qtr, 2),
+            || self.a3.eval_transpose_from_lvl(alpha_bz2, r_qtr, 2),
+        );
 
         let w2_pad = zero_pad_factor_gl2(&r[KESTREL_LOG_D + log_r2..total_vars - 1]);
         let w2_sel = Gl2::ONE.sub(b_top).mul(w2_pad);

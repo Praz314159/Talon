@@ -10,7 +10,7 @@
 //!    - Round 0 operates directly on `&[i64]` using lazy SIMD `ExtAcc::add_scaled_i64`
 //!      (ZERO `ExtElem::mul` in Round 0 when `quad_scale[k] == 1`!).
 //!    - Rounds `1..v-1` **fuse Round `rd-1`'s fold directly into Round `rd`'s sumcheck pass**
-//!      (1 single `std::thread::scope` per round, 40% less DRAM traffic, plus zero-skip for
+//!      (1 single `crate::config::par_scope` per round, 40% less DRAM traffic, plus zero-skip for
 //!      sparse polynomials like Peregrine's 99.2%-zero `E_pad`!).
 
 use crate::field::ext_field::{ExtAcc, ExtElem, ExtFieldParams};
@@ -102,9 +102,7 @@ fn num_threads_for(work: usize) -> usize {
     if work < PARALLEL_THRESHOLD {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        crate::config::num_threads()
             .min(work / 1024)
             .max(1)
     }
@@ -156,7 +154,7 @@ fn fold_table_par(src: &[ExtElem], r: ExtElem, fp: ExtFieldParams) -> Vec<ExtEle
         return out;
     }
     let chunk = (half + nt - 1) / nt;
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for (t, dst_chunk) in out.chunks_mut(chunk).enumerate() {
             let start = t * chunk;
             s.spawn(move || fold_slice_ext(src, dst_chunk, start, r, fp));
@@ -178,7 +176,7 @@ fn fold_many_ext_par(srcs: &[&[ExtElem]], r: ExtElem, fp: ExtFieldParams) -> Vec
     }
     let chunk = (half + nt - 1) / nt;
     let mut iters: Vec<_> = outs.iter_mut().map(|v| v.chunks_mut(chunk)).collect();
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for t in 0..nt {
             let start = t * chunk;
             let mut thread_dsts: Vec<&mut [ExtElem]> = Vec::with_capacity(srcs.len());
@@ -220,7 +218,7 @@ pub fn prove_unified_small(
 /// - For Peregrine (`e_block_shift = 9`), `e_small` has length `n_sigs` (512x smaller — fits in L2 cache!)
 ///   and requires ZERO folding for the first 9 sumcheck rounds.
 /// - Rounds `1..n_vars-1` fuse the previous round's fold directly into the current round's
-///   accumulation loop (1 `std::thread::scope` per round, 40% less DRAM traffic) and skip
+///   accumulation loop (1 `crate::config::par_scope` per round, 40% less DRAM traffic) and skip
 ///   all quadratic/linear `ExtElem::mul`s when `v0 == 0 && v1 == 0` (99%+ of Peregrine's `E_pad`!).
 pub fn prove_unified_small_blocked(
     mut e_small: Vec<ExtElem>,
@@ -261,7 +259,7 @@ pub fn prove_unified_small_blocked(
     let chunk0 = (half0 + nt0 - 1) / nt0;
     let mut partial0 = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt0];
 
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for (t, slot) in partial0.iter_mut().enumerate() {
             let start = t * chunk0;
             let end = (start + chunk0).min(half0);
@@ -467,7 +465,7 @@ pub fn prove_unified_small_blocked(
         };
         let mut v_its: Vec<_> = v_tbls.iter_mut().map(|v| v.chunks_mut(chunk1 * 2)).collect();
         let mut w_its: Vec<_> = next_w1.iter_mut().map(|w| w.chunks_mut(chunk1 * 2)).collect();
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, slot) in partials1.iter_mut().enumerate() {
                 let start = t * chunk1;
                 let end = (start + chunk1).min(half1);
@@ -636,7 +634,7 @@ pub fn prove_unified_small_blocked(
             };
             let mut v_its: Vec<_> = next_v.iter_mut().map(|v| v.chunks_mut(chunk * 2)).collect();
             let mut w_its: Vec<_> = next_w.iter_mut().map(|w| w.chunks_mut(chunk * 2)).collect();
-            std::thread::scope(|s| {
+            crate::config::par_scope(|s| {
                 for (t, slot) in partials.iter_mut().enumerate() {
                     let start = t * chunk;
                     let end = (start + chunk).min(half);
@@ -831,7 +829,7 @@ pub fn prove_deg2_small(
     let nt0 = num_threads_for(half0);
     let chunk0 = (half0 + nt0 - 1) / nt0;
     let mut partial0 = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt0];
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for (t, slot) in partial0.iter_mut().enumerate() {
             let start = t * chunk0;
             let end = (start + chunk0).min(half0);
@@ -887,7 +885,7 @@ pub fn prove_deg2_small(
     let mut partials1 = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt1];
     let mut next_a = vec![ExtElem::ZERO; half0];
     let mut b = vec![ExtElem::ZERO; half0];
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for (t, ((a_dst, b_dst), slot)) in next_a
             .chunks_mut(chunk1 * 2)
             .zip(b.chunks_mut(chunk1 * 2))
@@ -947,7 +945,7 @@ pub fn prove_deg2_small(
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt];
         let mut na = vec![ExtElem::ZERO; cur_len];
         let mut nb = vec![ExtElem::ZERO; cur_len];
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, ((a_dst, b_dst), slot)) in na
                 .chunks_mut(chunk * 2)
                 .zip(nb.chunks_mut(chunk * 2))
@@ -1021,7 +1019,7 @@ pub fn prove_deg2(
         let nt = num_threads_for(half);
         let chunk = (half + nt - 1) / nt;
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt];
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, slot) in partials.iter_mut().enumerate() {
                 let start = t * chunk;
                 let end = (start + chunk).min(half);
@@ -1107,7 +1105,7 @@ pub fn prove_deg3(
         let nt = num_threads_for(half);
         let chunk = (half + nt - 1) / nt;
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt];
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, slot) in partials.iter_mut().enumerate() {
                 let start = t * chunk;
                 let end = (start + chunk).min(half);
@@ -1206,20 +1204,20 @@ pub fn eval_eq_lsb(tau: &[ExtElem], r: &[ExtElem], fp: ExtFieldParams) -> ExtEle
 pub fn build_eq_table_lsb(tau: &[ExtElem], fp: ExtFieldParams) -> Vec<ExtElem> {
     let mut exact = vec![ExtElem::one()];
     for &ti in tau.iter().rev() {
-        let one_m_t = ExtElem::one().sub(ti, fp);
         let cur_len = exact.len();
-        if cur_len < PARALLEL_THRESHOLD {
+        if cur_len < 2048 || crate::config::num_threads() <= 1 {
             let mut next = Vec::with_capacity(cur_len * 2);
             for &v in &exact {
-                next.push(v.mul(one_m_t, fp));
-                next.push(v.mul(ti, fp));
+                let vt = v.mul(ti, fp);
+                next.push(v.sub(vt, fp));
+                next.push(vt);
             }
             exact = next;
         } else {
-            let nt = num_threads_for(cur_len);
+            let nt = crate::config::num_threads().min(cur_len / 512).max(1);
             let chunk = (cur_len + nt - 1) / nt;
             let mut next = vec![ExtElem::ZERO; cur_len * 2];
-            std::thread::scope(|s| {
+            crate::config::par_scope(|s| {
                 for (t, dst) in next.chunks_mut(chunk * 2).enumerate() {
                     let start = t * chunk;
                     let src = &exact;
@@ -1227,8 +1225,9 @@ pub fn build_eq_table_lsb(tau: &[ExtElem], fp: ExtFieldParams) -> Vec<ExtElem> {
                         let cnt = dst.len() / 2;
                         for loc in 0..cnt {
                             let v = src[start + loc];
-                            dst[2 * loc] = v.mul(one_m_t, fp);
-                            dst[2 * loc + 1] = v.mul(ti, fp);
+                            let vt = v.mul(ti, fp);
+                            dst[2 * loc] = v.sub(vt, fp);
+                            dst[2 * loc + 1] = vt;
                         }
                     });
                 }

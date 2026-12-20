@@ -36,9 +36,7 @@ fn nthreads(work: usize) -> usize {
     if work < PAR_THRESH {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        talon_math::config::num_threads()
             .min(work / 1024)
             .max(1)
     }
@@ -208,7 +206,7 @@ fn compute_s2_ntt_par(s2_flat: &[i64], n_sigs: usize, ntt: &NttPlan, fp: ExtFiel
     let mut s2_ntt = vec![0u16; n_sigs * FALCON_N];
     let nt = nthreads(n_sigs * 16).min(n_sigs).max(1);
     let ch = (n_sigs + nt - 1) / nt;
-    std::thread::scope(|s| {
+    talon_math::config::par_scope(|s| {
         for (tid, dst_ch) in s2_ntt.chunks_mut(ch * FALCON_N).enumerate() {
             let s_start = tid * ch;
             let s_cnt = dst_ch.len() / FALCON_N;
@@ -279,7 +277,7 @@ pub fn prove_peregrine_msb_deferred(
         let nt = nthreads(n_sigs * 16).min(n_sigs).max(1);
         let ch = (n_sigs + nt - 1) / nt;
         let eq_c = rc.eq_coef.as_slice();
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, dst_ch) in dots.chunks_mut(ch).enumerate() {
                 let s_start = tid * ch;
                 s.spawn(move || {
@@ -339,7 +337,7 @@ pub fn prove_peregrine_msb_deferred(
         let s1_dot_ref = s1_dot_c.as_deref();
         let e_norm_ref = &e_norm;
 
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, slot) in partials.iter_mut().enumerate() {
                 let s_start = tid * sig_chunk;
                 let s_end = (s_start + sig_chunk).min(half_sigs);
@@ -538,7 +536,7 @@ pub fn prove_peregrine_msb_deferred(
             let s2_ntt_ref = if has_ring { Some(s2_ntt.as_slice()) } else { None };
             let es_orig_ref = &es_orig;
 
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 let mut ring_it = ring_partials.iter_mut();
                 for (tid, slot) in partials1.iter_mut().enumerate() {
                     let s_start = tid * sig_chunk;
@@ -824,7 +822,7 @@ pub fn prove_peregrine_msb_deferred(
             let es_orig_ref = &es_orig;
             let cur_n = cur_sigs * FALCON_N;
 
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 let mut ring_it = ring_partials.iter_mut();
                 for (tid, slot) in partials2.iter_mut().enumerate() {
                     let s_start = tid * sig_chunk;
@@ -1159,7 +1157,7 @@ pub fn prove_peregrine_msb_deferred(
                 let es_orig_ref = &es_orig;
                 let b8_ref = &b8;
 
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     let mut n1_lo_it = n1_lo.chunks_mut(sig_chunk * FALCON_N);
                     let mut n1_hi_it = n1_hi.chunks_mut(sig_chunk * FALCON_N);
                     let mut n2_lo_it = n2_lo.chunks_mut(sig_chunk * FALCON_N);
@@ -1375,7 +1373,7 @@ pub fn prove_peregrine_msb_deferred(
                     (&mut [][..], &mut [][..], &[][..], &[][..])
                 };
 
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     let mut n1_lo_it = n1_lo.chunks_mut(sig_chunk * FALCON_N);
                     let mut n1_hi_it = n1_hi.chunks_mut(sig_chunk * FALCON_N);
                     let mut s1_hl_it = s1_hi_lo.chunks(sig_chunk * FALCON_N);
@@ -1958,7 +1956,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
         let mut partials = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO, Gl2Acc::ZERO); nt0];
         let e_norm_ref = &e_norm;
 
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, slot) in partials.iter_mut().enumerate() {
                 let s_start = tid * sig_chunk;
                 let s_end = (s_start + sig_chunk).min(half_sigs);
@@ -2078,7 +2076,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
             let e_norm_ref = &e_norm;
             let e_comp_ref = &e_comp_ext;
 
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, slot) in partials1.iter_mut().enumerate() {
                     let s_start = tid * sig_chunk;
                     let s_end = (s_start + sig_chunk).min(half_sigs);
@@ -2251,7 +2249,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
             let e_norm_ref = &e_norm;
             let e_comp_ref = &e_comp_ext;
 
-            std::thread::scope(|s| {
+            talon_math::config::par_scope(|s| {
                 for (tid, slot) in partials2.iter_mut().enumerate() {
                     let s_start = tid * sig_chunk;
                     let s_end = (s_start + sig_chunk).min(half_sigs);
@@ -2456,7 +2454,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
                 let (n1_lo, n1_hi) = s1_ext.split_at_mut(half_n);
                 let (n2_lo, n2_hi) = s2_ext.split_at_mut(half_n);
                 let b8_ref = &b8;
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     let mut n1_lo_it = n1_lo.chunks_mut(sig_chunk * FALCON_N);
                     let mut n1_hi_it = n1_hi.chunks_mut(sig_chunk * FALCON_N);
                     let mut n2_lo_it = n2_lo.chunks_mut(sig_chunk * FALCON_N);
@@ -2554,7 +2552,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
                 let (n2_lo, n2_hi) = s2_dst.split_at_mut(half_n);
                 let (s2_hi_lo, s2_hi_hi) = s2_src_hi.split_at(half_n);
 
-                std::thread::scope(|s| {
+                talon_math::config::par_scope(|s| {
                     let mut n1_lo_it = n1_lo.chunks_mut(sig_chunk * FALCON_N);
                     let mut n1_hi_it = n1_hi.chunks_mut(sig_chunk * FALCON_N);
                     let mut s1_hl_it = s1_hi_lo.chunks(sig_chunk * FALCON_N);

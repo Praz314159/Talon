@@ -2217,7 +2217,7 @@ pub fn pack_witness_f2_to_s648(w1: &[F2_162]) -> Vec<[u8; S648_N81]> {
     let mut out = vec![[0u8; S648_N81]; n_s];
     let n_threads = crate::config::num_threads().min(16).min(n_s.max(1));
     let chunk = (n_s + n_threads - 1) / n_threads;
-    std::thread::scope(|s| {
+    crate::config::par_scope(|s| {
         for (ti, dst_chunk) in out.chunks_mut(chunk).enumerate() {
             let start = ti * chunk;
             let src = &w1[start * 4..(start + dst_chunk.len()) * 4];

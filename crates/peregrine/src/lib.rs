@@ -216,13 +216,11 @@ impl EpochRegistry {
         }
         let ntt12289 = NttPlan::new(FALCON_Q as u32, FALCON_N);
         let mut h_ntt = vec![0u16; n_validators * FALCON_N];
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(n_validators)
             .max(1);
         let ch = (n_validators + nt - 1) / nt;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, dst_ch) in h_ntt.chunks_mut(ch * FALCON_N).enumerate() {
                 let start = tid * ch;
                 let cnt = dst_ch.len() / FALCON_N;
@@ -434,7 +432,7 @@ fn build_records_h_ntt_par(records: &[FalconRecord], ntt: &NttPlan) -> Vec<u16> 
         .min(n_sigs)
         .max(1);
     let ch = (n_sigs + nt - 1) / nt;
-    std::thread::scope(|s| {
+    talon_math::config::par_scope(|s| {
         for (tid, dst_ch) in h_ntt.chunks_mut(ch * FALCON_N).enumerate() {
             let start = tid * ch;
             let cnt = dst_ch.len() / FALCON_N;
@@ -597,8 +595,10 @@ impl PeregrineAggregator {
         // 2. Single Joint 128-bit `(32x32)` Structured Kane-Nelson norm projection (`4.00 KiB`)!
         let jl_seed = tr.challenge_seed(b"skn_seed");
         let mtop_seed = tr.challenge_seed(b"skn_mtop_seed");
-        let jl = StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows);
-        let m_top = KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32);
+        let (jl, m_top) = talon_math::config::par_join(
+            || StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows),
+            || KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32),
+        );
 
         let (proj_s1, proj_s2) = jl.project_pair_with_intermediates(&s1_flat, &s2_flat);
         let proj_e = jl.project_sparse_blocks_with_intermediates(&e_compact, 4, FALCON_N);
@@ -709,8 +709,10 @@ impl PeregrineAggregator {
 
         let jl_seed = tr.challenge_seed(b"skn_seed");
         let mtop_seed = tr.challenge_seed(b"skn_mtop_seed");
-        let jl = StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows);
-        let m_top = KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32);
+        let (jl, m_top) = talon_math::config::par_join(
+            || StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows),
+            || KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32),
+        );
 
         tr.absorb_i64_slice(b"p_w", &proof.p_w);
 
@@ -781,11 +783,10 @@ impl PeregrineAggregator {
         ch1.reverse();
 
         // Parallelize BOTH SKN basis contractions across 2 threads!
-        let (jl_basis0, jl_basis1) = std::thread::scope(|s| {
-            let h0 = s.spawn(|| jl.eval_basis_at(&ch0, fp0));
-            let h1 = s.spawn(|| skn_eval_basis_gl2(&jl, &ch1));
-            (h0.join().unwrap(), h1.join().unwrap())
-        });
+        let (jl_basis0, jl_basis1) = talon_math::config::par_join(
+            || jl.eval_basis_at(&ch0, fp0),
+            || skn_eval_basis_gl2(&jl, &ch1),
+        );
 
         let lam_w0_s: Vec<ExtElem> = lam_w0.iter().map(|&l| l.mul(b_jl0, fp0)).collect();
         let (lam1_0s, lam2_0s, lame_0s) = split_m_top_transpose_ext(&m_top, &lam_w0_s, fp0);
@@ -867,7 +868,7 @@ impl PeregrineAggregator {
         assert_eq!(bitmask.len(), n_sigs);
         assert_eq!(sigs.len(), n_sigs);
 
-        let prof = false;
+        let prof = std::env::var_os("PEREGRINE_PROFILE").is_some();
         let t_prep = std::time::Instant::now();
         let s_len = n_sigs * FALCON_N;
         let mut s1_flat = vec![0i64; s_len];
@@ -876,13 +877,11 @@ impl PeregrineAggregator {
 
         let err_missing = std::sync::atomic::AtomicBool::new(false);
         let err_norm = std::sync::atomic::AtomicBool::new(false);
-        let nt_prep = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt_prep = talon_math::config::num_threads()
             .min(n_sigs)
             .max(1);
         let sig_ch_p = (n_sigs + nt_prep - 1) / nt_prep;
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             for (tid, ((s1_ch, s2_ch), ec_ch)) in s1_flat
                 .chunks_mut(sig_ch_p * FALCON_N)
                 .zip(s2_flat.chunks_mut(sig_ch_p * FALCON_N))
@@ -953,8 +952,10 @@ impl PeregrineAggregator {
         // 2. Single Joint 128-bit `(32x32)` Structured Kane-Nelson norm projection (`4.00 KiB`)!
         let jl_seed = tr.challenge_seed(b"skn_seed");
         let mtop_seed = tr.challenge_seed(b"skn_mtop_seed");
-        let jl = StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows);
-        let m_top = KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32);
+        let (jl, m_top) = talon_math::config::par_join(
+            || StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows),
+            || KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32),
+        );
 
         let (proj_s1, proj_s2) = jl.project_pair_with_intermediates(&s1_flat, &s2_flat);
         let proj_e = jl.project_sparse_blocks_with_intermediates(&e_compact, 4, FALCON_N);
@@ -1041,16 +1042,14 @@ impl PeregrineAggregator {
             .map(|i| eq_sig_ring[i].mul(eq_r_sig[i], fp0))
             .collect();
 
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = talon_math::config::num_threads()
             .min(n_sigs)
             .max(1);
         let sig_ch = (n_sigs + nt - 1) / nt;
 
         // Pass 1: `h_col[0..512] = sum_i sig_w[i] * H[i, j]` (thread-local 48 KiB L1-resident ExtAcc[512]!)
         let mut partial_cols: Vec<Vec<ExtAcc>> = (0..nt).map(|_| vec![ExtAcc::ZERO; FALCON_N]).collect();
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let sw_ref = &sig_w;
             let hu_ref = &registry.h_u16;
             for (t, col_slot) in partial_cols.iter_mut().enumerate() {
@@ -1095,7 +1094,7 @@ impl PeregrineAggregator {
         // Pass 2: `h_sig[i] = sum_j eq_low[j] * H[i, j]` AND `w_high_scaled[i] = sig_w[i] * u_final`!
         let mut h_sig = vec![ExtElem::ZERO; n_sigs];
         let mut w_high_scaled = vec![ExtElem::ZERO; n_sigs];
-        std::thread::scope(|s| {
+        talon_math::config::par_scope(|s| {
             let sw_ref = &sig_w;
             let eq_ref = &eq_low;
             let hu_ref = &registry.h_u16;
@@ -1180,6 +1179,8 @@ impl PeregrineAggregator {
         bitmask: &[bool],
         proof: &EpochPeregrineProof,
     ) -> Result<(), &'static str> {
+        let prof = std::env::var_os("PEREGRINE_PROFILE").is_some();
+        let t_ver0 = std::time::Instant::now();
         let p = &self.params;
         let n_sigs = p.n_sigs;
         let s_len = n_sigs * FALCON_N;
@@ -1205,27 +1206,76 @@ impl PeregrineAggregator {
 
         let jl_seed = tr.challenge_seed(b"skn_seed");
         let mtop_seed = tr.challenge_seed(b"skn_mtop_seed");
-        let jl = StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows);
-        let m_top = KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32);
-
         tr.absorb_i64_slice(b"p_w", &proof.p_w);
-
-        let thr_joint =
-            (m_top.s as u128) * jl.expected_sq_multiplier() * 3 * (n_sigs as u128) * (FALCON_BETA_SQ as u128) * 4;
-        if !StructuredKaneNelson::verify_norm_bound(&proof.p_w, thr_joint) {
-            return Err("EpochPeregrine joint Structured Kane-Nelson norm bound exceeded");
-        }
         if !proof.p_w.iter().all(|&x| x >= i32::MIN as i64 && x <= i32::MAX as i64) {
             return Err("EpochPeregrine projection entry exceeds i32 wire range");
         }
 
         let d_sig = n_sigs.trailing_zeros() as usize;
 
-        // Prime 0 (`12289`) sumcheck replay
+        // Prime 0 (`12289`) challenge replay (exact transcript order preserved!)
         let fp0 = p.fp0;
         let tau_norm0 = tr.challenge_ext_vec(b"tau_norm0", d_sig, fp0);
         let lam_w0 = tr.challenge_ext_vec(b"lam_jl0", p.jl_rows, fp0);
         let b_jl0 = tr.challenge_ext(b"b_jl0", fp0);
+        let tau_coef = tr.challenge_ext_vec(b"tau_ring_coef", 9, fp0);
+        let tau_sig_ring = tr.challenge_ext_vec(b"tau_ring_sig", d_sig, fp0);
+        let b_ring = tr.challenge_ext(b"b_ring", fp0);
+
+        // Compute `mask_sum = sum_{i: bitmask[i]} eq(tau_sig_ring, i)` in parallel with `(jl, m_top)`!
+        // Uses exact identity `sum_{i in [N]} eq(tau, i) = 1` so sparse-absent bitmasks take O(k log N)!
+        let n_absent = bitmask.iter().filter(|&&b| !b).count();
+        let compute_mask_sum = || -> ExtElem {
+            if n_absent == 0 {
+                return ExtElem::one();
+            }
+            if n_absent == n_sigs {
+                return ExtElem::ZERO;
+            }
+            let sparse_thr = n_sigs / (d_sig.max(1) * 2);
+            if n_absent <= sparse_thr {
+                let one_m: Vec<ExtElem> = tau_sig_ring
+                    .iter()
+                    .map(|&t| ExtElem::one().sub(t, fp0))
+                    .collect();
+                let mut absent_acc = ExtAcc::ZERO;
+                for (i, &b) in bitmask.iter().enumerate() {
+                    if !b {
+                        let mut prod = ExtElem::one();
+                        for bit in 0..d_sig {
+                            let f = if ((i >> bit) & 1) == 0 {
+                                one_m[bit]
+                            } else {
+                                tau_sig_ring[bit]
+                            };
+                            prod = prod.mul(f, fp0);
+                        }
+                        absent_acc.add_assign(prod, fp0.deg);
+                    }
+                }
+                return ExtElem::one().sub(absent_acc.finalize(fp0), fp0);
+            }
+            let eq_sig_ring = build_eq_table_lsb(&tau_sig_ring, fp0);
+            let mut mask_sum = ExtAcc::ZERO;
+            for i in 0..n_sigs {
+                if bitmask[i] {
+                    mask_sum.add_assign(eq_sig_ring[i], fp0.deg);
+                }
+            }
+            mask_sum.finalize(fp0)
+        };
+
+        let (jl, m_top, mask_sum_val) = talon_math::config::par_join3(
+            || StructuredKaneNelson::from_seed(jl_seed, s_len, p.jl_rows),
+            || KaneNelsonMatrix::from_seed(&mtop_seed, 0x7090, 3 * p.jl_rows, p.jl_rows, 32),
+            compute_mask_sum,
+        );
+
+        let thr_joint =
+            (m_top.s as u128) * jl.expected_sq_multiplier() * 3 * (n_sigs as u128) * (FALCON_BETA_SQ as u128) * 4;
+        if !StructuredKaneNelson::verify_norm_bound(&proof.p_w, thr_joint) {
+            return Err("EpochPeregrine joint Structured Kane-Nelson norm bound exceeded");
+        }
 
         let mut jl_dot0 = ExtElem::ZERO;
         for i in 0..p.jl_rows {
@@ -1233,18 +1283,7 @@ impl PeregrineAggregator {
         }
         let mut claim0 = ExtElem::from_i64(FALCON_BETA_SQ as i64, fp0).add(b_jl0.mul(jl_dot0, fp0), fp0);
 
-        let tau_coef = tr.challenge_ext_vec(b"tau_ring_coef", 9, fp0);
-        let tau_sig_ring = tr.challenge_ext_vec(b"tau_ring_sig", d_sig, fp0);
-        let b_ring = tr.challenge_ext(b"b_ring", fp0);
         let eq_coef = build_eq_table_lsb(&tau_coef, fp0);
-        let eq_sig_ring = build_eq_table_lsb(&tau_sig_ring, fp0);
-
-        let mut mask_sum = ExtAcc::ZERO;
-        for i in 0..n_sigs {
-            if bitmask[i] {
-                mask_sum.add_assign(eq_sig_ring[i], fp0.deg);
-            }
-        }
         let mut tgt_sum = ExtAcc::ZERO;
         for j in 0..FALCON_N {
             let cj = common_target[j] as u32;
@@ -1252,7 +1291,7 @@ impl PeregrineAggregator {
                 tgt_sum.add_scaled_u32(eq_coef[j], cj, fp0.deg);
             }
         }
-        let c_eval = mask_sum.finalize(fp0).mul(tgt_sum.finalize(fp0), fp0);
+        let c_eval = mask_sum_val.mul(tgt_sum.finalize(fp0), fp0);
         claim0 = claim0.add(b_ring.mul(c_eval, fp0), fp0);
 
         let (mut ch0, expected_term0) =
@@ -1280,12 +1319,13 @@ impl PeregrineAggregator {
         }
         ch1.reverse();
 
-        // Parallelize BOTH SKN basis contractions across 2 threads!
-        let (jl_basis0, jl_basis1) = std::thread::scope(|s| {
-            let h0 = s.spawn(|| jl.eval_basis_at(&ch0, fp0));
-            let h1 = s.spawn(|| skn_eval_basis_gl2(&jl, &ch1));
-            (h0.join().unwrap(), h1.join().unwrap())
-        });
+        let t_skn0 = std::time::Instant::now();
+        // Parallelize BOTH SKN basis contractions across persistent rayon pool!
+        let (jl_basis0, jl_basis1) = talon_math::config::par_join(
+            || jl.eval_basis_at(&ch0, fp0),
+            || skn_eval_basis_gl2(&jl, &ch1),
+        );
+        let ms_v_skn = if prof { t_skn0.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
 
         let lam_w0_s: Vec<ExtElem> = lam_w0.iter().map(|&l| l.mul(b_jl0, fp0)).collect();
         let (lam1_0s, lam2_0s, lame_0s) = split_m_top_transpose_ext(&m_top, &lam_w0_s, fp0);
@@ -1351,7 +1391,8 @@ impl PeregrineAggregator {
         }
 
         // Verify Full 2-Stage Kestrel Opening settling `(S1, S2, E, H)` across `(ch0, ch_h, ch1)`!
-        self.pcs.verify_epoch(
+        let t_kpcs = std::time::Instant::now();
+        let res = self.pcs.verify_epoch(
             &proof.comm_w,
             &vk.comm_h,
             &ch0,
@@ -1363,7 +1404,20 @@ impl PeregrineAggregator {
             &proof.kestrel_open,
             &mut tr,
             KESTREL_MAX_LEAF_L2_SQ,
-        )
+        );
+        if prof {
+            let ms_v_kpcs = t_kpcs.elapsed().as_secs_f64() * 1000.0;
+            let ms_v_tot = t_ver0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "  [VPROF N={}] tot={:.2}ms | skn_basis={:.2}ms | pcs_verify={:.2}ms | other={:.2}ms",
+                n_sigs,
+                ms_v_tot,
+                ms_v_skn,
+                ms_v_kpcs,
+                ms_v_tot - ms_v_skn - ms_v_kpcs
+            );
+        }
+        res
     }
 }
 

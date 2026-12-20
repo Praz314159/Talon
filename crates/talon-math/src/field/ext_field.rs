@@ -269,7 +269,7 @@ impl ExtElem {
         acc == 0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn add(self, rhs: Self, fp: ExtFieldParams) -> Self {
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -320,7 +320,7 @@ impl ExtElem {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn sub(self, rhs: Self, fp: ExtFieldParams) -> Self {
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -557,7 +557,7 @@ impl ExtElem {
     }
 
     /// Division-free, branchless extension-field multiplication modulo `X^deg + X + c_const`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn mul(self, rhs: Self, fp: ExtFieldParams) -> Self {
         #[cfg(target_arch = "aarch64")]
         {
@@ -580,7 +580,7 @@ impl ExtElem {
     }
 
     /// Specialized branchless squaring `self * self`.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn square(self, fp: ExtFieldParams) -> Self {
         #[cfg(target_arch = "aarch64")]
         {

@@ -36,15 +36,37 @@ impl KaneNelsonMatrix {
         assert!(s >= 1 && n_out >= s && n_out % s == 0, "n_out must be divisible by s");
         let block_size = n_out / s;
         let mut prng = FastPrng::from_seed(seed, stream_id);
-        let mut row_idx = Vec::with_capacity(n_in * s);
-        let mut signs = Vec::with_capacity(n_in * s);
-        for _ in 0..n_in {
-            for b in 0..s {
-                let r = prng.next_u64();
-                let off = (r as usize) % block_size;
-                let sgn = if ((r >> 32) & 1) == 0 { 1i8 } else { -1i8 };
-                row_idx.push((b * block_size + off) as u16);
-                signs.push(sgn);
+        let total = n_in * s;
+        let mut row_idx = vec![0u16; total];
+        let mut signs = vec![0i8; total];
+        if block_size.is_power_of_two() {
+            let mask = block_size - 1;
+            let mut idx = 0usize;
+            for _ in 0..n_in {
+                let mut base_row = 0usize;
+                for _ in 0..s {
+                    let r = prng.next_u64();
+                    let off = (r as usize) & mask;
+                    let sgn = if ((r >> 32) & 1) == 0 { 1i8 } else { -1i8 };
+                    row_idx[idx] = (base_row + off) as u16;
+                    signs[idx] = sgn;
+                    idx += 1;
+                    base_row += block_size;
+                }
+            }
+        } else {
+            let mut idx = 0usize;
+            for _ in 0..n_in {
+                let mut base_row = 0usize;
+                for _ in 0..s {
+                    let r = prng.next_u64();
+                    let off = (r as usize) % block_size;
+                    let sgn = if ((r >> 32) & 1) == 0 { 1i8 } else { -1i8 };
+                    row_idx[idx] = (base_row + off) as u16;
+                    signs[idx] = sgn;
+                    idx += 1;
+                    base_row += block_size;
+                }
             }
         }
         Self { n_in, n_out, s, block_size, row_idx, signs }
@@ -231,12 +253,47 @@ impl KaneNelsonMatrix {
         }
     }
 
-    /// Forward sparse mat-vec over `ExtElem`: `out = Psi * inp`.
+    /// Forward sparse mat-vec over `ExtElem`: `out = Psi * inp` (sequential col-chunked Rayon).
     #[inline]
     pub fn apply_ext(&self, inp: &[ExtElem], fp: ExtFieldParams) -> Vec<ExtElem> {
         debug_assert_eq!(inp.len(), self.n_in);
-        let mut acc = vec![ExtAcc::ZERO; self.n_out];
         let s = self.s;
+        let nt = crate::config::num_threads();
+        if self.n_in >= 2048 && nt > 1 {
+            // Cap at 6 col-chunks: sequential L1 reads of `inp` & `row_idx`, minimal merge cost!
+            let n_chunks = nt.min(6).min(self.n_in / 1024).max(1);
+            let chunk = (self.n_in + n_chunks - 1) / n_chunks;
+            let partials: Vec<Vec<ExtAcc>> = crate::config::par_map_range(n_chunks, |t| {
+                let c0 = t * chunk;
+                let c1 = (c0 + chunk).min(self.n_in);
+                let mut acc = vec![ExtAcc::ZERO; self.n_out];
+                for col in c0..c1 {
+                    let v = inp[col];
+                    if v.is_zero(fp) {
+                        continue;
+                    }
+                    let neg_v = v.neg(fp);
+                    let base = col * s;
+                    for b in 0..s {
+                        let r = self.row_idx[base + b] as usize;
+                        if self.signs[base + b] > 0 {
+                            acc[r].add_assign(v, fp.deg);
+                        } else {
+                            acc[r].add_assign(neg_v, fp.deg);
+                        }
+                    }
+                }
+                acc
+            });
+            let mut tot = vec![ExtAcc::ZERO; self.n_out];
+            for p in &partials {
+                for r in 0..self.n_out {
+                    tot[r].add_acc(&p[r], fp.deg);
+                }
+            }
+            return tot.into_iter().map(|a| a.finalize(fp)).collect();
+        }
+        let mut acc = vec![ExtAcc::ZERO; self.n_out];
         for col in 0..self.n_in {
             let v = inp[col];
             if v.is_zero(fp) {
@@ -468,14 +525,12 @@ impl<'a> DeferredSknState<'a> {
 
                 let mut next_a = vec![ExtElem::ZERO; row_len];
                 if raw_tbl.len() >= 65536 {
-                    let nt = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
+                    let nt = crate::config::num_threads()
                         .min(row_len / 256)
                         .max(1);
                     let ch = (row_len + nt - 1) / nt;
                     let eq_ref = &eq_outer;
-                    std::thread::scope(|s| {
+                    crate::config::par_scope(|s| {
                         for (tid, dst_ch) in next_a.chunks_mut(ch).enumerate() {
                             let col_start = tid * ch;
                             s.spawn(move || {
@@ -639,20 +694,18 @@ impl StructuredKaneNelson {
         };
 
         let n_stages = stage_j.len();
-        let mut stages = Vec::with_capacity(n_stages);
-        for t in 0..n_stages {
+        let stages: Vec<KaneNelsonMatrix> = crate::config::par_map_range(n_stages, |t| {
             let c_in = if t == 0 { 1 } else { c_mid };
             let c_out = if t == n_stages - 1 { n_out } else { c_mid };
             let s = if t == n_stages - 1 { s_final } else { s_step };
-            let mat = KaneNelsonMatrix::from_seed(
+            KaneNelsonMatrix::from_seed(
                 &seed,
                 0x4A4E_0000 + t as u64,
                 c_in * stage_j[t],
                 c_out,
                 s,
-            );
-            stages.push(mat);
-        }
+            )
+        });
 
         Self {
             seed,
@@ -693,13 +746,11 @@ impl StructuredKaneNelson {
         let c0 = self.stages[0].n_out;
         let mut cur = vec![0i64; m0 * c0];
 
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
         let chunk = (m0 + nt - 1) / nt;
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
                 let b_start = tid * chunk;
                 let b_cnt = dst_chunk.len() / c0;
@@ -725,13 +776,11 @@ impl StructuredKaneNelson {
             let mut next = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
                 let ch = (next_m + nt_t - 1) / nt_t;
-                std::thread::scope(|s| {
+                crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
                         let b_start = tid * ch;
                         let b_cnt = dst_chunk.len() / c_out;
@@ -778,13 +827,11 @@ impl StructuredKaneNelson {
         let mut cur0 = vec![0i64; m0 * c0];
         let mut cur1 = vec![0i64; m0 * c0];
 
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
         let chunk = (m0 + nt - 1) / nt;
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (tid, (d0_ch, d1_ch)) in cur0
                 .chunks_mut(chunk * c0)
                 .zip(cur1.chunks_mut(chunk * c0))
@@ -820,13 +867,11 @@ impl StructuredKaneNelson {
             let mut next1 = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
                 let ch = (next_m + nt_t - 1) / nt_t;
-                std::thread::scope(|s| {
+                crate::config::par_scope(|s| {
                     for (tid, (d0_ch, d1_ch)) in next0
                         .chunks_mut(ch * c_out)
                         .zip(next1.chunks_mut(ch * c_out))
@@ -895,13 +940,11 @@ impl StructuredKaneNelson {
         let c0 = self.stages[0].n_out;
         let mut cur = vec![0i64; m0 * c0];
 
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
         let chunk = (m0 + nt - 1) / nt;
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
                 let b_start = tid * chunk;
                 let b_cnt = dst_chunk.len() / c0;
@@ -930,13 +973,11 @@ impl StructuredKaneNelson {
             let mut next = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
                 let ch = (next_m + nt_t - 1) / nt_t;
-                std::thread::scope(|s| {
+                crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
                         let b_start = tid * ch;
                         let b_cnt = dst_chunk.len() / c_out;
@@ -982,13 +1023,11 @@ impl StructuredKaneNelson {
             let mut prev = vec![ExtElem::ZERO; m_t * in_len];
 
             if m_t >= 64 {
-                let nt = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
+                let nt = crate::config::num_threads()
                     .min(m_t)
                     .max(1);
                 let ch = (m_t + nt - 1) / nt;
-                std::thread::scope(|s| {
+                crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in prev.chunks_mut(ch * in_len).enumerate() {
                         let b_start = tid * ch;
                         let b_cnt = dst_chunk.len() / in_len;
@@ -1055,14 +1094,12 @@ impl StructuredKaneNelson {
                 let m_t = curs[k].len() / c_out;
                 let mut prev = vec![ExtElem::ZERO; m_t * in_len];
                 if m_t >= 64 {
-                    let nt = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
+                    let nt = crate::config::num_threads()
                         .min(m_t)
                         .max(1);
                     let ch = (m_t + nt - 1) / nt;
                     let cur_ref = &curs[k];
-                    std::thread::scope(|s| {
+                    crate::config::par_scope(|s| {
                         for (tid, dst_chunk) in prev.chunks_mut(ch * in_len).enumerate() {
                             let b_start = tid * ch;
                             let b_cnt = dst_chunk.len() / in_len;
@@ -1113,14 +1150,12 @@ impl StructuredKaneNelson {
         let mut out1 = vec![ExtElem::ZERO; m0 * in_len];
         let mut out2 = vec![ExtElem::ZERO; m0 * in_len];
 
-        let nt = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
         let ch = (m0 + nt - 1) / nt;
         let [ref c0, ref c1, ref c2] = curs;
-        std::thread::scope(|sc| {
+        crate::config::par_scope(|sc| {
             for (tid, ((d0, d1), d2)) in out0
                 .chunks_mut(ch * in_len)
                 .zip(out1.chunks_mut(ch * in_len))
@@ -1196,11 +1231,21 @@ impl StructuredKaneNelson {
             bit_off += log_jt;
 
             let c_in = cur.len();
-            let mut tensored = Vec::with_capacity(jt * c_in);
-            for j in 0..jt {
-                let ej = eq_t[j];
-                for c in 0..c_in {
-                    tensored.push(ej.mul(cur[c], fp));
+            let mut tensored = vec![ExtElem::ZERO; jt * c_in];
+            if jt * c_in >= 2048 && crate::config::num_threads() > 1 {
+                crate::config::par_for_chunks_mut(&mut tensored, c_in, |j, dst| {
+                    let ej = eq_t[j];
+                    for c in 0..c_in {
+                        dst[c] = ej.mul(cur[c], fp);
+                    }
+                });
+            } else {
+                for j in 0..jt {
+                    let ej = eq_t[j];
+                    let off = j * c_in;
+                    for c in 0..c_in {
+                        tensored[off + c] = ej.mul(cur[c], fp);
+                    }
                 }
             }
             cur = self.stages[t].apply_ext(&tensored, fp);
@@ -1270,15 +1315,13 @@ impl BilinearTensorJl {
 
     pub fn project(&self, v: &[i64]) -> Vec<i64> {
         assert!(v.len() <= self.rows * self.cols);
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let n_threads = crate::config::num_threads()
             .min(self.n_rows)
             .max(1);
         let mut out = vec![0i64; self.n_rows];
         let chunk = (self.n_rows + n_threads - 1) / n_threads;
 
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
                 let i_start = t * chunk;
                 let r1 = &self.r1;
@@ -1315,15 +1358,13 @@ impl BilinearTensorJl {
         assert_eq!(lambda.len(), self.n_rows);
         let total = self.rows * self.cols;
         let mut w = vec![ExtElem::ZERO; total];
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let n_threads = crate::config::num_threads()
             .min(self.rows)
             .max(1);
         let row_chunk = (self.rows + n_threads - 1) / n_threads;
         let neg_lambda: Vec<ExtElem> = lambda.iter().map(|&l| l.neg(fp)).collect();
 
-        std::thread::scope(|s| {
+        crate::config::par_scope(|s| {
             for (t, w_chunk) in w.chunks_mut(row_chunk * self.cols).enumerate() {
                 let a_start = t * row_chunk;
                 let a_cnt = w_chunk.len() / self.cols;

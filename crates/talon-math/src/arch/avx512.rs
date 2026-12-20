@@ -1985,6 +1985,288 @@ pub mod x86 {
             }
         }
     }
+
+    // =========================================================================
+    // 7. Generic Power-of-2 Goldilocks Harvey NTT (`GlNttPlan`, n >= 16)
+    //    + 8-wide AVX-512 `Gl2` (`u^2 - 7`) Sumcheck Eval & Fold Kernels
+    // =========================================================================
+
+    /// 8-wide AVX-512 Cooley-Tukey Harvey forward negacyclic Goldilocks NTT
+    /// (leaves outputs in non-canonical `[0, 2^64)` mod `GOLDILOCKS_P`).
+    /// Works for any power-of-2 `n >= 16`, supporting both full (`start_len = n/2, start_step = 1`)
+    /// and zero-half (`start_len = n/4, start_step = 2`) entry points!
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_ntt_ct_fwd_avx512(
+        a: &mut [u64],
+        tw: &[u64],
+        mut len: usize,
+        mut step: usize,
+    ) {
+        unsafe {
+            let ptr = a.as_mut_ptr();
+            let twp = tw.as_ptr();
+            while len >= 8 {
+                for s in 0..step {
+                    let vw = _mm512_set1_epi64(*twp.add(step + s) as i64);
+                    let base = 2 * s * len;
+                    let mut j = 0usize;
+                    while j < len {
+                        let p0 = ptr.add(base + j);
+                        let p1 = ptr.add(base + len + j);
+                        let u = _mm512_loadu_si512(p0 as *const __m512i);
+                        let w = _mm512_loadu_si512(p1 as *const __m512i);
+                        let v = gl_mul_nc_x8(w, vw);
+                        _mm512_storeu_si512(p0 as *mut __m512i, gl_add_nc_x8(u, v));
+                        _mm512_storeu_si512(p1 as *mut __m512i, gl_sub_nc_x8(u, v));
+                        j += 8;
+                    }
+                }
+                len >>= 1;
+                step <<= 1;
+            }
+            if len == 4 {
+                for s in 0..step {
+                    let w = *twp.add(step + s);
+                    let base = 8 * s;
+                    for j in 0..4 {
+                        let p0 = ptr.add(base + j);
+                        let p1 = ptr.add(base + 4 + j);
+                        let u = *p0;
+                        let v = gl_mul_nc(*p1, w);
+                        *p0 = gl_add_nc(u, v);
+                        *p1 = gl_sub_nc(u, v);
+                    }
+                }
+                len = 2;
+                step <<= 1;
+            }
+            if len == 2 {
+                for s in 0..step {
+                    let w = *twp.add(step + s);
+                    let base = 4 * s;
+                    let u0 = *ptr.add(base);
+                    let v0 = gl_mul_nc(*ptr.add(base + 2), w);
+                    *ptr.add(base) = gl_add_nc(u0, v0);
+                    *ptr.add(base + 2) = gl_sub_nc(u0, v0);
+                    let u1 = *ptr.add(base + 1);
+                    let v1 = gl_mul_nc(*ptr.add(base + 3), w);
+                    *ptr.add(base + 1) = gl_add_nc(u1, v1);
+                    *ptr.add(base + 3) = gl_sub_nc(u1, v1);
+                }
+                len = 1;
+                step <<= 1;
+            }
+            if len == 1 {
+                for s in 0..step {
+                    let w = *twp.add(step + s);
+                    let base = 2 * s;
+                    let u = *ptr.add(base);
+                    let v = gl_mul_nc(*ptr.add(base + 1), w);
+                    *ptr.add(base) = gl_add_nc(u, v);
+                    *ptr.add(base + 1) = gl_sub_nc(u, v);
+                }
+            }
+        }
+    }
+
+    /// 8-wide AVX-512 Gentleman-Sande inverse negacyclic Goldilocks NTT (canonical output in `[0, p)`).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
+        unsafe {
+            let n = a.len();
+            let ptr = a.as_mut_ptr();
+            let twp = tw.as_ptr();
+            let mut step = n >> 1;
+            // len = 1
+            for s in 0..step {
+                let w = *twp.add(step + s);
+                let base = 2 * s;
+                let u = *ptr.add(base);
+                let v = *ptr.add(base + 1);
+                *ptr.add(base) = gl_add_nc(u, v);
+                *ptr.add(base + 1) = gl_mul_nc(gl_sub_nc(u, v), w);
+            }
+            step >>= 1;
+            // len = 2
+            for s in 0..step {
+                let w = *twp.add(step + s);
+                let base = 4 * s;
+                let u0 = *ptr.add(base);
+                let v0 = *ptr.add(base + 2);
+                *ptr.add(base) = gl_add_nc(u0, v0);
+                *ptr.add(base + 2) = gl_mul_nc(gl_sub_nc(u0, v0), w);
+                let u1 = *ptr.add(base + 1);
+                let v1 = *ptr.add(base + 3);
+                *ptr.add(base + 1) = gl_add_nc(u1, v1);
+                *ptr.add(base + 3) = gl_mul_nc(gl_sub_nc(u1, v1), w);
+            }
+            step >>= 1;
+            // len = 4
+            for s in 0..step {
+                let w = *twp.add(step + s);
+                let base = 8 * s;
+                for j in 0..4 {
+                    let p0 = ptr.add(base + j);
+                    let p1 = ptr.add(base + 4 + j);
+                    let u = *p0;
+                    let v = *p1;
+                    *p0 = gl_add_nc(u, v);
+                    *p1 = gl_mul_nc(gl_sub_nc(u, v), w);
+                }
+            }
+            let mut len = 8usize;
+            step >>= 1;
+            while len < n {
+                for s in 0..step {
+                    let vw = _mm512_set1_epi64(*twp.add(step + s) as i64);
+                    let base = 2 * s * len;
+                    let mut j = 0usize;
+                    while j < len {
+                        let p0 = ptr.add(base + j);
+                        let p1 = ptr.add(base + len + j);
+                        let u = _mm512_loadu_si512(p0 as *const __m512i);
+                        let v = _mm512_loadu_si512(p1 as *const __m512i);
+                        _mm512_storeu_si512(p0 as *mut __m512i, gl_add_nc_x8(u, v));
+                        _mm512_storeu_si512(p1 as *mut __m512i, gl_mul_nc_x8(gl_sub_nc_x8(u, v), vw));
+                        j += 8;
+                    }
+                }
+                len <<= 1;
+                step >>= 1;
+            }
+            let vn = _mm512_set1_epi64(n_inv as i64);
+            let mut i = 0usize;
+            while i < n {
+                let p = ptr.add(i);
+                let v = _mm512_loadu_si512(p as *const __m512i);
+                _mm512_storeu_si512(p as *mut __m512i, gl_canon_x8(gl_mul_nc_x8(v, vn)));
+                i += 8;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq")]
+    unsafe fn gl2_mul_nc_x8(
+        a0: __m512i,
+        a1: __m512i,
+        b0: __m512i,
+        b1: __m512i,
+    ) -> (__m512i, __m512i) {
+        unsafe {
+            // Karatsuba in F_p[u]/(u^2 - 7): 3 base muls!
+            let v7 = _mm512_set1_epi64(7);
+            let a0b0 = gl_mul_nc_x8(a0, b0);
+            let a1b1 = gl_mul_nc_x8(a1, b1);
+            let s0 = gl_add_nc_x8(a0, a1);
+            let s1 = gl_add_nc_x8(b0, b1);
+            let c1 = gl_sub_nc_x8(gl_sub_nc_x8(gl_mul_nc_x8(s0, s1), a0b0), a1b1);
+            let c0 = gl_add_nc_x8(a0b0, gl_mul_nc_x8(a1b1, v7));
+            (c0, c1)
+        }
+    }
+
+    /// 8-wide AVX-512 Round-k evaluation for `Gl2` degree-2 sumcheck: computes `(g0, g2)` over `[start..end)`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl2_sc_roundk_eval_avx512(
+        a: &[crate::field::goldilocks::Gl2],
+        b: &[crate::field::goldilocks::Gl2],
+        start: usize,
+        end: usize,
+    ) -> (crate::field::goldilocks::Gl2, crate::field::goldilocks::Gl2) {
+        use crate::field::goldilocks::{gl_add, gl_canon, Gl2};
+        unsafe {
+            let mut g0_c0 = _mm512_setzero_si512();
+            let mut g0_c1 = _mm512_setzero_si512();
+            let mut g2_c0 = _mm512_setzero_si512();
+            let mut g2_c1 = _mm512_setzero_si512();
+
+            let mut i = start;
+            let end8 = start + ((end - start) & !7);
+            let ap = a.as_ptr() as *const Q64Ext;
+            let bp = b.as_ptr() as *const Q64Ext;
+            while i < end8 {
+                let (a0_0, a0_1, a1_0, a1_1) = load8_pairs_q64ext_soa(ap.add(2 * i));
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+
+                let (p0_0, p0_1) = gl2_mul_nc_x8(a0_0, a0_1, b0_0, b0_1);
+                g0_c0 = gl_add_nc_x8(g0_c0, p0_0);
+                g0_c1 = gl_add_nc_x8(g0_c1, p0_1);
+
+                let a2_0 = gl_sub_nc_x8(gl_add_nc_x8(a1_0, a1_0), a0_0);
+                let a2_1 = gl_sub_nc_x8(gl_add_nc_x8(a1_1, a1_1), a0_1);
+                let b2_0 = gl_sub_nc_x8(gl_add_nc_x8(b1_0, b1_0), b0_0);
+                let b2_1 = gl_sub_nc_x8(gl_add_nc_x8(b1_1, b1_1), b0_1);
+                let (p2_0, p2_1) = gl2_mul_nc_x8(a2_0, a2_1, b2_0, b2_1);
+                g2_c0 = gl_add_nc_x8(g2_c0, p2_0);
+                g2_c1 = gl_add_nc_x8(g2_c1, p2_1);
+                i += 8;
+            }
+
+            let hsum_gl = |v: __m512i| -> u64 {
+                let mut tmp = [0u64; 8];
+                _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, gl_canon_x8(v));
+                let mut s = 0u64;
+                for &x in &tmp {
+                    s = gl_add(s, x);
+                }
+                s
+            };
+            let mut g0 = Gl2 { c0: hsum_gl(g0_c0), c1: hsum_gl(g0_c1) };
+            let mut g2 = Gl2 { c0: hsum_gl(g2_c0), c1: hsum_gl(g2_c1) };
+            while i < end {
+                let a0 = a[2 * i];
+                let a1 = a[2 * i + 1];
+                let b0 = b[2 * i];
+                let b1 = b[2 * i + 1];
+                g0 = g0.add(a0.mul(b0));
+                let a2 = a1.add(a1).sub(a0);
+                let b2 = b1.add(b1).sub(b0);
+                g2 = g2.add(a2.mul(b2));
+                i += 1;
+            }
+            (
+                Gl2 { c0: gl_canon(g0.c0), c1: gl_canon(g0.c1) },
+                Gl2 { c0: gl_canon(g2.c0), c1: gl_canon(g2.c1) },
+            )
+        }
+    }
+
+    /// 8-wide AVX-512 `Gl2` sumcheck fold: `dst[loc] = src[2*(start+loc)] + r * (src[2*(start+loc)+1] - src[2*(start+loc)])`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn gl2_sc_fold_slice_avx512(
+        src: &[crate::field::goldilocks::Gl2],
+        dst: &mut [crate::field::goldilocks::Gl2],
+        start: usize,
+        r: crate::field::goldilocks::Gl2,
+    ) {
+        unsafe {
+            let vr0 = _mm512_set1_epi64(r.c0 as i64);
+            let vr1 = _mm512_set1_epi64(r.c1 as i64);
+            let sp = src.as_ptr() as *const Q64Ext;
+            let dp = dst.as_mut_ptr() as *mut Q64Ext;
+            let cnt = dst.len();
+            let cnt8 = cnt & !7;
+            let mut loc = 0usize;
+            while loc < cnt8 {
+                let (e0, e1, o0, o1) = load8_pairs_q64ext_soa(sp.add(2 * (start + loc)));
+                let d0 = gl_sub_nc_x8(o0, e0);
+                let d1 = gl_sub_nc_x8(o1, e1);
+                let (p0, p1) = gl2_mul_nc_x8(d0, d1, vr0, vr1);
+                let f0 = gl_canon_x8(gl_add_nc_x8(e0, p0));
+                let f1 = gl_canon_x8(gl_add_nc_x8(e1, p1));
+                store8_q64ext_soa(dp.add(loc), f0, f1);
+                loc += 8;
+            }
+            while loc < cnt {
+                let i = start + loc;
+                let v0 = src[2 * i];
+                let v1 = src[2 * i + 1];
+                dst[loc] = v0.add(r.mul(v1.sub(v0)));
+                loc += 1;
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -2041,6 +2323,44 @@ mod tests {
                 _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_sub_nc_x8(va, vb)));
                 for i in 0..8 {
                     assert_eq!(out[i], gl_canon(gl_sub_nc(a[i], b[i])), "gl_sub mismatch");
+                }
+
+                // Generic Harvey Goldilocks NTT & Gl2 sumcheck kernels (once on round 0)
+                if round == 0 {
+                    use crate::field::goldilocks::{Gl2, GlNttPlan};
+                    for &n in &[32usize, 64, 128, 256] {
+                        let plan = GlNttPlan::new(n);
+                        let orig: Vec<u64> = (0..n).map(|k| (prng.next_u64() + k as u64) % GOLDILOCKS_P).collect();
+                        let mut a_ref = orig.clone();
+                        let mut a_avx = orig.clone();
+                        plan.forward(&mut a_ref);
+                        gl_ntt_ct_fwd_avx512(&mut a_avx, &plan.psi_fwd, n >> 1, 1);
+                        for x in &mut a_avx {
+                            *x = gl_canon(*x);
+                        }
+                        assert_eq!(a_avx, a_ref, "gl_ntt_ct_fwd mismatch n={n}");
+                        gl_ntt_gs_inv_avx512(&mut a_avx, &plan.psi_inv, plan.n_inv);
+                        assert_eq!(a_avx, orig, "gl_ntt_gs_inv roundtrip mismatch n={n}");
+                    }
+                    let m = 64usize;
+                    let a_v: Vec<Gl2> = (0..m).map(|_| Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P }).collect();
+                    let b_v: Vec<Gl2> = (0..m).map(|_| Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P }).collect();
+                    let (g0_a, g2_a) = gl2_sc_roundk_eval_avx512(&a_v, &b_v, 0, m / 2);
+                    let mut g0_s = Gl2::ZERO;
+                    let mut g2_s = Gl2::ZERO;
+                    for i in 0..(m / 2) {
+                        g0_s = g0_s.add(a_v[2 * i].mul(b_v[2 * i]));
+                        let a2 = a_v[2 * i + 1].add(a_v[2 * i + 1]).sub(a_v[2 * i]);
+                        let b2 = b_v[2 * i + 1].add(b_v[2 * i + 1]).sub(b_v[2 * i]);
+                        g2_s = g2_s.add(a2.mul(b2));
+                    }
+                    assert_eq!((g0_a, g2_a), (g0_s, g2_s), "gl2_sc_roundk mismatch");
+                    let r = Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P };
+                    let mut dst_a = vec![Gl2::ZERO; m / 2];
+                    gl2_sc_fold_slice_avx512(&a_v, &mut dst_a, 0, r);
+                    for i in 0..(m / 2) {
+                        assert_eq!(dst_a[i], a_v[2 * i].add(r.mul(a_v[2 * i + 1].sub(a_v[2 * i]))), "gl2_sc_fold mismatch");
+                    }
                 }
 
                 // P2

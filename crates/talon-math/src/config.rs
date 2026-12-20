@@ -92,6 +92,61 @@ where
     }
 }
 
+/// Execute three independent closures in parallel using the persistent rayon pool
+/// (or sequentially when `num_threads() <= 1`).
+#[inline]
+pub fn par_join3<A, B, C, FA, FB, FC>(fa: FA, fb: FB, fc: FC) -> (A, B, C)
+where
+    A: Send,
+    B: Send,
+    C: Send,
+    FA: FnOnce() -> A + Send,
+    FB: FnOnce() -> B + Send,
+    FC: FnOnce() -> C + Send,
+{
+    if num_threads() <= 1 {
+        (fa(), fb(), fc())
+    } else {
+        let (a, (b, c)) = rayon::join(fa, || rayon::join(fb, fc));
+        (a, b, c)
+    }
+}
+
+/// Scoped worker handle backed by the persistent rayon thread pool (zero OS `pthread_create`),
+/// falling back to direct sequential execution when `num_threads() <= 1`.
+pub struct ParScope<'scope, 'env: 'scope> {
+    inner: Option<&'scope rayon::Scope<'env>>,
+}
+
+impl<'scope, 'env: 'scope> ParScope<'scope, 'env> {
+    #[inline]
+    pub fn spawn<F: FnOnce() + Send + 'env>(&self, f: F) {
+        if let Some(s) = self.inner {
+            s.spawn(move |_| f());
+        } else {
+            f();
+        }
+    }
+}
+
+/// Run a scoped batch of parallel tasks on the persistent rayon pool (or sequentially if `num_threads() <= 1`).
+#[inline]
+pub fn par_scope<'env, R, F>(f: F) -> R
+where
+    F: FnOnce(&ParScope<'_, 'env>) -> R + Send,
+    R: Send,
+{
+    if num_threads() <= 1 {
+        let s = ParScope { inner: None };
+        f(&s)
+    } else {
+        rayon::scope(|rs| {
+            let s = ParScope { inner: Some(rs) };
+            f(&s)
+        })
+    }
+}
+
 /// Execute `f(i)` for `i in 0..n` across the persistent rayon thread pool,
 /// preserving index order and respecting [`with_threads`].
 pub fn par_map_range<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {

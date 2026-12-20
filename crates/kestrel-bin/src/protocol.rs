@@ -578,7 +578,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let use_avx = talon_math::arch::avx512::has_avx512_q64();
     let cs_pos_arr: Vec<[u8; 40]> = cs.iter().map(|c| c.pos).collect();
     let cs_sgn_arr: Vec<[i8; 40]> = cs.iter().map(|c| c.sgn).collect();
-    std::thread::scope(|s| {
+    talon_math::config::par_scope(|s| {
         let l_t_slice = &mut l_vec[..total_t_slots * slot_stride];
         let aext_ref = &alpha_a_neg_ext;
         let cs_ref = &cs;
@@ -731,7 +731,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     });
     let w_sc_len = S648_D << log_r;
     let c_per_t = (S648_D + nt_l - 1) / nt_l;
-    std::thread::scope(|s| {
+    talon_math::config::par_scope(|s| {
         let l_w_slice = &mut l_vec[lay.w_offset..lay.w_offset + w_sc_len];
         let wr = &w_row_weights;
         let rs = lay.r_s;

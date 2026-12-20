@@ -475,6 +475,13 @@ impl GlNttPlan {
     pub fn forward_nc(&self, a: &mut [u64]) {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 16 && crate::arch::avx512::has_avx512_q64() {
+            unsafe {
+                crate::arch::avx512::x86::gl_ntt_ct_fwd_avx512(a, &self.psi_fwd, n >> 1, 1);
+            }
+            return;
+        }
         let ptr = a.as_mut_ptr();
         let tw = self.psi_fwd.as_ptr();
         let mut len = n >> 1;
@@ -541,6 +548,15 @@ impl GlNttPlan {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
         let half = n >> 1;
+        #[cfg(target_arch = "x86_64")]
+        if n >= 16 && crate::arch::avx512::has_avx512_q64() {
+            unsafe {
+                let ptr = a.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(ptr, ptr.add(half), half);
+                crate::arch::avx512::x86::gl_ntt_ct_fwd_avx512(a, &self.psi_fwd, half >> 1, 2);
+            }
+            return;
+        }
         let ptr = a.as_mut_ptr();
         let tw = self.psi_fwd.as_ptr();
         unsafe {
@@ -616,6 +632,13 @@ impl GlNttPlan {
     pub fn inverse(&self, a: &mut [u64]) {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 16 && crate::arch::avx512::has_avx512_q64() {
+            unsafe {
+                crate::arch::avx512::x86::gl_ntt_gs_inv_avx512(a, &self.psi_inv, self.n_inv);
+            }
+            return;
+        }
         let ptr = a.as_mut_ptr();
         let tw = self.psi_inv.as_ptr();
         let mut len = 1usize;
@@ -688,6 +711,12 @@ impl GlNttPlan {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
         debug_assert_eq!(b.len(), n);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 16 && crate::arch::avx512::has_avx512_q64() {
+            self.forward_zero_half_nc(a);
+            self.forward_zero_half_nc(b);
+            return;
+        }
         let half = n >> 1;
         let pa = a.as_mut_ptr();
         let pb = b.as_mut_ptr();
@@ -744,6 +773,12 @@ impl GlNttPlan {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
         debug_assert_eq!(b.len(), n);
+        #[cfg(target_arch = "x86_64")]
+        if n >= 16 && crate::arch::avx512::has_avx512_q64() {
+            self.inverse(a);
+            self.inverse(b);
+            return;
+        }
         let pa = a.as_mut_ptr();
         let pb = b.as_mut_ptr();
         let tw = self.psi_inv.as_ptr();
@@ -916,8 +951,42 @@ pub fn verify_unified_rounds_gl2(
 
 pub fn kn_apply_gl2(mat: &KaneNelsonMatrix, inp: &[Gl2]) -> Vec<Gl2> {
     debug_assert_eq!(inp.len(), mat.n_in);
-    let mut acc = vec![Gl2Acc::ZERO; mat.n_out];
     let s = mat.s;
+    let nt = crate::config::num_threads();
+    if mat.n_in >= 2048 && nt > 1 {
+        let n_chunks = nt.min(6).min(mat.n_in / 1024).max(1);
+        let chunk = (mat.n_in + n_chunks - 1) / n_chunks;
+        let partials: Vec<Vec<Gl2Acc>> = crate::config::par_map_range(n_chunks, |t| {
+            let c0 = t * chunk;
+            let c1 = (c0 + chunk).min(mat.n_in);
+            let mut acc = vec![Gl2Acc::ZERO; mat.n_out];
+            for col in c0..c1 {
+                let v = inp[col];
+                if v.is_zero() {
+                    continue;
+                }
+                let neg_v = v.neg();
+                let base = col * s;
+                for b in 0..s {
+                    let r = mat.row_idx[base + b] as usize;
+                    if mat.signs[base + b] > 0 {
+                        acc[r].add_assign(v);
+                    } else {
+                        acc[r].add_assign(neg_v);
+                    }
+                }
+            }
+            acc
+        });
+        let mut tot = vec![Gl2Acc::ZERO; mat.n_out];
+        for p in &partials {
+            for r in 0..mat.n_out {
+                tot[r].add_acc(&p[r]);
+            }
+        }
+        return tot.into_iter().map(|a| a.finalize()).collect();
+    }
+    let mut acc = vec![Gl2Acc::ZERO; mat.n_out];
     for col in 0..mat.n_in {
         let v = inp[col];
         if v.is_zero() {
@@ -970,11 +1039,21 @@ pub fn skn_eval_basis_gl2(skn: &StructuredKaneNelson, ch: &[Gl2]) -> Vec<Gl2> {
         let eq_t = build_eq_table_gl2_lsb(&ch[bit_off..bit_off + log_jt]);
         bit_off += log_jt;
         let c_in = cur.len();
-        let mut tensored = Vec::with_capacity(jt * c_in);
-        for j in 0..jt {
-            let ej = eq_t[j];
-            for c in 0..c_in {
-                tensored.push(ej.mul(cur[c]));
+        let mut tensored = vec![Gl2::ZERO; jt * c_in];
+        if jt * c_in >= 2048 && crate::config::num_threads() > 1 {
+            crate::config::par_for_chunks_mut(&mut tensored, c_in, |j, dst| {
+                let ej = eq_t[j];
+                for c in 0..c_in {
+                    dst[c] = ej.mul(cur[c]);
+                }
+            });
+        } else {
+            for j in 0..jt {
+                let ej = eq_t[j];
+                let off = j * c_in;
+                for c in 0..c_in {
+                    tensored[off + c] = ej.mul(cur[c]);
+                }
             }
         }
         cur = kn_apply_gl2(&skn.stages[t], &tensored);
@@ -1124,14 +1203,12 @@ impl<'a> DeferredSknStateGl2<'a> {
 
                 let mut next_a = vec![Gl2::ZERO; row_len];
                 if raw_tbl.len() >= 65536 {
-                    let nt = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
+                    let nt = crate::config::num_threads()
                         .min(row_len / 256)
                         .max(1);
                     let ch = (row_len + nt - 1) / nt;
                     let eq_ref = &eq_outer;
-                    std::thread::scope(|s| {
+                    crate::config::par_scope(|s| {
                         for (tid, dst_ch) in next_a.chunks_mut(ch).enumerate() {
                             let col_start = tid * ch;
                             s.spawn(move || {
