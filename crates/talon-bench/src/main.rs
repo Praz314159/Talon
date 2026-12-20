@@ -89,22 +89,29 @@ fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
         talon_math::arch::avx512::has_avx512_q64()
     );
     let seed = [0x42u8; 32];
-    for &(label, mu, profile) in &[
-        ("2^20 P128", 20usize, KestrelProfile::Profile128),
-        ("2^20 P160", 20, KestrelProfile::Profile160),
-        ("2^22 P160", 22, KestrelProfile::Profile160),
-        ("2^24 P160", 24, KestrelProfile::Profile160),
-        ("2^26 P160", 26, KestrelProfile::Profile160),
+    for &(label, mu, profile, ell_w) in &[
+        ("2^20 P128", 20usize, KestrelProfile::Profile128, 2usize),
+        ("2^20 P160", 20, KestrelProfile::Profile160, 2),
+        ("2^22 P160", 22, KestrelProfile::Profile160, 2),
+        ("2^24 P160", 24, KestrelProfile::Profile160, 2),
+        ("2^26 P160", 26, KestrelProfile::Profile160, 2),
+        ("2^26 F32K", 26, KestrelProfile::Profile160, 2),
     ] {
         if mu > max_mu {
             continue;
         }
         let m_len = 1usize << mu;
-        let params = KestrelParams::setup(&seed, m_len, profile, 2, None);
+        let params = KestrelParams::setup(&seed, m_len, profile, ell_w, None);
         let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
-        let w: Vec<i64> = (0..m_len)
-            .map(|_| ((prng.next_u64() % 256) as i64) - 128)
-            .collect();
+        let w: Vec<i64> = if label.contains("F32K") {
+            (0..m_len)
+                .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+                .collect()
+        } else {
+            (0..m_len)
+                .map(|_| ((prng.next_u64() % 256) as i64) - 128)
+                .collect()
+        };
         let r: Vec<Q64Ext> = (0..mu)
             .map(|_| Q64Ext {
                 c0: prng.next_u64() % Q64_P,
@@ -199,10 +206,13 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
             );
         }
         let cm_mbs = mb / (cprof.total_ms * 1e-3);
+        let (s2_pq, s2_cl) = params.stage2.core_svp_bits();
         println!(
-            "2^{mu:<2} {label:12} | {:6.1}M b ({:5.1} MB) | proof={:6.1} KiB | cm={:6.1}ms ({:6.1} MB/s) | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
+            "2^{mu:<2} {label:12} | {:6.1}M b ({:5.1} MB) | s2={:5.1}cl/{:5.1}pq | proof={:6.1} KiB | cm={:6.1}ms ({:6.1} MB/s) | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
             (bits as f64) / 1e6,
             mb,
+            s2_cl,
+            s2_pq,
             (bytes.len() as f64) / 1024.0,
             cprof.total_ms,
             cm_mbs,
@@ -221,10 +231,16 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
 
 fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
     println!(
-        "\n=== Kestrel-Bin v2 (120b PQ, kappa_S=2, NP=2, threads={}, AVX-512BW={}) ===",
+        "\n=== Kestrel-Bin v2 (120b+ PQ Stage-1, kappa_S=2, NP=2, threads={}, AVX-512BW={}) ===",
         cfg.resolved_threads(),
         has_avx512bw()
     );
+    for &mu in &[20usize, 22, 23, 24] {
+        if mu <= max_mu {
+            run_bin_case::<2, 2>("V2-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
+        }
+    }
+    println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
             run_bin_case::<2, 2>("V2-P128", mu, KestrelProfile::Profile128, cfg, packed, prof);
@@ -234,19 +250,25 @@ fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
 
 fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
     println!(
-        "\n=== Kestrel-Bin Rank-1 (100b PQ, kappa_S=1, threads={}, AVX-512BW={}) ===",
+        "\n=== Kestrel-Bin Rank-1 (100b+ PQ Stage-1, kappa_S=1, threads={}, AVX-512BW={}) ===",
         cfg.resolved_threads(),
         has_avx512bw()
     );
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 3>("R1-3p", mu, KestrelProfile::Profile128, cfg, packed, prof);
+            run_bin_case::<1, 3>("R1-3p-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 2>("R1-2p", mu, KestrelProfile::Profile128, cfg, packed, prof);
+            run_bin_case::<1, 2>("R1-2p-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
+        }
+    }
+    println!("---");
+    for &mu in &[20usize, 22, 23, 24] {
+        if mu <= max_mu {
+            run_bin_case::<1, 2>("R1-2p-P128", mu, KestrelProfile::Profile128, cfg, packed, prof);
         }
     }
 }
