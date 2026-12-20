@@ -521,7 +521,7 @@ impl Kn2Level {
                 let partials: Vec<[Q64Ext; KN_OUT]> = par_map_range(n_chunks, |c| {
                     let j0 = c * blk_sz;
                     let j1 = (j0 + blk_sz).min(self.m_blks);
-                    let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
+                    let mut out = [Q64Ext::ZERO; KN_OUT];
                     let mut tmp = [Q64Ext::ZERO; KN_OUT];
                     for j in j0..j1 {
                         tmp.fill(Q64Ext::ZERO);
@@ -529,15 +529,12 @@ impl Kn2Level {
                             crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
                                 k0, k1, j * KN_OUT, &ep, &mut tmp,
                             );
+                            crate::arch::avx512::x86::q64ext_axpy_slice_avx512(
+                                &mut out,
+                                eq_blk[j],
+                                &tmp,
+                            );
                         }
-                        let ej = eq_blk[j];
-                        for row in 0..KN_OUT {
-                            acc[row].add_mul(ej, tmp[row]);
-                        }
-                    }
-                    let mut out = [Q64Ext::ZERO; KN_OUT];
-                    for row in 0..KN_OUT {
-                        out[row] = acc[row].finalize();
                     }
                     out
                 });
@@ -547,7 +544,6 @@ impl Kn2Level {
                     }
                 }
             } else {
-                let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
                 let mut tmp = [Q64Ext::ZERO; KN_OUT];
                 for j in 0..self.m_blks {
                     tmp.fill(Q64Ext::ZERO);
@@ -555,14 +551,12 @@ impl Kn2Level {
                         crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
                             k0, k1, j * KN_OUT, &ep, &mut tmp,
                         );
+                        crate::arch::avx512::x86::q64ext_axpy_slice_avx512(
+                            &mut alpha_folded,
+                            eq_blk[j],
+                            &tmp,
+                        );
                     }
-                    let ej = eq_blk[j];
-                    for row in 0..KN_OUT {
-                        acc[row].add_mul(ej, tmp[row]);
-                    }
-                }
-                for row in 0..KN_OUT {
-                    alpha_folded[row] = acc[row].finalize();
                 }
             }
             true

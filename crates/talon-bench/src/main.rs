@@ -132,8 +132,11 @@ fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
         pcs_verify(&params, &st.commitment, &r, claim, &dec, cfg).expect("verify failed");
         let vf_ms = t2.elapsed().as_secs_f64() * 1e3;
 
+        let (pq_bits, cl_bits) = params.core_svp_bits();
         println!(
-            "{label:12} | proof={:6.1} KiB (wire) | cm={:6.1}ms | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
+            "{label:12} | {:5.1}b cl/{:5.1}b PQ | proof={:6.1} KiB (wire) | cm={:6.1}ms | open={:6.1}ms | tot={:6.1}ms | ver={:5.2}ms",
+            cl_bits,
+            pq_bits,
             (bytes.len() as f64) / 1024.0,
             cm_ms,
             op_ms,

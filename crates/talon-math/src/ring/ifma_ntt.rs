@@ -130,21 +130,37 @@ pub fn ifma_p_to_centered_i64(v: u64, p: u64) -> i64 {
     }
 }
 
-/// Center `u64 in [0, Q64_P)` to `(-Q64_P/2, Q64_P/2)` and reduce mod 50-bit prime `p`.
+/// Division-free Crandall-50 reduction of `x < 2^100` modulo `p = 2^50 - c` (`c < 2^16`).
+#[inline(always)]
+pub fn reduce_u128_crandall50(x: u128, p: u64, c: u64) -> u64 {
+    const MASK50: u64 = (1u64 << 50) - 1;
+    let x0 = (x as u64) & MASK50;
+    let x1 = (x >> 50) as u64;
+    let t = (x0 as u128) + (x1 as u128) * (c as u128);
+    let t1 = ((t as u64) & MASK50) + ((t >> 50) as u64) * c;
+    if t1 >= p { t1 - p } else { t1 }
+}
+
+/// Center `u64 in [0, Q64_P)` to `(-Q64_P/2, Q64_P/2)` and reduce mod 50-bit Crandall prime `p = 2^50 - c`
+/// using a division-free Crandall fold.
 #[inline(always)]
 pub fn centered_q64_to_ifma_p(v: u64, p: u64) -> u64 {
     const HALF_Q: u64 = (Q64_P - 1) / 2;
+    const MASK50: u64 = (1u64 << 50) - 1;
+    let c = (1u64 << 50) - p;
     if v <= HALF_Q {
-        v % p
+        let t = (v & MASK50) + (v >> 50) * c;
+        if t >= p { t - p } else { t }
     } else {
         let neg = Q64_P - v; // in [1, HALF_Q]
-        let r = neg % p;
+        let t = (neg & MASK50) + (neg >> 50) * c;
+        let r = if t >= p { t - p } else { t };
         if r == 0 { 0 } else { p - r }
     }
 }
 
 /// Exact 2-prime signed Garner CRT (`(r0, r1)` in `[0, P0) x [0, P1)`) reconstructing
-/// the unique centered integer `S in (-P0*P1/2, P0*P1/2)` and reducing `S mod Q64_P`.
+/// the unique centered integer `S in (-P0*P1/2, P0*P1/2)` and reducing `S mod Q64_P` (division-free).
 #[inline(always)]
 pub fn crt_ifma2_to_q(r0: u64, r1: u64) -> u64 {
     let r0_m1 = if r0 >= IFMA_P1 { r0 - IFMA_P1 } else { r0 };
@@ -153,7 +169,7 @@ pub fn crt_ifma2_to_q(r0: u64, r1: u64) -> u64 {
     } else {
         r1 + IFMA_P1 - r0_m1
     };
-    let k1 = (((diff as u128) * (INV_P0_MOD_P1 as u128)) % (IFMA_P1 as u128)) as u64;
+    let k1 = reduce_u128_crandall50((diff as u128) * (INV_P0_MOD_P1 as u128), IFMA_P1, IFMA_CS[1]);
     let x: u128 = (r0 as u128) + (k1 as u128) * (IFMA_P0 as u128);
     if x <= HALF_P0P1 {
         q_reduce128(x)
@@ -165,7 +181,7 @@ pub fn crt_ifma2_to_q(r0: u64, r1: u64) -> u64 {
 }
 
 /// Exact 3-prime signed Garner CRT (`(r0, r1, r2)` in `[0, P0) x [0, P1) x [0, P2)`) reconstructing
-/// the unique centered integer `S in (-P0*P1*P2/2, P0*P1*P2/2)` and reducing `S mod Q64_P`.
+/// the unique centered integer `S in (-P0*P1*P2/2, P0*P1*P2/2)` and reducing `S mod Q64_P` (division-free).
 #[inline(always)]
 pub fn crt_ifma3_to_q(r0: u64, r1: u64, r2: u64) -> u64 {
     let r0_m1 = if r0 >= IFMA_P1 { r0 - IFMA_P1 } else { r0 };
@@ -174,16 +190,20 @@ pub fn crt_ifma3_to_q(r0: u64, r1: u64, r2: u64) -> u64 {
     } else {
         r1 + IFMA_P1 - r0_m1
     };
-    let k1 = (((diff1 as u128) * (INV_P0_MOD_P1 as u128)) % (IFMA_P1 as u128)) as u64;
+    let k1 = reduce_u128_crandall50((diff1 as u128) * (INV_P0_MOD_P1 as u128), IFMA_P1, IFMA_CS[1]);
     let x01: u128 = (r0 as u128) + (k1 as u128) * (IFMA_P0 as u128);
 
-    let x01_m2 = (x01 % (IFMA_P2 as u128)) as u64;
+    let x01_m2 = reduce_u128_crandall50(x01, IFMA_P2, IFMA_CS[2]);
     let diff2 = if r2 >= x01_m2 {
         r2 - x01_m2
     } else {
         r2 + IFMA_P2 - x01_m2
     };
-    let k2 = (((diff2 as u128) * (INV_P0P1_MOD_P2 as u128)) % (IFMA_P2 as u128)) as u64;
+    let k2 = reduce_u128_crandall50(
+        (diff2 as u128) * (INV_P0P1_MOD_P2 as u128),
+        IFMA_P2,
+        IFMA_CS[2],
+    );
 
     let x_mod_q = q_add(q_reduce128(x01), q_mul(k2, P0P1_MOD_Q));
     let is_neg = k2 > HALF_P2 || (k2 == HALF_P2 && x01 > HALF_P0P1);

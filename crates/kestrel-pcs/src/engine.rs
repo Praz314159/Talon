@@ -44,13 +44,24 @@ pub const KR_TREE_LEAF_POLYS: usize = 16;
 pub const KR_TAIL_TARGET_LEAF_POLYS: usize = 64;
 
 /// Security profile selecting the Module-SIS rank $\kappa \in \{4, 5, 6\}$ over $R_q = \Z_q[Y]/(Y^{128} + 1)$.
+///
+/// Exact BKZ Core-SVP security depends on the extracted norm $\beta_{\mathrm{ext}}$
+/// (see [`KestrelParams::core_svp_bits`] and [`KestrelParams::recommended_profile`]):
+/// - Under flat $d=1$ KN ($\log_2 \beta_{\mathrm{ext}} \approx 26.5$):
+///   `Profile128` ($\kappa=4$) $\approx$ 129b cl / 117b PQ;
+///   `Profile160` ($\kappa=5$) $\approx$ 177b cl / 160b PQ;
+///   `Profile192` ($\kappa=6$) $\approx$ 226b cl / 205b PQ.
+/// - Under 2-level composed KN (`Kn2Level`, $\log_2 \beta_{\mathrm{ext}} \approx 29.1\text{--}29.7$ at $M = 2^{24}\text{--}2^{28}$):
+///   `Profile128` ($\kappa=4$) $\approx$ 93–98b cl / 84–89b PQ;
+///   `Profile160` ($\kappa=5$) $\approx$ **128–135b cl / 116–123b PQ**;
+///   `Profile192` ($\kappa=6$) $\approx$ **166–175b cl / 151–159b PQ**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KestrelProfile {
-    /// $\kappa = 4$ ($n_{\mathrm{SIS}} = 512$, `4.0 KiB`/node): ~122–138b PQ Core-SVP, ~80–86 KiB proofs.
+    /// $\kappa = 4$ ($n_{\mathrm{SIS}} = 512$, `4.0 KiB`/node).
     Profile128,
-    /// $\kappa = 5$ ($n_{\mathrm{SIS}} = 640$, `5.0 KiB`/node): ~158–166b PQ Core-SVP, ~89–98 KiB proofs.
+    /// $\kappa = 5$ ($n_{\mathrm{SIS}} = 640$, `5.0 KiB`/node).
     Profile160,
-    /// $\kappa = 6$ ($n_{\mathrm{SIS}} = 768$, `6.0 KiB`/node): ~200–211b PQ Core-SVP, ~98–116 KiB proofs.
+    /// $\kappa = 6$ ($n_{\mathrm{SIS}} = 768$, `6.0 KiB`/node).
     Profile192,
 }
 
@@ -443,6 +454,10 @@ pub struct Q64TreeAjtai {
     leaf_a_ext: Vec<[u64; 2 * R128_D]>,
     /// Internal level matrices `m0[lvl][r * kappa + c]` (`depth` levels of `kappa x kappa`).
     m0: Vec<Vec<PrecompPolyQ64>>,
+    /// Optional 3-prime 50-bit IFMA-NTT internal matrices `m0_ifma_fwd[lvl][r * kappa + c][prime]`
+    /// and `m0_ifma_adj[lvl][r * kappa + c][prime]` (populated when AVX-512IFMA is available).
+    m0_ifma_fwd: Option<Vec<Vec<[[u64; R128_D]; 3]>>>,
+    m0_ifma_adj: Option<Vec<Vec<[[u64; R128_D]; 3]>>>,
 }
 
 impl Q64TreeAjtai {
@@ -554,6 +569,38 @@ impl Q64TreeAjtai {
             None
         };
 
+        let (m0_ifma_fwd, m0_ifma_adj) = if talon_math::arch::avx512::has_avx512_ifma() && depth > 0 {
+            let mut fwd_lvls = Vec::with_capacity(depth);
+            let mut adj_lvls = Vec::with_capacity(depth);
+            for lvl in 0..depth {
+                let base = lvl * kappa * kappa;
+                let mut fmat = Vec::with_capacity(kappa * kappa);
+                let mut amat = Vec::with_capacity(kappa * kappa);
+                for idx in 0..(kappa * kappa) {
+                    let src = &raw_m0[base + idx];
+                    let adj = negacyclic_adjoint_poly_q(src);
+                    let mut fp = [[0u64; R128_D]; 3];
+                    let mut ap = [[0u64; R128_D]; 3];
+                    for r in 0..3 {
+                        let plan = &ifma_ntt.plans[r];
+                        for i in 0..R128_D {
+                            fp[r][i] = centered_q64_to_ifma_p(src[i], plan.p);
+                            ap[r][i] = centered_q64_to_ifma_p(adj[i], plan.p);
+                        }
+                        plan.forward_canonical(&mut fp[r]);
+                        plan.forward_canonical(&mut ap[r]);
+                    }
+                    fmat.push(fp);
+                    amat.push(ap);
+                }
+                fwd_lvls.push(fmat);
+                adj_lvls.push(amat);
+            }
+            (Some(fwd_lvls), Some(adj_lvls))
+        } else {
+            (None, None)
+        };
+
         Self {
             kappa,
             n_polys,
@@ -565,6 +612,8 @@ impl Q64TreeAjtai {
             leaf_a_ifma,
             leaf_a_ext,
             m0,
+            m0_ifma_fwd,
+            m0_ifma_adj,
         }
     }
 
@@ -584,6 +633,8 @@ impl Q64TreeAjtai {
             leaf_a_ifma: self.leaf_a_ifma.as_ref().map(Arc::clone),
             leaf_a_ext: self.leaf_a_ext.clone(),
             m0: self.m0[..sub_depth].to_vec(),
+            m0_ifma_fwd: self.m0_ifma_fwd.as_ref().map(|v| v[..sub_depth].to_vec()),
+            m0_ifma_adj: self.m0_ifma_adj.as_ref().map(|v| v[..sub_depth].to_vec()),
         }
     }
 
@@ -592,6 +643,57 @@ impl Q64TreeAjtai {
         let kappa = self.kappa;
         if x.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
             return Q64SisNode::zero(kappa);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(m0_fwd) = &self.m0_ifma_fwd {
+            if talon_math::arch::avx512::has_avx512_ifma() {
+                let mat = &m0_fwd[lvl];
+                let mut res_r = vec![[[0u64; R128_D]; 3]; kappa];
+                let mut x_ntt = vec![[0u64; R128_D]; kappa];
+                for r in 0..3 {
+                    let plan = &self.ifma_ntt.plans[r];
+                    for c in 0..kappa {
+                        for i in 0..R128_D {
+                            x_ntt[c][i] = centered_q64_to_ifma_p(q_canon(x.polys[c][i]), plan.p);
+                        }
+                        unsafe {
+                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(
+                                &mut x_ntt[c],
+                                plan,
+                            );
+                        }
+                    }
+                    for row in 0..kappa {
+                        let mut acc_lo = [0u64; R128_D];
+                        let mut acc_hi = [0u64; R128_D];
+                        for col in 0..kappa {
+                            unsafe {
+                                talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                    &mut acc_lo,
+                                    &mut acc_hi,
+                                    &mat[row * kappa + col][r],
+                                    &x_ntt[col],
+                                );
+                            }
+                        }
+                        let dst = &mut res_r[row][r];
+                        for i in 0..R128_D {
+                            dst[i] = reduce_ifma_acc(acc_lo[i], acc_hi[i], plan.p, plan.c);
+                        }
+                        unsafe {
+                            talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(dst, plan);
+                        }
+                    }
+                }
+                let mut out = Q64SisNode::zero(kappa);
+                for row in 0..kappa {
+                    for i in 0..R128_D {
+                        out.polys[row][i] =
+                            crt_ifma3_to_q(res_r[row][0][i], res_r[row][1][i], res_r[row][2][i]);
+                    }
+                }
+                return out;
+            }
         }
         let mat = &self.m0[lvl];
         let mut out = Q64SisNode::zero(kappa);
@@ -1113,8 +1215,89 @@ impl Q64TreeAjtai {
     }
 
     /// Apply adjoint `m0[lvl]^adj * alpha` over `F_{q^2}` with NTT-domain accumulation (`kappa`x fewer NTTs!).
+    /// Uses 3-prime 50-bit AVX-512IFMA NTT with zero 32-bit limb splitting when IFMA is available.
     fn apply_m0_adj_ext(&self, lvl: usize, alpha: &[[Q64Ext; R128_D]]) -> Vec<[Q64Ext; R128_D]> {
         let kappa = self.kappa;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(m0_adj) = &self.m0_ifma_adj {
+            if talon_math::arch::avx512::has_avx512_ifma() {
+                let mat = &m0_adj[lvl];
+                let mut res_c0 = vec![[[0u64; R128_D]; 3]; kappa];
+                let mut res_c1 = vec![[[0u64; R128_D]; 3]; kappa];
+                let mut a0_ntt = vec![[0u64; R128_D]; kappa];
+                let mut a1_ntt = vec![[0u64; R128_D]; kappa];
+                for r in 0..3 {
+                    let plan = &self.ifma_ntt.plans[r];
+                    for row in 0..kappa {
+                        for i in 0..R128_D {
+                            a0_ntt[row][i] = centered_q64_to_ifma_p(alpha[row][i].c0, plan.p);
+                            a1_ntt[row][i] = centered_q64_to_ifma_p(alpha[row][i].c1, plan.p);
+                        }
+                        unsafe {
+                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(
+                                &mut a0_ntt[row],
+                                plan,
+                            );
+                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(
+                                &mut a1_ntt[row],
+                                plan,
+                            );
+                        }
+                    }
+                    for col in 0..kappa {
+                        let mut c0_lo = [0u64; R128_D];
+                        let mut c0_hi = [0u64; R128_D];
+                        let mut c1_lo = [0u64; R128_D];
+                        let mut c1_hi = [0u64; R128_D];
+                        for row in 0..kappa {
+                            let m_adj = &mat[row * kappa + col][r];
+                            unsafe {
+                                talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                    &mut c0_lo,
+                                    &mut c0_hi,
+                                    m_adj,
+                                    &a0_ntt[row],
+                                );
+                                talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                    &mut c1_lo,
+                                    &mut c1_hi,
+                                    m_adj,
+                                    &a1_ntt[row],
+                                );
+                            }
+                        }
+                        let d0 = &mut res_c0[col][r];
+                        let d1 = &mut res_c1[col][r];
+                        for i in 0..R128_D {
+                            d0[i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
+                            d1[i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
+                        }
+                        unsafe {
+                            talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(d0, plan);
+                            talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(d1, plan);
+                        }
+                    }
+                }
+                let mut out = vec![[Q64Ext::ZERO; R128_D]; kappa];
+                for col in 0..kappa {
+                    for i in 0..R128_D {
+                        out[col][i] = Q64Ext {
+                            c0: crt_ifma3_to_q(
+                                res_c0[col][0][i],
+                                res_c0[col][1][i],
+                                res_c0[col][2][i],
+                            ),
+                            c1: crt_ifma3_to_q(
+                                res_c1[col][0][i],
+                                res_c1[col][1][i],
+                                res_c1[col][2][i],
+                            ),
+                        };
+                    }
+                }
+                return out;
+            }
+        }
         let mat = &self.m0[lvl];
         let alpha_ntt: Vec<[[u64; R128_D]; 8]> = (0..kappa).map(|r| self.ntt_ext_poly(&alpha[r])).collect();
         let mut out = vec![[Q64Ext::ZERO; R128_D]; kappa];
@@ -1265,6 +1448,74 @@ impl Q64TreeAjtai {
         cur: &[[Q64Ext; R128_D]],
         eq_coeff: &[Q64Ext],
     ) -> Q64Ext {
+        #[cfg(target_arch = "x86_64")]
+        if talon_math::arch::avx512::has_avx512_ifma() && aks.len() <= 16 {
+            let mut c0_r = [[0u64; R128_D]; 3];
+            let mut c1_r = [[0u64; R128_D]; 3];
+            let mut a0 = [0u64; R128_D];
+            let mut a1 = [0u64; R128_D];
+            let mut b0 = [0u64; R128_D];
+            let mut b1 = [0u64; R128_D];
+            for r in 0..3 {
+                let plan = &self.ifma_ntt.plans[r];
+                let mut c0_lo = [0u64; R128_D];
+                let mut c0_hi = [0u64; R128_D];
+                let mut c1_lo = [0u64; R128_D];
+                let mut c1_hi = [0u64; R128_D];
+                for k in 0..aks.len() {
+                    a0[0] = centered_q64_to_ifma_p(aks[k][0].c0, plan.p);
+                    a1[0] = centered_q64_to_ifma_p(aks[k][0].c1, plan.p);
+                    for t in 1..R128_D {
+                        let neg = aks[k][R128_D - t].neg();
+                        a0[t] = centered_q64_to_ifma_p(neg.c0, plan.p);
+                        a1[t] = centered_q64_to_ifma_p(neg.c1, plan.p);
+                    }
+                    for t in 0..R128_D {
+                        b0[t] = centered_q64_to_ifma_p(cur[k][t].c0, plan.p);
+                        b1[t] = centered_q64_to_ifma_p(cur[k][t].c1, plan.p);
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a0, plan);
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a1, plan);
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut b0, plan);
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut b1, plan);
+                        // c0 += a0*b0 + 2*a1*b1, c1 += a0*b1 + a1*b0
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c0_lo, &mut c0_hi, &a0, &b0,
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c0_lo, &mut c0_hi, &a1, &b1,
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c0_lo, &mut c0_hi, &a1, &b1,
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c1_lo, &mut c1_hi, &a0, &b1,
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c1_lo, &mut c1_hi, &a1, &b0,
+                        );
+                    }
+                }
+                for i in 0..R128_D {
+                    c0_r[r][i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
+                    c1_r[r][i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
+                }
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut c0_r[r], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut c1_r[r], plan);
+                }
+            }
+            let mut dot = Q64ExtAcc::ZERO;
+            for i in 0..R128_D {
+                let prod = Q64Ext {
+                    c0: crt_ifma3_to_q(c0_r[0][i], c0_r[1][i], c0_r[2][i]),
+                    c1: crt_ifma3_to_q(c1_r[0][i], c1_r[1][i], c1_r[2][i]),
+                };
+                dot.add_mul(eq_coeff[i], prod);
+            }
+            return dot.finalize();
+        }
         let mut c0_ll_1 = [0u64; R128_D];
         let mut c0_ll_2 = [0u64; R128_D];
         let mut c0_md_1 = [0u64; R128_D];
@@ -1883,6 +2134,49 @@ impl KestrelParams {
             }
         }
         mx
+    }
+
+    /// Estimate exact BKZ Core-SVP `(pq_bits, classical_bits)` security from `extracted_msis_norm()`
+    /// using the Chen/ADPS root-Hermite factor model (`0.265*b` PQ, `0.292*b` classical).
+    pub fn core_svp_bits(&self) -> (f64, f64) {
+        let n_sis = (self.profile.kappa() * R128_D) as f64;
+        let log2_q = 64.0f64;
+        let log2_beta = (self.extracted_msis_norm() as f64).log2();
+        let target_log2_delta = (log2_beta * log2_beta) / (4.0 * n_sis * log2_q);
+        let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
+        for b in 50..=2000 {
+            let bf = b as f64;
+            let delta = ((std::f64::consts::PI * bf).powf(1.0 / bf) * bf / two_pi_e)
+                .powf(1.0 / (2.0 * (bf - 1.0)));
+            if delta.log2() <= target_log2_delta {
+                return (0.265 * bf, 0.292 * bf);
+            }
+        }
+        (530.0, 584.0)
+    }
+
+    /// Pick the smallest [`KestrelProfile`] ($\kappa \in \{4, 5, 6\}$) whose exact Core-SVP security
+    /// (including `Kn2Level`'s `+2.32`-bit extraction factor whenever active) meets both
+    /// `min_classical_bits` and `min_pq_bits`.
+    pub fn recommended_profile(
+        m_len: usize,
+        stage1_ell_w: usize,
+        min_classical_bits: f64,
+        min_pq_bits: f64,
+    ) -> KestrelProfile {
+        let dummy_seed = [0u8; 32];
+        for prof in [
+            KestrelProfile::Profile128,
+            KestrelProfile::Profile160,
+            KestrelProfile::Profile192,
+        ] {
+            let p = Self::setup(&dummy_seed, m_len, prof, stage1_ell_w, None);
+            let (pq, cl) = p.core_svp_bits();
+            if cl >= min_classical_bits && pq >= min_pq_bits {
+                return prof;
+            }
+        }
+        KestrelProfile::Profile192
     }
 }
 

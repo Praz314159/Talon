@@ -2824,6 +2824,29 @@ pub mod x86 {
             true
         }
     }
+
+    /// 8-wide AVX-512 `Q64Ext` AXPY: `acc[i] += s * x[i]` for `i = 0..len` (`len % 8 == 0`).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub unsafe fn q64ext_axpy_slice_avx512(acc: &mut [Q64Ext], s: Q64Ext, x: &[Q64Ext]) {
+        debug_assert_eq!(acc.len(), x.len());
+        debug_assert_eq!(acc.len() % 8, 0);
+        unsafe {
+            let vs0 = _mm512_set1_epi64(s.c0 as i64);
+            let vs1 = _mm512_set1_epi64(s.c1 as i64);
+            let ap = acc.as_mut_ptr();
+            let xp = x.as_ptr();
+            let mut i = 0usize;
+            while i < acc.len() {
+                let (a0, a1) = load8_q64ext_soa(ap.add(i));
+                let (x0, x1) = load8_q64ext_soa(xp.add(i));
+                let (p0, p1) = q64ext_mul_x8(vs0, vs1, x0, x1);
+                let r0 = q64_add_x8(a0, p0);
+                let r1 = q64_add_x8(a1, p1);
+                store8_q64ext_soa(ap.add(i), r0, r1);
+                i += 8;
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -3201,6 +3224,24 @@ mod tests {
                     assert_eq!(got_zs[k], exp_acc[k].finalize(), "ifma_stage_zs mismatch at {}", k);
                 }
             }
+
+            // 7. q64ext_axpy_slice_avx512 bit-exactness vs scalar
+            let mut ax_acc = vec![Q64Ext::ZERO; 64];
+            let mut ax_ref = vec![Q64Ext::ZERO; 64];
+            let mut ax_x = vec![Q64Ext::ZERO; 64];
+            for i in 0..64 {
+                let a = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+                let x = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+                ax_acc[i] = a;
+                ax_ref[i] = a;
+                ax_x[i] = x;
+            }
+            let s = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+            q64ext_axpy_slice_avx512(&mut ax_acc, s, &ax_x);
+            for i in 0..64 {
+                ax_ref[i] = ax_ref[i].add(s.mul(ax_x[i]));
+            }
+            assert_eq!(ax_acc, ax_ref, "q64ext_axpy_slice_avx512 mismatch");
         }
     }
 }
