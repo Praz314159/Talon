@@ -1,9 +1,9 @@
 //! Core multi-stage KN-reset Kestrel PCS engine over $q = 2^{64} - 59$ and $R_q = \Z_q[Y]/(Y^{128} + 1)$.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use talon_math::config::{par_for_chunks_mut, par_join, par_map_range};
-use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
+use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range};
+use talon_math::field::goldilocks::{gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc, GOLDILOCKS_P};
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, crt_p1_p2_to_q,
     eval_eq_q64_lsb, negacyclic_adjoint_poly_q, p2_add_nc, p2_from_i64, p2_mul_nc,
@@ -14,10 +14,20 @@ use talon_math::field::q64::{
 use talon_math::kn::flat::{
     absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, Kn32x32, KnProjection, KN_OUT,
 };
+use talon_math::ring::ifma_ntt::{centered_q64_to_ifma_p, IfmaCrtNtt128};
+#[cfg(target_arch = "x86_64")]
+use talon_math::ring::ifma_ntt::{
+    crt_ifma2_to_q, crt_ifma3_to_q, ifma_p_to_centered_i64, reduce_ifma_acc,
+};
 use talon_math::transcript::{FastPrng, Transcript};
 use talon_math::wire::packed_signed_bytes;
 
 use crate::error::VerifyError;
+
+fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
+    static CELL: OnceLock<Arc<IfmaCrtNtt128>> = OnceLock::new();
+    Arc::clone(CELL.get_or_init(|| Arc::new(IfmaCrtNtt128::new())))
+}
 
 /// Balanced base-$2^8$ gadget decomposition parameters ($\ell_{\mathrm{g}} = 8$ digits cover all centered mod-$q$ values).
 pub const KR_GADGET_BITS: u32 = 8;
@@ -422,8 +432,13 @@ pub struct Q64TreeAjtai {
     pub depth: usize, // number of binary levels above leaves (`n_polys = leaf_polys * 2^depth`)
     pub leaf_polys: usize,
     pub ntt: Arc<DualNegacyclicNtt128>,
+    /// Shared 50-bit 3-prime AVX-512IFMA CRT NTT engine.
+    pub ifma_ntt: Arc<IfmaCrtNtt128>,
     /// Leaf matrix `leaf_a[k * leaf_polys + j]` (`kappa x leaf_polys`).
     leaf_a: Vec<PrecompPolyQ64>,
+    /// Optional 3-prime 50-bit IFMA-NTT precomputed leaf matrix (populated when AVX-512IFMA is present),
+    /// stored `j`-major (`leaf_a_ifma[r][j * kappa + k]`) for L1-hot multi-leaf batching.
+    leaf_a_ifma: Option<Arc<[Vec<[u64; R128_D]>; 3]>>,
     /// Doubled coefficient-domain leaf tables `[-raw_q || +raw_q]` for zero-NTT sparse one-hot Ajtai.
     leaf_a_ext: Vec<[u64; 2 * R128_D]>,
     /// Internal level matrices `m0[lvl][r * kappa + c]` (`depth` levels of `kappa x kappa`).
@@ -512,13 +527,42 @@ impl Q64TreeAjtai {
             .map(|c| c.to_vec())
             .collect();
 
+        let ifma_ntt = shared_ifma_ntt();
+        let leaf_a_ifma = if talon_math::arch::avx512::has_avx512_ifma() {
+            let build_prime = |r: usize| -> Vec<[u64; R128_D]> {
+                let plan = &ifma_ntt.plans[r];
+                let raw_ref = &raw_leaf_a;
+                let make_one = |idx: usize| -> [u64; R128_D] {
+                    let j = idx / kappa;
+                    let k = idx % kappa;
+                    let src = &raw_ref[k * leaf_polys + j];
+                    let mut poly = [0u64; R128_D];
+                    for i in 0..R128_D {
+                        poly[i] = centered_q64_to_ifma_p(src[i], plan.p);
+                    }
+                    plan.forward_canonical(&mut poly);
+                    poly
+                };
+                if n_leaf_a >= 64 {
+                    par_map_range(n_leaf_a, make_one)
+                } else {
+                    (0..n_leaf_a).map(make_one).collect()
+                }
+            };
+            Some(Arc::new([build_prime(0), build_prime(1), build_prime(2)]))
+        } else {
+            None
+        };
+
         Self {
             kappa,
             n_polys,
             depth,
             leaf_polys,
             ntt,
+            ifma_ntt,
             leaf_a,
+            leaf_a_ifma,
             leaf_a_ext,
             m0,
         }
@@ -535,7 +579,9 @@ impl Q64TreeAjtai {
             depth: sub_depth,
             leaf_polys: self.leaf_polys,
             ntt: Arc::clone(&self.ntt),
+            ifma_ntt: Arc::clone(&self.ifma_ntt),
             leaf_a: self.leaf_a.clone(),
+            leaf_a_ifma: self.leaf_a_ifma.as_ref().map(Arc::clone),
             leaf_a_ext: self.leaf_a_ext.clone(),
             m0: self.m0[..sub_depth].to_vec(),
         }
@@ -613,8 +659,155 @@ impl Q64TreeAjtai {
         self.apply_m0_node(lvl, left).add(right)
     }
 
+    /// Commit a batch of up to 4 leaves simultaneously using 50-bit AVX-512IFMA Multi-Prime CRT
+    /// with zero-reduction deferred `vpmadd52` leaf MACs and L1-hot `leaf_a_ifma` reuse.
+    /// Automatically uses 2 primes (`p0*p1 ~ 2^100`) for small witnesses (`|w| <= 2^20` at L=128)
+    /// and 3 primes (`p0*p1*p2 ~ 2^150`) for 32-bit/large witnesses — bit-exact with `DualNegacyclicNtt128`.
+    #[cfg(target_arch = "x86_64")]
+    fn commit_leaves_batch_ifma(&self, leaves: &[&[i64]]) -> Option<Vec<Q64SisNode>> {
+        let a_ifma = self.leaf_a_ifma.as_ref()?;
+        let lp = self.leaf_polys;
+        if lp > 512 || !talon_math::arch::avx512::has_avx512_ifma() {
+            return None;
+        }
+        let nb = leaves.len();
+        debug_assert!(nb >= 1 && nb <= 4);
+        let kappa = self.kappa;
+
+        let mut is_zero = [false; 4];
+        let mut max_or = 0u64;
+        let mut any_active = false;
+        for b in 0..nb {
+            let mut or_mag = 0u64;
+            for &v in leaves[b] {
+                or_mag |= v.unsigned_abs();
+            }
+            if or_mag == 0 {
+                is_zero[b] = true;
+            } else {
+                any_active = true;
+                max_or |= or_mag;
+            }
+        }
+        if !any_active {
+            return Some((0..nb).map(|_| Q64SisNode::zero(kappa)).collect());
+        }
+        if max_or >= (1u64 << 48) {
+            return None;
+        }
+        let n_primes = if (max_or <= (1u64 << 20) && lp <= 128)
+            || (max_or <= (1u64 << 18) && lp <= 512)
+        {
+            2usize
+        } else {
+            3usize
+        };
+
+        let mut res_r: Vec<Vec<Vec<[u64; R128_D]>>> = (0..nb)
+            .map(|b| {
+                if is_zero[b] {
+                    Vec::new()
+                } else {
+                    vec![vec![[0u64; R128_D]; kappa]; n_primes]
+                }
+            })
+            .collect();
+
+        let mut acc_lo = vec![vec![[0u64; R128_D]; kappa]; nb];
+        let mut acc_hi = vec![vec![[0u64; R128_D]; kappa]; nb];
+        let mut x = [0u64; R128_D];
+
+        for r in 0..n_primes {
+            let plan = &self.ifma_ntt.plans[r];
+            let a_r = &a_ifma[r];
+            for b in 0..nb {
+                if !is_zero[b] {
+                    for k in 0..kappa {
+                        acc_lo[b][k] = [0u64; R128_D];
+                        acc_hi[b][k] = [0u64; R128_D];
+                    }
+                }
+            }
+            for j in 0..lp {
+                let a_j = &a_r[j * kappa..(j + 1) * kappa];
+                let off = j * R128_D;
+                for b in 0..nb {
+                    if is_zero[b] {
+                        continue;
+                    }
+                    let sl = &leaves[b][off..off + R128_D];
+                    unsafe {
+                        let or_mag = talon_math::arch::avx512::x86::ifma_i64_small_to_p_128_avx512(
+                            sl,
+                            &mut x,
+                            plan.p,
+                        );
+                        if or_mag == 0 {
+                            continue;
+                        }
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut x, plan);
+                        for k in 0..kappa {
+                            talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                &mut acc_lo[b][k],
+                                &mut acc_hi[b][k],
+                                &a_j[k],
+                                &x,
+                            );
+                        }
+                    }
+                }
+            }
+            for b in 0..nb {
+                if is_zero[b] {
+                    continue;
+                }
+                for k in 0..kappa {
+                    let dst = &mut res_r[b][r][k];
+                    for i in 0..R128_D {
+                        dst[i] = reduce_ifma_acc(acc_lo[b][k][i], acc_hi[b][k][i], plan.p, plan.c);
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(dst, plan);
+                    }
+                }
+            }
+        }
+
+        let mut outs = Vec::with_capacity(nb);
+        for b in 0..nb {
+            if is_zero[b] {
+                outs.push(Q64SisNode::zero(kappa));
+                continue;
+            }
+            let mut out = Q64SisNode::zero(kappa);
+            if n_primes == 2 {
+                for k in 0..kappa {
+                    for i in 0..R128_D {
+                        out.polys[k][i] = crt_ifma2_to_q(res_r[b][0][k][i], res_r[b][1][k][i]);
+                    }
+                }
+            } else {
+                for k in 0..kappa {
+                    for i in 0..R128_D {
+                        out.polys[k][i] = crt_ifma3_to_q(
+                            res_r[b][0][k][i],
+                            res_r[b][1][k][i],
+                            res_r[b][2][k][i],
+                        );
+                    }
+                }
+            }
+            outs.push(out);
+        }
+        Some(outs)
+    }
+
     /// Commit a single leaf chunk (`leaf_polys * 128` small `i64` scalars with `|x| < 2^45`).
     pub fn commit_leaf_i64(&self, leaf: &[i64]) -> Q64SisNode {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(mut v) = self.commit_leaves_batch_ifma(&[leaf]) {
+            return v.pop().unwrap();
+        }
         let lp = self.leaf_polys;
         let kappa = self.kappa;
         debug_assert_eq!(leaf.len(), lp * R128_D);
@@ -716,9 +909,40 @@ impl Q64TreeAjtai {
         debug_assert_eq!(w.len(), self.n_polys * R128_D);
         let leaf_len = self.leaf_polys * R128_D;
         let n_leaves = self.n_polys / self.leaf_polys;
-        let mut level: Vec<Q64SisNode> = (0..n_leaves)
-            .map(|li| self.commit_leaf_i64(&w[li * leaf_len..(li + 1) * leaf_len]))
-            .collect();
+        let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
+        #[cfg(target_arch = "x86_64")]
+        let used_ifma_batch = if self.leaf_a_ifma.is_some() && n_leaves >= 2 {
+            let mut li = 0usize;
+            let mut ok = true;
+            while li < n_leaves {
+                let batch = (n_leaves - li).min(4);
+                let mut slices = [&w[0..0]; 4];
+                for b in 0..batch {
+                    slices[b] = &w[(li + b) * leaf_len..(li + b + 1) * leaf_len];
+                }
+                if let Some(nodes) = self.commit_leaves_batch_ifma(&slices[..batch]) {
+                    level.extend(nodes);
+                } else {
+                    ok = false;
+                    break;
+                }
+                li += batch;
+            }
+            if !ok {
+                level.clear();
+            }
+            ok
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_ifma_batch = false;
+
+        if !used_ifma_batch {
+            for li in 0..n_leaves {
+                level.push(self.commit_leaf_i64(&w[li * leaf_len..(li + 1) * leaf_len]));
+            }
+        }
         for lvl in 0..self.depth {
             let half = level.len() / 2;
             let mut next = Vec::with_capacity(half);
@@ -2212,6 +2436,18 @@ fn compute_stage_zs(w: &[i64], r_i: usize, m_i: usize, r_poly: &[Q64Ext]) -> Vec
     let col_scalars = r_i * R128_D;
     par_map_range(m_i, |j| {
         let col = &w[j * col_scalars..(j + 1) * col_scalars];
+        #[cfg(target_arch = "x86_64")]
+        if talon_math::arch::avx512::has_avx512_ifma() && r_i >= 4 {
+            let mut out = [Q64Ext::ZERO; R128_D];
+            let ok = unsafe {
+                talon_math::arch::avx512::x86::ifma_stage_zs_col_32b_avx512(
+                    col, &eq_poly, r_i, &mut out,
+                )
+            };
+            if ok {
+                return out;
+            }
+        }
         let mut acc = [Q64ExtAcc::ZERO; R128_D];
         for rho in 0..r_i {
             let sl = &col[rho * R128_D..(rho + 1) * R128_D];
@@ -2231,8 +2467,10 @@ fn compute_stage_zs(w: &[i64], r_i: usize, m_i: usize, r_poly: &[Q64Ext]) -> Vec
     })
 }
 
-/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` in parallel across rows `rho = 0..r_i`,
-/// and base-$2^8$ decompose into `ell_w_pad` contiguous blocks of `r_i` polynomials!
+/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` in L2-hot `rho` bands with `j`-outer streaming
+/// and 1-prime negacyclic NTT (50-bit AVX-512IFMA on Zen 4/5, 64-bit Goldilocks otherwise),
+/// then base-$2^8$ decompose into `ell_w_pad` contiguous blocks of `r_i` polynomials!
+/// Automatically falls back to exact integer `mac_i64` if any witness entry exceeds the 1-prime bound.
 fn fold_and_decompose_w(
     w: &[i64],
     r_i: usize,
@@ -2240,28 +2478,295 @@ fn fold_and_decompose_w(
     cs: &[Challenge128],
     ell_w: usize,
     ell_w_pad: usize,
+    ntt: &DualNegacyclicNtt128,
 ) -> Vec<i64> {
     let col_scalars = r_i * R128_D;
-    // Compute folded rows `rho = 0..r_i` in parallel
-    let folded_rows: Vec<[i64; R128_D]> = par_map_range(r_i, |rho| {
-        let mut acc = [0i64; R128_D];
-        let row_off = rho * R128_D;
+    let nt = num_threads().max(1);
+    let band_rows = (r_i / nt).clamp(16, 256).min(r_i).next_power_of_two().min(r_i);
+    let n_bands = (r_i + band_rows - 1) / band_rows;
+
+    let fold_band_scalar = |rho_start: usize, b_len: usize| -> Vec<[i64; R128_D]> {
+        let mut accs = vec![[0i64; R128_D]; b_len];
         for j in 0..m_i {
-            let src = &w[j * col_scalars + row_off..j * col_scalars + row_off + R128_D];
-            cs[j].mac_i64(&mut acc, src);
+            let col_base = j * col_scalars + rho_start * R128_D;
+            let cj = &cs[j];
+            for lr in 0..b_len {
+                let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                cj.mac_i64(&mut accs[lr], src);
+            }
         }
-        acc
-    });
+        accs
+    };
+
+    // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `m_i <= 2048`)
+    #[cfg(target_arch = "x86_64")]
+    let bands: Vec<Vec<[i64; R128_D]>> = if talon_math::arch::avx512::has_avx512_ifma()
+        && m_i <= 2048
+        && m_i >= 4
+    {
+        let ifma = shared_ifma_ntt();
+        let plan0 = &ifma.plans[0];
+        let p0 = plan0.p;
+        let c0 = plan0.c;
+        let c_hat: Vec<[u64; R128_D]> = (0..m_i)
+            .map(|j| {
+                let mut cp = [0u64; R128_D];
+                for t in 0..32 {
+                    let idx = cs[j].nz_idx[t] as usize;
+                    cp[idx] = if cs[j].nz_sgn[t] > 0 { 1 } else { p0 - 1 };
+                }
+                plan0.forward_canonical(&mut cp);
+                cp
+            })
+            .collect();
+
+        par_map_range(n_bands, |bi| {
+            let rho_start = bi * band_rows;
+            let b_len = (r_i - rho_start).min(band_rows);
+            let mut acc_lo = vec![[0u64; R128_D]; b_len];
+            let mut acc_hi = vec![[0u64; R128_D]; b_len];
+            let mut acc_mod = vec![[0u64; R128_D]; b_len];
+            let mut x = [0u64; R128_D];
+            let mut ov = false;
+
+            // Process `j` in chunks of at most 512 so deferred IFMA `acc_lo < 512 * 2^52 < 2^64` never overflows
+            let mut j_start = 0usize;
+            while j_start < m_i && !ov {
+                let j_end = (j_start + 512).min(m_i);
+                for lr in 0..b_len {
+                    acc_lo[lr] = [0u64; R128_D];
+                    acc_hi[lr] = [0u64; R128_D];
+                }
+                for j in j_start..j_end {
+                    let col_base = j * col_scalars + rho_start * R128_D;
+                    let ch = &c_hat[j];
+                    for lr in 0..b_len {
+                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        unsafe {
+                            let or_mag =
+                                talon_math::arch::avx512::x86::ifma_i64_small_to_p_128_avx512(
+                                    src, &mut x, p0,
+                                );
+                            if or_mag == 0 {
+                                continue;
+                            }
+                            if or_mag >= (1u64 << 32) {
+                                ov = true;
+                                break;
+                            }
+                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut x, plan0);
+                            talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                &mut acc_lo[lr],
+                                &mut acc_hi[lr],
+                                ch,
+                                &x,
+                            );
+                        }
+                    }
+                    if ov {
+                        break;
+                    }
+                }
+                if !ov {
+                    for lr in 0..b_len {
+                        for k in 0..R128_D {
+                            let r = reduce_ifma_acc(acc_lo[lr][k], acc_hi[lr][k], p0, c0);
+                            let s = acc_mod[lr][k] + r;
+                            acc_mod[lr][k] = if s >= p0 { s - p0 } else { s };
+                        }
+                    }
+                }
+                j_start = j_end;
+            }
+
+            if ov {
+                return fold_band_scalar(rho_start, b_len);
+            }
+            let mut out = vec![[0i64; R128_D]; b_len];
+            for lr in 0..b_len {
+                let mut poly = acc_mod[lr];
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut poly, plan0);
+                }
+                for k in 0..R128_D {
+                    out[lr][k] = ifma_p_to_centered_i64(poly[k], p0);
+                }
+            }
+            out
+        })
+    } else {
+        // Portable Fast Path: 64-bit Goldilocks 1-prime NTT fold (exact for `|w| < 2^44`, `m_i <= 4096`)
+        let use_gl = m_i >= 8 && m_i <= 4096;
+        if use_gl {
+            let c_hat: Vec<[u64; R128_D]> = (0..m_i)
+                .map(|j| {
+                    let mut cp = [0u64; R128_D];
+                    for t in 0..32 {
+                        let idx = cs[j].nz_idx[t] as usize;
+                        cp[idx] = if cs[j].nz_sgn[t] > 0 {
+                            1
+                        } else {
+                            GOLDILOCKS_P - 1
+                        };
+                    }
+                    ntt.forward_p1(&mut cp);
+                    cp
+                })
+                .collect();
+            let half_gl = GOLDILOCKS_P >> 1;
+            par_map_range(n_bands, |bi| {
+                let rho_start = bi * band_rows;
+                let b_len = (r_i - rho_start).min(band_rows);
+                let mut accs = vec![[0u64; R128_D]; b_len];
+                let mut x = [0u64; R128_D];
+                let mut ov = false;
+                for j in 0..m_i {
+                    let col_base = j * col_scalars + rho_start * R128_D;
+                    let ch = &c_hat[j];
+                    for lr in 0..b_len {
+                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        let mut or_mag = 0u64;
+                        for &v in src {
+                            or_mag |= v.unsigned_abs();
+                        }
+                        if or_mag == 0 {
+                            continue;
+                        }
+                        if or_mag >= (1u64 << 44) {
+                            ov = true;
+                            break;
+                        }
+                        for k in 0..R128_D {
+                            x[k] = gl_from_i64(src[k]);
+                        }
+                        ntt.forward_p1(&mut x);
+                        for k in 0..R128_D {
+                            accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                        }
+                    }
+                    if ov {
+                        break;
+                    }
+                }
+                if ov {
+                    return fold_band_scalar(rho_start, b_len);
+                }
+                let mut out = vec![[0i64; R128_D]; b_len];
+                for lr in 0..b_len {
+                    ntt.inverse_p1(&mut accs[lr]);
+                    for k in 0..R128_D {
+                        let v = gl_canon(accs[lr][k]);
+                        out[lr][k] = if v <= half_gl {
+                            v as i64
+                        } else {
+                            (v as i128 - GOLDILOCKS_P as i128) as i64
+                        };
+                    }
+                }
+                out
+            })
+        } else {
+            par_map_range(n_bands, |bi| {
+                let rho_start = bi * band_rows;
+                let b_len = (r_i - rho_start).min(band_rows);
+                fold_band_scalar(rho_start, b_len)
+            })
+        }
+    };
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let bands: Vec<Vec<[i64; R128_D]>> = {
+        let use_gl = m_i >= 8 && m_i <= 4096;
+        if use_gl {
+            let c_hat: Vec<[u64; R128_D]> = (0..m_i)
+                .map(|j| {
+                    let mut cp = [0u64; R128_D];
+                    for t in 0..32 {
+                        let idx = cs[j].nz_idx[t] as usize;
+                        cp[idx] = if cs[j].nz_sgn[t] > 0 {
+                            1
+                        } else {
+                            GOLDILOCKS_P - 1
+                        };
+                    }
+                    ntt.forward_p1(&mut cp);
+                    cp
+                })
+                .collect();
+            let half_gl = GOLDILOCKS_P >> 1;
+            par_map_range(n_bands, |bi| {
+                let rho_start = bi * band_rows;
+                let b_len = (r_i - rho_start).min(band_rows);
+                let mut accs = vec![[0u64; R128_D]; b_len];
+                let mut x = [0u64; R128_D];
+                let mut ov = false;
+                for j in 0..m_i {
+                    let col_base = j * col_scalars + rho_start * R128_D;
+                    let ch = &c_hat[j];
+                    for lr in 0..b_len {
+                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        let mut or_mag = 0u64;
+                        for &v in src {
+                            or_mag |= v.unsigned_abs();
+                        }
+                        if or_mag == 0 {
+                            continue;
+                        }
+                        if or_mag >= (1u64 << 44) {
+                            ov = true;
+                            break;
+                        }
+                        for k in 0..R128_D {
+                            x[k] = gl_from_i64(src[k]);
+                        }
+                        ntt.forward_p1(&mut x);
+                        for k in 0..R128_D {
+                            accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                        }
+                    }
+                    if ov {
+                        break;
+                    }
+                }
+                if ov {
+                    return fold_band_scalar(rho_start, b_len);
+                }
+                let mut out = vec![[0i64; R128_D]; b_len];
+                for lr in 0..b_len {
+                    ntt.inverse_p1(&mut accs[lr]);
+                    for k in 0..R128_D {
+                        let v = gl_canon(accs[lr][k]);
+                        out[lr][k] = if v <= half_gl {
+                            v as i64
+                        } else {
+                            (v as i128 - GOLDILOCKS_P as i128) as i64
+                        };
+                    }
+                }
+                out
+            })
+        } else {
+            par_map_range(n_bands, |bi| {
+                let rho_start = bi * band_rows;
+                let b_len = (r_i - rho_start).min(band_rows);
+                fold_band_scalar(rho_start, b_len)
+            })
+        }
+    };
 
     // Layout: limb `l` at `[l * r_i .. (l + 1) * r_i)`!
     let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
     let mut digits = [0i64; 8];
-    for rho in 0..r_i {
-        for coeff in 0..R128_D {
-            decompose_i64_b8(folded_rows[rho][coeff], ell_w, &mut digits[..ell_w]);
-            for l in 0..ell_w {
-                w_hat[(l * r_i + rho) * R128_D + coeff] = digits[l];
+    let mut rho = 0usize;
+    for band in &bands {
+        for row in band {
+            for coeff in 0..R128_D {
+                decompose_i64_b8(row[coeff], ell_w, &mut digits[..ell_w]);
+                for l in 0..ell_w {
+                    w_hat[(l * r_i + rho) * R128_D + coeff] = digits[l];
+                }
             }
+            rho += 1;
         }
     }
     w_hat
@@ -2934,7 +3439,7 @@ fn open_inner_impl(
 
         let w_hat = match &source {
             Stage0Source::Dense(w) => {
-                fold_and_decompose_w(w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad)
+                fold_and_decompose_w(w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad, &st0.a_tree.ntt)
             }
             Stage0Source::OneHot(oh) => {
                 fold_and_decompose_w_one_hot(oh, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad)
@@ -3053,7 +3558,7 @@ fn open_remaining_stages_and_tail(
         let zs = compute_stage_zs(&cur_w, lay.r_i, lay.m_i, r_poly);
         let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
 
-        let w_hat = fold_and_decompose_w(&cur_w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad);
+        let w_hat = fold_and_decompose_w(&cur_w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad, &st.a_tree.ntt);
         let z_hat = decompose_zs(&zs);
 
         let mut w_next = vec![0i64; lay.out_polys * R128_D];
@@ -3803,6 +4308,7 @@ pub fn open_fused_one_hot_with_seed_inner(
                 &cs_a,
                 lay_a.ell_w,
                 lay_a.ell_w_pad,
+                &st_a.a_tree.ntt,
             );
             let z_hat_a = decompose_zs(&zs_a);
             let dst = &mut w_next[base_s..base_s + len_s];
