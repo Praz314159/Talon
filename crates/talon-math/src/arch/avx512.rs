@@ -59,7 +59,7 @@ pub mod x86 {
     // =========================================================================
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn mul64x64_to_128_x8(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
         unsafe {
             let mask32 = _mm512_set1_epi64(0xFFFF_FFFFu64 as i64);
@@ -88,7 +88,7 @@ pub mod x86 {
     // =========================================================================
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_add_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let eps = _mm512_set1_epi64(GL_EPS as i64);
@@ -101,7 +101,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_sub_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let eps = _mm512_set1_epi64(GL_EPS as i64);
@@ -114,7 +114,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_reduce128_nc_x8(lo: __m512i, hi: __m512i) -> __m512i {
         unsafe {
             let eps = _mm512_set1_epi64(GL_EPS as i64);
@@ -135,7 +135,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_mul_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let (lo, hi) = mul64x64_to_128_x8(a, b);
@@ -144,7 +144,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_canon_x8(a: __m512i) -> __m512i {
         unsafe {
             let vp = _mm512_set1_epi64(GOLDILOCKS_P as i64);
@@ -154,7 +154,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 pointwise MAC: `acc[i] = gl_add_nc(acc[i], gl_mul_nc(a[i], b[i]))` for slices of length multiple of 8!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
         debug_assert_eq!(acc.len(), a.len());
         debug_assert_eq!(acc.len(), b.len());
@@ -174,7 +174,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Goldilocks 128-point negacyclic forward NTT!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_ntt128_fwd_avx512(
         a: &mut [u64; R128_D],
         psi_pow: &[u64; R128_D],
@@ -245,7 +245,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Goldilocks 128-point negacyclic inverse NTT (canonical output)!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_ntt128_inv_avx512(
         a: &mut [u64; R128_D],
         psi_inv_pow: &[u64; R128_D],
@@ -314,7 +314,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Goldilocks 2048-point cyclic forward/inverse NTT (stages 3..11 fully 8-wide!).
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_ntt2048_avx512(
         a: &mut [u64; 2048],
         bit_rev: &[(usize, usize)],
@@ -395,7 +395,7 @@ pub mod x86 {
     // =========================================================================
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_add_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let eps = _mm512_set1_epi64(P2_EPS as i64);
@@ -408,7 +408,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_sub_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let eps = _mm512_set1_epi64(P2_EPS as i64);
@@ -423,7 +423,7 @@ pub mod x86 {
     /// Exact 8-wide non-canonical Solinas-2 reduction of `(lo, hi)` mod `P2 = 2^64 - 2^34 + 1`!
     /// Uses identity `2^64 == 2^34 - 1 (mod P2)` and `2^94 == 2^34 - 2^30 - 1 (mod P2)` — ZERO multiplies!
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_reduce128_nc_x8(lo: __m512i, hi: __m512i) -> __m512i {
         unsafe {
             let mask30 = _mm512_set1_epi64(((1u64 << 30) - 1) as i64);
@@ -454,7 +454,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_mul_nc_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let (lo, hi) = mul64x64_to_128_x8(a, b);
@@ -463,7 +463,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_canon_x8(a: __m512i) -> __m512i {
         unsafe {
             let vp = _mm512_set1_epi64(P2 as i64);
@@ -473,7 +473,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 pointwise MAC mod `P2 = 2^64 - 2^34 + 1`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
         debug_assert_eq!(acc.len(), a.len());
         debug_assert_eq!(acc.len(), b.len());
@@ -493,7 +493,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Solinas-2 128-point negacyclic forward NTT!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_ntt128_fwd_avx512(
         a: &mut [u64; R128_D],
         psi_pow: &[u64; R128_D],
@@ -560,7 +560,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Solinas-2 128-point negacyclic inverse NTT (canonical output)!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn p2_ntt128_inv_avx512(
         a: &mut [u64; R128_D],
         psi_inv_pow: &[u64; R128_D],
@@ -652,7 +652,7 @@ pub mod x86 {
     // =========================================================================
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_add_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let vc = _mm512_set1_epi64(Q64_C as i64);
@@ -668,7 +668,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_sub_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let vc = _mm512_set1_epi64(Q64_C as i64);
@@ -680,7 +680,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_reduce128_x8(lo: __m512i, hi: __m512i) -> __m512i {
         unsafe {
             let v59 = _mm512_set1_epi64(Q64_C as i64);
@@ -706,7 +706,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_mul_x8(a: __m512i, b: __m512i) -> __m512i {
         unsafe {
             let (lo, hi) = mul64x64_to_128_x8(a, b);
@@ -716,7 +716,7 @@ pub mod x86 {
 
     /// 8-wide Karatsuba `Q64Ext` multiply in `F_q[u]/(u^2 - 2)` (only 3 `q64_mul_x8`s!).
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64ext_mul_x8(
         a0: __m512i,
         a1: __m512i,
@@ -737,7 +737,7 @@ pub mod x86 {
 
     /// Load 8 `Q64Ext`s from `slice[off..off+8]` into SoA `(c0_vec, c1_vec)`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn load8_q64ext_soa(ptr: *const Q64Ext) -> (__m512i, __m512i) {
         unsafe {
             // `Q64Ext` is `#[repr(C)]` or 2×u64 contiguous (`c0, c1`); deinterleave with `permutex2var`!
@@ -754,7 +754,7 @@ pub mod x86 {
 
     /// Store SoA `(c0_vec, c1_vec)` into 8 `Q64Ext`s at `ptr[0..8]`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn store8_q64ext_soa(ptr: *mut Q64Ext, c0: __m512i, c1: __m512i) {
         unsafe {
             let p = ptr as *mut u64;
@@ -769,7 +769,7 @@ pub mod x86 {
 
     /// Load 8 pairs `(arr[2*i], arr[2*i+1])` for `i in 0..8` (`16` `Q64Ext`s) into `(even_c0, even_c1, odd_c0, odd_c1)`!
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn load8_pairs_q64ext_soa(
         ptr: *const Q64Ext,
     ) -> (__m512i, __m512i, __m512i, __m512i) {
@@ -798,7 +798,7 @@ pub mod x86 {
 
     /// Horizontal sum of 8 canonical `Q64` lanes in `__m512i` -> `u64` mod `Q64_P`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn hsum_q64_x8(v: __m512i) -> u64 {
         unsafe {
             let mut tmp = [0u64; 8];
@@ -812,7 +812,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Round-k evaluation for `prove_deg2_q64_small`: computes `(g0, g2)` over `[start..end)`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn sumcheck_roundk_eval_avx512(
         a: &[Q64Ext],
         b: &[Q64Ext],
@@ -871,7 +871,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Round-k fold for `prove_deg2_q64_small`: folds pairs `(2*i, 2*i+1)` into `(a_dst, b_dst)`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn sumcheck_roundk_fold_avx512(
         a_src: &[Q64Ext],
         b_src: &[Q64Ext],
@@ -920,7 +920,7 @@ pub mod x86 {
 
     /// Convert 8 signed `i64`s (`|v| < q`) into canonical `F_q` lanes in `__m512i`!
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn q64_from_i64_x8(v: __m512i) -> __m512i {
         unsafe {
             let zero = _mm512_setzero_si512();
@@ -932,7 +932,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Round-0 evaluation (`a_small: &[i64]`, `b: &[Q64Ext]`) for `prove_deg2_q64_small`!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn sumcheck_round0_eval_avx512(
         a_small: &[i64],
         b: &[Q64Ext],
@@ -999,7 +999,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Round-0 fold (`a_small: &[i64]`, `b: &[Q64Ext]`) for `prove_deg2_q64_small`!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn sumcheck_round0_fold_avx512(
         a_small: &[i64],
         b_src: &[Q64Ext],
@@ -1054,7 +1054,7 @@ pub mod x86 {
 
     /// 8-wide AVX-512 `adjT` kernel for Bridge 1 (`c0..c0+8` contiguous in `aext`, `B8_W1 = 256` scaling)!
     /// Computes `out_chunk[dc * 2*ms + j] = sum_t ±aext[(k<<2) + c0 + dc]` and `out_chunk[dc * 2*ms + ms + j] = 256 * val`!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn adj_t_8cols_avx512(
         aext: &[Q64Ext],
         c0: usize,
@@ -1112,7 +1112,7 @@ pub mod x86 {
     /// 8-wide 31-bit Montgomery multiply: inputs `a, b in [0, p)` (`p < 2^31`) in low 32 bits of `u64` lanes!
     /// `pinv = -p^{-1} mod 2^32`. Returns `a * b * 2^{-32} mod p` in `[0, p)` (3 `vpmuludq`, ZERO divisions!).
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn mont31_mul_x8(a: __m512i, b: __m512i, vp: __m512i, vpinv: __m512i) -> __m512i {
         unsafe {
             let prod = _mm512_mul_epu32(a, b); // < p^2 < 2^62
@@ -1125,7 +1125,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn mod31_add_x8(a: __m512i, b: __m512i, vp: __m512i) -> __m512i {
         unsafe {
             let s = _mm512_add_epi64(a, b);
@@ -1135,7 +1135,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn mod31_sub_x8(a: __m512i, b: __m512i, vp: __m512i) -> __m512i {
         unsafe {
             let d = _mm512_sub_epi64(a, b);
@@ -1148,7 +1148,7 @@ pub mod x86 {
     /// All twiddles (`w3_m`, `r3_a1_m`, `r3_a2_m`) are pre-scaled by `R = 2^32 mod p`.
     /// Input `buf: &mut [__m512i; 81]` holds Levels 0..2 output in standard `[0, p)` (or Montgomery form);
     /// Output is in the SAME domain (standard if inputs are standard, Montgomery if inputs are Montgomery)!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn ntt648_radix3_fwd_mont_avx512(
         buf: &mut [__m512i; S648_N81],
         p: u64,
@@ -1194,7 +1194,7 @@ pub mod x86 {
 
     /// 8-wide AVX-512 Levels 0..2 + radix-3 forward `S648` NTT on `i16` coefficients, returning Montgomery-ready `[__m512i; 81]`!
     /// Twiddles `w6_m`, `l1_m`, `l2_m` are pre-scaled by `R = 2^32 mod p`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn ntt648_fwd_i16_avx512(
         coeffs: &[i16; S648_D],
         p: u64,
@@ -1266,7 +1266,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Levels 0..2 + radix-3 forward `S648` NTT on small `i64` coefficients (`|c| < p`)!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn ntt648_fwd_i64_avx512(
         coeffs: &[i64; S648_D],
         p: u64,
@@ -1346,7 +1346,7 @@ pub mod x86 {
     /// 8-wide AVX-512 Montgomery MAC: `acc[i] = mod31_add(acc[i], mont31_mul(a[i], b[i]))` over all `i in 0..81`!
     /// Remember: if `a` and `b` are in standard `[0, p)` form, `mont31_mul(a, b) = a * b * R^{-1} mod p`,
     /// so multiply the final reduced accumulator ONCE by `R mod p` (only 81 ops total — ZERO extra muls in loop!!).
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn ntt648_mont_mac_avx512(
         acc: &mut [__m512i; S648_N81],
         a: &[__m512i; S648_N81],
@@ -1555,7 +1555,7 @@ pub mod x86 {
     ///
     /// Uses deferred 3-limb (`ll, mid, hh`) carry-count accumulation so only ONE Crandall
     /// reduction per 8-lane block is performed across the entire leaf!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_leaf_comb_avx512(
         leaf_ext: &[[u64; 2 * R128_D]],
         eq_leaf: &[Q64Ext],
@@ -1739,7 +1739,7 @@ pub mod x86 {
 
     /// 8-wide AVX-512 `w_row` binary-evaluation adjoint accumulation:
     /// For each `c in 0..162`, adds `(-1)^c * sum_{b in bits} alpha_e_ext[b + c]` into `row_w[(c << 2) + u]`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn add_alpha_e_row_weights_avx512(
         ae_c0: &[u64; 324],
         ae_c1: &[u64; 324],
@@ -1804,7 +1804,7 @@ pub mod x86 {
     ///
     /// Processes `ops` in L1d-resident tiles of 128 ops (~16 polynomials = 32 KiB) so each
     /// `table[poly_idx]` is fetched once and stays hot in L1d across both 64-lane halves.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64_sparse_leaf_acc_avx512(
         table: &[[u64; 2 * R128_D]],
         ops: &[(u16, u8)],
@@ -1894,7 +1894,7 @@ pub mod x86 {
 
     /// 8-wide AVX-512 negacyclic convolution + inner product `<a * b mod (Y^128 + 1), target>`
     /// over `Q64Ext` (`F_q[u]/(u^2 - 2)`), where `b_ext_c0/c1` hold `[-b || +b]` (`256` u64s).
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64ext_negacyclic_conv_dot_avx512(
         a: &[Q64Ext; R128_D],
         b_ext_c0: &[u64; 2 * R128_D],
@@ -2015,7 +2015,7 @@ pub mod x86 {
     /// (leaves outputs in non-canonical `[0, 2^64)` mod `GOLDILOCKS_P`).
     /// Works for any power-of-2 `n >= 16`, supporting both full (`start_len = n/2, start_step = 1`)
     /// and zero-half (`start_len = n/4, start_step = 2`) entry points!
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_ntt_ct_fwd_avx512(
         a: &mut [u64],
         tw: &[u64],
@@ -2090,7 +2090,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Gentleman-Sande inverse negacyclic Goldilocks NTT (canonical output in `[0, p)`).
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
         unsafe {
             let n = a.len();
@@ -2166,7 +2166,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     unsafe fn gl2_mul_nc_x8(
         a0: __m512i,
         a1: __m512i,
@@ -2187,7 +2187,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 Round-k evaluation for `Gl2` degree-2 sumcheck: computes `(g0, g2)` over `[start..end)`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl2_sc_roundk_eval_avx512(
         a: &[crate::field::goldilocks::Gl2],
         b: &[crate::field::goldilocks::Gl2],
@@ -2253,7 +2253,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 `Gl2` sumcheck fold: `dst[loc] = src[2*(start+loc)] + r * (src[2*(start+loc)+1] - src[2*(start+loc)])`.
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn gl2_sc_fold_slice_avx512(
         src: &[crate::field::goldilocks::Gl2],
         dst: &mut [crate::field::goldilocks::Gl2],
@@ -2294,7 +2294,7 @@ pub mod x86 {
     // =========================================================================
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     unsafe fn ifma_shoup_mul_x8(
         x: __m512i,
         w: __m512i,
@@ -2312,7 +2312,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     unsafe fn ifma_ct_bfly_x8(
         u: __m512i,
         v: __m512i,
@@ -2334,7 +2334,7 @@ pub mod x86 {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     unsafe fn ifma_gs_bfly_x8(
         u: __m512i,
         v: __m512i,
@@ -2356,7 +2356,7 @@ pub mod x86 {
 
     /// 100% register-resident 8-wide AVX-512IFMA 128-point negacyclic CT forward NTT (`normal -> bitrev`).
     /// Zero bit-reversal, zero twist pass, zero scalar stages. Output lanes in `[0, 2*p)`.
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     pub unsafe fn ifma_ntt128_fwd_avx512(a: &mut [u64; R128_D], plan: &IfmaNttPlan128) {
         unsafe {
             let two_p = _mm512_set1_epi64((plan.p << 1) as i64);
@@ -2503,7 +2503,7 @@ pub mod x86 {
 
     /// 100% register-resident 8-wide AVX-512IFMA 128-point negacyclic GS inverse NTT (`bitrev -> normal`).
     /// Output lanes are strictly canonical in `[0, p)`.
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     pub unsafe fn ifma_ntt128_inv_avx512(a: &mut [u64; R128_D], plan: &IfmaNttPlan128) {
         unsafe {
             let vp = _mm512_set1_epi64(plan.p as i64);
@@ -2659,7 +2659,7 @@ pub mod x86 {
     /// `acc_lo[i] += (a[i]*b[i]) mod 2^52`, `acc_hi[i] += floor(a[i]*b[i] / 2^52)`.
     /// Exact for up to 512 accumulations with `a < 2^50, b < 2^51`.
     #[inline]
-    #[target_feature(enable = "avx512f,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512ifma,avx512vl")]
     pub unsafe fn ifma_deferred_mac_128_avx512(
         acc_lo: &mut [u64; R128_D],
         acc_hi: &mut [u64; R128_D],
@@ -2692,7 +2692,7 @@ pub mod x86 {
     /// Convert 128 small signed `i64`s (`|v| < p`) to `[0, p)` in 16 AVX-512 masked adds,
     /// returning the bitwise OR of `|v|` across all 128 lanes (`0` iff all zero, `< 2^k` iff all `|v| < 2^k`).
     #[inline]
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn ifma_i64_small_to_p_128_avx512(
         src: &[i64],
         dst: &mut [u64; R128_D],
@@ -2727,7 +2727,7 @@ pub mod x86 {
     /// when every entry satisfies `col[i] in [-2^31, 2^31 - 1]`.
     /// Checks the 32-bit range on the fly with zero extra memory passes; returns `true` if exact,
     /// or `false` if any entry lay outside `i32` (caller falls back to general scalar `Q64ExtAcc`).
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
     pub unsafe fn ifma_stage_zs_col_32b_avx512(
         col: &[i64],
         eq_poly: &[Q64Ext],
@@ -2826,7 +2826,7 @@ pub mod x86 {
     }
 
     /// 8-wide AVX-512 `Q64Ext` AXPY: `acc[i] += s * x[i]` for `i = 0..len` (`len % 8 == 0`).
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     pub unsafe fn q64ext_axpy_slice_avx512(acc: &mut [Q64Ext], s: Q64Ext, x: &[Q64Ext]) {
         debug_assert_eq!(acc.len(), x.len());
         debug_assert_eq!(acc.len() % 8, 0);
