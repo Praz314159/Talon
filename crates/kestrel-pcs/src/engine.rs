@@ -11,8 +11,10 @@ use talon_math::field::q64::{
     q_to_centered_i64, verify_deg2_q64, Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc,
     SumcheckProofDeg2Q64, Q64_P, R128_D, R128_LOG_D,
 };
+use talon_math::kn::bin1::Bin1Proj256;
 use talon_math::kn::flat::{
-    absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, Kn32x32, KnProjection, KN_OUT,
+    absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, Kn32x32, KnProjection,
+    KN_2LEVEL_THRESHOLD, KN_OUT,
 };
 use talon_math::ring::ifma_ntt::{centered_q64_to_ifma_p, IfmaCrtNtt128};
 #[cfg(target_arch = "x86_64")]
@@ -20,8 +22,16 @@ use talon_math::ring::ifma_ntt::{
     crt_ifma2_to_q, crt_ifma3_to_q, ifma_p_to_centered_i64, reduce_ifma_acc,
 };
 use talon_math::transcript::{FastPrng, Transcript};
-use talon_math::wire::packed_signed_bytes;
+use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
 
+use crate::compact32_tail::{
+    precommit_compact32_tail, prove_compact32_tail, verify_compact32_tail,
+    verify_precommit_compact32_tail, Compact32PreCommit, Compact32TailParams, Compact32TailProof,
+};
+use crate::compact_tail::{
+    core_svp_bits_generic, precommit_compact_tail, prove_compact_tail, verify_compact_tail,
+    verify_precommit_compact_tail, CompactPreCommit, CompactTailParams, CompactTailProof,
+};
 use crate::error::VerifyError;
 
 fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
@@ -1954,26 +1964,38 @@ pub struct KestrelTailParams {
     pub leaf_bits: u32,
 }
 
+/// Tail compression backend for $\Kestrel$.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailMode {
+    /// Original single-modulus $q_{64} = 2^{64} - 59$ 1-tier Tree-Ajtai tail (`~96 KiB`).
+    Q64,
+    /// Pure-$\KN(32, 32)$ 1-shot strict 36-bit limb-bridge tail (`~75–81 KiB`, zero resampling).
+    Compact36,
+    /// Hybrid $\KN$-outer / `Theorem A.7` `Bin_1`-tail 32-bit limb-bridge tail (`~59–62 KiB`, native `u64`).
+    Compact32,
+}
+
 /// Public parameters of Multi-Stage KN-Reset $\Kestrel$ PCS.
 #[derive(Clone)]
 pub struct KestrelParams {
     pub profile: KestrelProfile,
+    pub tail_mode: TailMode,
+    pub kn2_threshold: usize,
     pub m_len: usize,
     pub mu: usize,
     pub ntt: Arc<DualNegacyclicNtt128>,
     pub stages: Vec<KestrelStageParams>,
     pub tail: KestrelTailParams,
+    /// Present when `tail_mode == TailMode::Compact36` and `!stages.is_empty()`.
+    pub compact_tail: Option<CompactTailParams>,
+    /// Present when `tail_mode == TailMode::Compact32` and `!stages.is_empty()`.
+    pub compact32_tail: Option<Compact32TailParams>,
     /// Optional Stage-1 Deferred KN bound (`Some(beta_1)` enables $\Pi_{\mathrm{reset}}^{(1)}$).
     pub stage1_kn_beta: Option<u128>,
 }
 
 impl KestrelParams {
-    /// Setup multi-stage KN-reset $\Kestrel$ for witness length `m_len` (power of 2, `>= 2^12`).
-    ///
-    /// - `stage1_ell_w`: number of base-$2^8$ limbs for `w_1 = W_1 * c_1`:
-    ///   - `1` for binary/ternary witnesses (`|W_1| <= 1`, `|w_1| <= 128`),
-    ///   - `2` for general small witnesses (`|W_1| <= 128`, `|w_1| < 2^{15}`),
-    ///   - `3` for large witnesses like Falcon-512 (`|W_1| <= 12288`, `|w_1| < 2^{23}`).
+    /// Setup multi-stage KN-reset $\Kestrel$ with the original single-modulus $q_{64}$ tail.
     pub fn setup(
         seed: &[u8; 32],
         m_len: usize,
@@ -1981,19 +2003,110 @@ impl KestrelParams {
         stage1_ell_w: usize,
         stage1_kn_beta: Option<u128>,
     ) -> Self {
+        Self::setup_with_tail_mode(seed, m_len, profile, stage1_ell_w, stage1_kn_beta, TailMode::Q64)
+    }
+
+    /// Setup multi-stage KN-reset $\Kestrel$ with the 1-shot strict pure-$\KN(32, 32)$ 36-bit tail.
+    pub fn setup_compact(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+    ) -> Self {
+        Self::setup_with_tail_mode(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            TailMode::Compact36,
+        )
+    }
+
+    /// Setup multi-stage KN-reset $\Kestrel$ with the `~60 KiB` 32-bit hybrid $\KN$/$\mathrm{Bin}_1$ tail.
+    pub fn setup_compact32(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+    ) -> Self {
+        Self::setup_with_tail_mode(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            TailMode::Compact32,
+        )
+    }
+
+    /// Setup multi-stage KN-reset $\Kestrel$ for witness length `m_len` (power of 2, `>= 2^12`)
+    /// with an explicit [`TailMode`].
+    pub fn setup_with_tail_mode(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+        requested_tail_mode: TailMode,
+    ) -> Self {
         assert!(m_len.is_power_of_two() && m_len >= 4096);
         let mu = m_len.trailing_zeros() as usize;
         let ntt = Arc::new(DualNegacyclicNtt128::new());
-        let kappa = profile.kappa();
+        let kn2_threshold = KN_2LEVEL_THRESHOLD;
+        let stop_polys = if requested_tail_mode == TailMode::Compact32 {
+            4096usize
+        } else {
+            1024usize
+        };
+        let (min_cl, min_pq) = match profile {
+            KestrelProfile::Profile128 => (128.0, 116.0),
+            KestrelProfile::Profile160 => (141.0, 128.0),
+            KestrelProfile::Profile192 => (160.0, 145.0),
+        };
 
         let mut cur_polys = m_len / R128_D;
         let mut stages = Vec::new();
         let mut st_idx = 0usize;
 
-        // Keep adding 2-tier Kestrel stages while doing so shrinks `cur_polys` and `cur_polys > 1024`.
-        while cur_polys > 1024 {
+        while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
-            let layout = KestrelStageLayout::choose(cur_polys, profile, ell_w);
+            // In Compact32 mode, pick per-stage minimal kappa_i for st_idx > 0 while maintaining full profile security!
+            let stage_profile = if requested_tail_mode == TailMode::Compact32 && st_idx > 0 {
+                let mut chosen = profile;
+                for cand in [
+                    KestrelProfile::Profile128,
+                    KestrelProfile::Profile160,
+                    KestrelProfile::Profile192,
+                ] {
+                    if cand.kappa() > profile.kappa() {
+                        continue;
+                    }
+                    let lay_c = KestrelStageLayout::choose(cur_polys, cand, ell_w);
+                    let ef = if lay_c.out_polys <= stop_polys {
+                        4u128 // Handoff directly to Compact32 Bin1Proj256 (3.35x extraction!)
+                    } else {
+                        KnProjection::extraction_factor_with_threshold(
+                            lay_c.active_polys * R128_D,
+                            kn2_threshold,
+                        )
+                    };
+                    let ext = 8u128 * 12 * ef * lay_c.beta_next;
+                    let (pq, cl) =
+                        core_svp_bits_generic(cand.kappa() * R128_D, (ext as f64).log2(), 64.0);
+                    if cl >= min_cl && pq >= min_pq {
+                        chosen = cand;
+                        break;
+                    }
+                }
+                chosen
+            } else {
+                profile
+            };
+            let stage_kappa = stage_profile.kappa();
+            let layout = KestrelStageLayout::choose(cur_polys, stage_profile, ell_w);
             if layout.out_polys >= cur_polys {
                 break;
             }
@@ -2007,7 +2120,7 @@ impl KestrelParams {
                 Arc::clone(&ntt),
                 seed,
                 0xA100_0000 + (st_idx as u64) * 3,
-                kappa,
+                stage_kappa,
                 layout.r_i,
                 a_max_leaf,
             );
@@ -2015,7 +2128,7 @@ impl KestrelParams {
                 Arc::clone(&ntt),
                 seed,
                 0xA100_0000 + (st_idx as u64) * 3 + 1,
-                kappa,
+                stage_kappa,
                 layout.t_block.size,
                 b_max_leaf,
             );
@@ -2025,7 +2138,7 @@ impl KestrelParams {
                     Arc::clone(&ntt),
                     seed,
                     0xA100_0000 + (st_idx as u64) * 3 + 2,
-                    kappa,
+                    stage_kappa,
                     tb.size,
                     bb_max_leaf,
                 )
@@ -2039,6 +2152,7 @@ impl KestrelParams {
             });
             st_idx += 1;
         }
+        let kappa = profile.kappa();
         // Always have at least 1 two-tier stage if `m_len >= 2^{14}`? Wait: for small `m_len` (e.g. `2^{16}` = 512p),
         // `cur_polys = 512 <= 1024`, so going straight to the 1-tier Tree-Ajtai tail works cleanly too!
         // For `m_len >= 2^{18}` (2048p+), `stages` has >= 1 stage (`2^{24}` has 3 stages, `2^{26}` has 4 stages!).
@@ -2090,6 +2204,33 @@ impl KestrelParams {
         let max_abs_est = (rms * 10.0).ceil().max(128.0) as u64;
         let leaf_bits = (64 - max_abs_est.leading_zeros()) + 1;
 
+        let tail_mode = if stages.is_empty() {
+            TailMode::Q64
+        } else {
+            requested_tail_mode
+        };
+
+        let compact_tail = if tail_mode == TailMode::Compact36 {
+            Some(CompactTailParams::setup(
+                seed,
+                cur_polys * R128_D,
+                profile,
+                init_rms,
+            ))
+        } else {
+            None
+        };
+        let compact32_tail = if tail_mode == TailMode::Compact32 {
+            Some(Compact32TailParams::setup(
+                seed,
+                cur_polys * R128_D,
+                profile,
+                init_rms,
+            ))
+        } else {
+            None
+        };
+
         let tail = KestrelTailParams {
             tree: tail_tree,
             arities,
@@ -2101,33 +2242,50 @@ impl KestrelParams {
 
         Self {
             profile,
+            tail_mode,
+            kn2_threshold,
             m_len,
             mu,
             ntt,
             stages,
             tail,
+            compact_tail,
+            compact32_tail,
             stage1_kn_beta,
         }
     }
 
-    /// Formally extracted MSIS norm bound `beta_ext = max(8*T*ext_fac*beta_i, 8*T*beta_leaf)` (`T = 12`).
+    /// Formally extracted MSIS norm bound over $q_{64}$ (`beta_ext = max(8*T*ext_fac*beta_i, ...)`).
     pub fn extracted_msis_norm(&self) -> u128 {
-        let mut mx = 8u128 * 12 * self.tail.leaf_beta;
-        for st in &self.stages {
-            let ext_fac = KnProjection::extraction_factor(st.layout.active_polys * R128_D);
+        let mut mx = if self.tail_mode == TailMode::Q64 {
+            8u128 * 12 * self.tail.leaf_beta
+        } else {
+            0u128
+        };
+        for (idx, st) in self.stages.iter().enumerate() {
+            let ext_fac = if self.tail_mode == TailMode::Compact32 && idx + 1 == self.stages.len() {
+                4u128
+            } else {
+                KnProjection::extraction_factor_with_threshold(
+                    st.layout.active_polys * R128_D,
+                    self.kn2_threshold,
+                )
+            };
             let v = 8u128 * 12 * ext_fac * st.layout.beta_next;
             if v > mx {
                 mx = v;
             }
         }
-        for &rb in &self.tail.round_betas {
-            let v = 40u128 * 12 * rb;
-            if v > mx {
-                mx = v;
+        if self.tail_mode == TailMode::Q64 {
+            for &rb in &self.tail.round_betas {
+                let v = 40u128 * 12 * rb;
+                if v > mx {
+                    mx = v;
+                }
             }
         }
         if let Some(b1) = self.stage1_kn_beta {
-            let ext_fac = KnProjection::extraction_factor(self.m_len);
+            let ext_fac = KnProjection::extraction_factor_with_threshold(self.m_len, self.kn2_threshold);
             let v = 2u128 * ext_fac * b1;
             if v > mx {
                 mx = v;
@@ -2136,23 +2294,55 @@ impl KestrelParams {
         mx
     }
 
-    /// Estimate exact BKZ Core-SVP `(pq_bits, classical_bits)` security from `extracted_msis_norm()`
-    /// using the Chen/ADPS root-Hermite factor model (`0.265*b` PQ, `0.292*b` classical).
+    /// Estimate exact BKZ Core-SVP `(pq_bits, classical_bits)` security across every outer $q_{64}$
+    /// stage (using each stage's own rank $\kappa_i$) and any compact small-modulus tail.
     pub fn core_svp_bits(&self) -> (f64, f64) {
-        let n_sis = (self.profile.kappa() * R128_D) as f64;
-        let log2_q = 64.0f64;
-        let log2_beta = (self.extracted_msis_norm() as f64).log2();
-        let target_log2_delta = (log2_beta * log2_beta) / (4.0 * n_sis * log2_q);
-        let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
-        for b in 50..=2000 {
-            let bf = b as f64;
-            let delta = ((std::f64::consts::PI * bf).powf(1.0 / bf) * bf / two_pi_e)
-                .powf(1.0 / (2.0 * (bf - 1.0)));
-            if delta.log2() <= target_log2_delta {
-                return (0.265 * bf, 0.292 * bf);
-            }
+        let mut min_pq = f64::INFINITY;
+        let mut min_cl = f64::INFINITY;
+        for (idx, st) in self.stages.iter().enumerate() {
+            let ef = if self.tail_mode == TailMode::Compact32 && idx + 1 == self.stages.len() {
+                4u128
+            } else {
+                KnProjection::extraction_factor_with_threshold(
+                    st.layout.active_polys * R128_D,
+                    self.kn2_threshold,
+                )
+            };
+            let ext = 8u128 * 12 * ef * st.layout.beta_next;
+            let (pq, cl) =
+                core_svp_bits_generic(st.layout.kappa * R128_D, (ext.max(2) as f64).log2(), 64.0);
+            min_pq = min_pq.min(pq);
+            min_cl = min_cl.min(cl);
         }
-        (530.0, 584.0)
+        if self.tail_mode == TailMode::Q64 {
+            let mut mx = 8u128 * 12 * self.tail.leaf_beta;
+            for &rb in &self.tail.round_betas {
+                mx = mx.max(40u128 * 12 * rb);
+            }
+            let (pq, cl) =
+                core_svp_bits_generic(self.profile.kappa() * R128_D, (mx.max(2) as f64).log2(), 64.0);
+            min_pq = min_pq.min(pq);
+            min_cl = min_cl.min(cl);
+        }
+        if let Some(b1) = self.stage1_kn_beta {
+            let ef = KnProjection::extraction_factor_with_threshold(self.m_len, self.kn2_threshold);
+            let ext = 2u128 * ef * b1;
+            let (pq, cl) =
+                core_svp_bits_generic(self.profile.kappa() * R128_D, (ext.max(2) as f64).log2(), 64.0);
+            min_pq = min_pq.min(pq);
+            min_cl = min_cl.min(cl);
+        }
+        if let Some(ct) = &self.compact_tail {
+            let (pq, cl) = ct.core_svp_bits();
+            min_pq = min_pq.min(pq);
+            min_cl = min_cl.min(cl);
+        }
+        if let Some(ct32) = &self.compact32_tail {
+            let (pq, cl) = ct32.core_svp_bits();
+            min_pq = min_pq.min(pq);
+            min_cl = min_cl.min(cl);
+        }
+        if min_pq.is_infinite() { (530.0, 584.0) } else { (min_pq, min_cl) }
     }
 
     /// Pick the smallest [`KestrelProfile`] ($\kappa \in \{4, 5, 6\}$) whose exact Core-SVP security
@@ -2244,10 +2434,14 @@ pub struct KestrelProof {
     pub stage1_sc: Option<SumcheckProofDeg2Q64>,
     /// Proofs for each 2-tier Kestrel stage.
     pub stages: Vec<KestrelStageProof>,
-    /// Proofs for each 4-way / 2-way fold round in the 1-tier Tree-Ajtai tail.
+    /// Proofs for each 4-way / 2-way fold round in the 1-tier Tree-Ajtai tail (`TailMode::Q64`).
     pub tail_rounds: Vec<KestrelTailRoundProof>,
-    /// Final leaf vector `W_leaf` (`leaf_polys * 128` signed integers).
+    /// Final leaf vector `W_leaf` (`TailMode::Q64`).
     pub leaf: Vec<i64>,
+    /// Compact 36-bit pure-$\KN(32, 32)$ tail proof (`TailMode::Compact36`).
+    pub compact_tail: Option<CompactTailProof>,
+    /// Compact 32-bit hybrid $\KN$/$\mathrm{Bin}_1$ tail proof (`TailMode::Compact32`).
+    pub compact32_tail: Option<Compact32TailProof>,
 }
 
 /// Detailed byte breakdown of a `KestrelProof`.
@@ -2268,6 +2462,54 @@ pub struct KestrelWireBreakdown {
 impl KestrelProof {
     pub fn wire_breakdown(&self, params: &KestrelParams) -> KestrelWireBreakdown {
         let mut b = KestrelWireBreakdown::default();
+        if let Some(ct) = &self.compact_tail {
+            if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
+                b.stage1_kn_bytes = golomb_rice_i64_bytes(y1) + sc1.wire_bytes();
+            }
+            for (idx, st_proof) in self.stages.iter().enumerate() {
+                if idx + 1 < self.stages.len() {
+                    b.stage_nodes_bytes += st_proof.u_next.wire_bytes();
+                    b.stage_kn_bytes += golomb_rice_i64_bytes(&st_proof.y_next);
+                }
+                b.stage_sc_bytes += st_proof.bridge_sc.wire_bytes();
+            }
+            let cbd = ct.wire_breakdown();
+            b.tail_nodes_bytes = cbd.u_init_bytes + cbd.stage_nodes_bytes + cbd.leaf_nodes_bytes;
+            b.tail_z_bytes = cbd.leaf_zs_bytes;
+            b.tail_kn_bytes = cbd.y0_bytes + cbd.stage_kn_bytes;
+            b.tail_sc_bytes = cbd.limb_bridge_bytes + cbd.stage_sc_bytes;
+            b.leaf_bytes = cbd.leaf_vec_bytes;
+            b.total_opening_bytes = b.stage1_kn_bytes
+                + b.stage_nodes_bytes
+                + b.stage_kn_bytes
+                + b.stage_sc_bytes
+                + cbd.total_bytes;
+            return b;
+        }
+        if let Some(ct32) = &self.compact32_tail {
+            if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
+                b.stage1_kn_bytes = golomb_rice_i64_bytes(y1) + sc1.wire_bytes();
+            }
+            for (idx, st_proof) in self.stages.iter().enumerate() {
+                if idx + 1 < self.stages.len() {
+                    b.stage_nodes_bytes += st_proof.u_next.wire_bytes();
+                    b.stage_kn_bytes += golomb_rice_i64_bytes(&st_proof.y_next);
+                }
+                b.stage_sc_bytes += st_proof.bridge_sc.wire_bytes();
+            }
+            let cbd = ct32.wire_breakdown();
+            b.tail_nodes_bytes = cbd.u_init_bytes + cbd.stage_nodes_bytes + cbd.leaf_nodes_bytes;
+            b.tail_z_bytes = cbd.leaf_zs_bytes;
+            b.tail_kn_bytes = cbd.y0_bytes + cbd.stage_kn_bytes;
+            b.tail_sc_bytes = cbd.limb_bridge_bytes + cbd.stage_sc_bytes;
+            b.leaf_bytes = cbd.leaf_vec_bytes;
+            b.total_opening_bytes = b.stage1_kn_bytes
+                + b.stage_nodes_bytes
+                + b.stage_kn_bytes
+                + b.stage_sc_bytes
+                + cbd.total_bytes;
+            return b;
+        }
         if let (Some(_y1), Some(sc1), Some(beta1)) = (&self.stage1_y, &self.stage1_sc, params.stage1_kn_beta) {
             let cfac = KnProjection::completeness_factor(params.m_len);
             b.stage1_kn_bytes = kn_y_wire_bytes(cfac * beta1) + sc1.wire_bytes();
@@ -3720,6 +3962,9 @@ fn open_inner_impl(
     let mut cur_t_hat_b = state.stage0_t_hat_b.clone();
     let mut stage_proofs = Vec::with_capacity(params.stages.len());
 
+    let mut stage0_ct_pre: Option<(CompactPreCommit, Kn32x32)> = None;
+    let mut stage0_ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)> = None;
+
     if let Some(st0) = params.stages.first() {
         let lay = &st0.layout;
         let log_r = lay.r_i.trailing_zeros() as usize;
@@ -3753,45 +3998,77 @@ fn open_inner_impl(
         }
         w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
 
-        let (u_next, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
-            commit_2tier_stage(&params.stages[1], &w_next)
+        let is_compact_last = params.stages.len() == 1
+            && (params.compact_tail.is_some() || params.compact32_tail.is_some());
+        let (u_next, next_t_hat_a, next_t_hat_b, y_next, l_vec) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_b_right = if split_right_root.is_some() {
+                Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            } else {
+                None
+            };
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+            let l_vec = build_bridge_linear_vec_core(
+                st0,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                alpha_b_right.as_deref(),
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), l_vec)
         } else {
-            (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            let (u_next, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
+                commit_2tier_stage(&params.stages[1], &w_next)
+            } else {
+                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            };
+            u_next.absorb_into(b"u_next", &mut tr);
+
+            let kn_next = KnProjection::sample_with_threshold(
+                &mut tr,
+                b"kn_pi",
+                lay.active_polys * R128_D,
+                lay.out_polys * R128_D,
+                params.kn2_threshold,
+            );
+            let y_next = kn_next.apply_i64(&w_next);
+            absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_b_right = if split_right_root.is_some() {
+                Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            } else {
+                None
+            };
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+            let l_vec = build_bridge_linear_vec(
+                st0,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                alpha_b_right.as_deref(),
+                &alpha_a,
+                &alpha_z,
+                &kn_next,
+                &eta_next,
+                gamma,
+            );
+            (u_next, next_t_hat_a, next_t_hat_b, y_next, l_vec)
         };
-        u_next.absorb_into(b"u_next", &mut tr);
-
-        let kn_next = KnProjection::sample(
-            &mut tr,
-            b"kn_pi",
-            lay.active_polys * R128_D,
-            lay.out_polys * R128_D,
-        );
-        let y_next = kn_next.apply_i64(&w_next);
-        absorb_kn_y(b"kn_y", &y_next, &mut tr);
-
-        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
-        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
-        } else {
-            None
-        };
-        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
-        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
-        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
-
-        let l_vec = build_bridge_linear_vec(
-            st0,
-            &cs,
-            &cur_r,
-            &alpha_b,
-            alpha_b_right.as_deref(),
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            gamma,
-        );
         let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
 
         cur_r = r_next;
@@ -3825,6 +4102,8 @@ fn open_inner_impl(
         stage1_y,
         stage1_sc,
         stage_proofs,
+        stage0_ct_pre,
+        stage0_ct32_pre,
         tr,
     )
 }
@@ -3841,6 +4120,8 @@ fn open_remaining_stages_and_tail(
     stage1_y: Option<Vec<i64>>,
     stage1_sc: Option<SumcheckProofDeg2Q64>,
     mut stage_proofs: Vec<KestrelStageProof>,
+    mut ct_pre: Option<(CompactPreCommit, Kn32x32)>,
+    mut ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)>,
     mut tr: Transcript,
 ) -> KestrelProof {
     for (offset, st) in params.stages.iter().skip(start_stage).enumerate() {
@@ -3867,40 +4148,67 @@ fn open_remaining_stages_and_tail(
         }
         w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
 
-        let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
-            commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+        let is_compact_last = st_idx + 1 == params.stages.len()
+            && (params.compact_tail.is_some() || params.compact32_tail.is_some());
+        let (u_next, next_t_hat_a, next_t_hat_b, y_next, l_vec) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+            let l_vec = build_bridge_linear_vec_core(
+                st,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                None,
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), l_vec)
         } else {
-            (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
+                commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+            } else {
+                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            };
+            u_next.absorb_into(b"u_next", &mut tr);
+
+            let kn_next = KnProjection::sample_with_threshold(
+                &mut tr,
+                b"kn_pi",
+                lay.active_polys * R128_D,
+                lay.out_polys * R128_D,
+                params.kn2_threshold,
+            );
+            let y_next = kn_next.apply_i64(&w_next);
+            absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+            let l_vec = build_bridge_linear_vec(
+                st,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                None,
+                &alpha_a,
+                &alpha_z,
+                &kn_next,
+                &eta_next,
+                gamma,
+            );
+            (u_next, next_t_hat_a, next_t_hat_b, y_next, l_vec)
         };
-        u_next.absorb_into(b"u_next", &mut tr);
-
-        let kn_next = KnProjection::sample(
-            &mut tr,
-            b"kn_pi",
-            lay.active_polys * R128_D,
-            lay.out_polys * R128_D,
-        );
-        let y_next = kn_next.apply_i64(&w_next);
-        absorb_kn_y(b"kn_y", &y_next, &mut tr);
-
-        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
-        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
-        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
-        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
-
-        let l_vec = build_bridge_linear_vec(
-            st,
-            &cs,
-            &cur_r,
-            &alpha_b,
-            None,
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            gamma,
-        );
         let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
 
         cur_r = r_next;
@@ -3914,6 +4222,38 @@ fn open_remaining_stages_and_tail(
             y_next,
             bridge_sc,
         });
+    }
+
+    // Compact36 Pure-KN(32, 32) Tail path
+    if let Some(ct_p) = &params.compact_tail {
+        let (pre, kn_0) = ct_pre.expect("compact_tail precommit missing");
+        let _ = cur_claim;
+        let ct_proof = prove_compact_tail(ct_p, pre, &kn_0, &cur_w, &cur_r, &mut tr);
+        return KestrelProof {
+            stage1_y,
+            stage1_sc,
+            stages: stage_proofs,
+            tail_rounds: Vec::new(),
+            leaf: Vec::new(),
+            compact_tail: Some(ct_proof),
+            compact32_tail: None,
+        };
+    }
+
+    // Compact32 Hybrid KN/Bin1 32-bit Tail path
+    if let Some(ct32_p) = &params.compact32_tail {
+        let (pre, bin1_0) = ct32_pre.expect("compact32_tail precommit missing");
+        let _ = cur_claim;
+        let ct32_proof = prove_compact32_tail(ct32_p, pre, &bin1_0, &cur_w, &cur_r, &mut tr);
+        return KestrelProof {
+            stage1_y,
+            stage1_sc,
+            stages: stage_proofs,
+            tail_rounds: Vec::new(),
+            leaf: Vec::new(),
+            compact_tail: None,
+            compact32_tail: Some(ct32_proof),
+        };
     }
 
     // 1-tier Tree-Ajtai KN-reset Tail (`cur_w -> leaf`)
@@ -4002,6 +4342,8 @@ fn open_remaining_stages_and_tail(
         stages: stage_proofs,
         tail_rounds,
         leaf: tail_w,
+        compact_tail: None,
+        compact32_tail: None,
     }
 }
 
@@ -4063,8 +4405,25 @@ fn verify_inner_impl(
     if proof.stages.len() != params.stages.len() {
         return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage proof count mismatch"));
     }
-    if proof.tail_rounds.len() != params.tail.arities.len() {
-        return Err(VerifyError::CommitmentMismatch("kestrel_reset: tail round count mismatch"));
+    if params.tail_mode == TailMode::Q64 {
+        if proof.tail_rounds.len() != params.tail.arities.len()
+            || proof.compact_tail.is_some()
+            || proof.compact32_tail.is_some()
+        {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: tail round count mismatch"));
+        }
+    } else if params.tail_mode == TailMode::Compact36 {
+        if !proof.tail_rounds.is_empty()
+            || proof.compact_tail.is_none()
+            || proof.compact32_tail.is_some()
+        {
+            return Err(VerifyError::CommitmentMismatch("kestrel_reset: compact tail presence mismatch"));
+        }
+    } else if !proof.tail_rounds.is_empty()
+        || proof.compact_tail.is_some()
+        || proof.compact32_tail.is_none()
+    {
+        return Err(VerifyError::CommitmentMismatch("kestrel_reset: compact32 tail presence mismatch"));
     }
 
     let mut tr = Transcript::new(b"kestrel_reset_q64_v1");
@@ -4120,71 +4479,134 @@ fn verify_inner_impl(
     }
 
     // Verify Stage 0 (if present), then hand off to shared remaining stages + tail verifier
+    let mut stage0_ct_kn0: Option<Kn32x32> = None;
+    let mut stage0_ct32_b0: Option<Bin1Proj256> = None;
     if let Some((st0, st0_proof)) = params.stages.first().zip(proof.stages.first()) {
         let lay = &st0.layout;
-        if st0_proof.u_next.kappa() != lay.kappa {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
-        }
-        if st0_proof.y_next.len() != KN_OUT {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage y_next length mismatch"));
-        }
+        let is_compact_last = params.stages.len() == 1
+            && (params.compact_tail.is_some() || params.compact32_tail.is_some());
         let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
-        st0_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-        let kn_next = KnProjection::sample(
-            &mut tr,
-            b"kn_pi",
-            lay.active_polys * R128_D,
-            lay.out_polys * R128_D,
-        );
-        absorb_kn_y(b"kn_y", &st0_proof.y_next, &mut tr);
+        let (r_next, final_a, final_b, expected_b) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                let ct_proof = proof
+                    .compact_tail
+                    .as_ref()
+                    .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
+                stage0_ct_kn0 = Some(verify_precommit_compact_tail(ct_p, ct_proof, &mut tr)?);
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                let ct32_proof = proof
+                    .compact32_tail
+                    .as_ref()
+                    .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
+                stage0_ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_b_right = if split_right_root.is_some() {
+                Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            } else {
+                None
+            };
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
 
-        let cfac = KnProjection::completeness_factor(lay.active_polys * R128_D);
-        let max_l2 = cfac * lay.beta_next;
-        if l2_norm_sq_i64(&st0_proof.y_next) > max_l2.saturating_mul(max_l2) {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage KN projection norm bound exceeded"));
-        }
+            let g3 = gamma.mul(gamma).mul(gamma);
+            let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
+            if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
+                b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
+            }
+            let rhs = b_rhs.add(g3.mul(cur_claim));
 
-        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
-        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
+            let (r_next, final_a, final_b) =
+                verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
+                    .map_err(VerifyError::SumcheckFailed)?;
+            let expected_b = eval_bridge_linear_at_core(
+                st0,
+                &cs,
+                &cur_r,
+                &r_next,
+                &alpha_b,
+                alpha_b_right.as_deref(),
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (r_next, final_a, final_b, expected_b)
         } else {
-            None
+            let expected_next_kappa = if params.stages.len() > 1 {
+                params.stages[1].layout.kappa
+            } else {
+                params.profile.kappa()
+            };
+            if st0_proof.u_next.kappa() != expected_next_kappa {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
+            }
+            if st0_proof.y_next.len() != KN_OUT {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage y_next length mismatch"));
+            }
+            st0_proof.u_next.absorb_into(b"u_next", &mut tr);
+
+            let kn_next = KnProjection::sample_with_threshold(
+                &mut tr,
+                b"kn_pi",
+                lay.active_polys * R128_D,
+                lay.out_polys * R128_D,
+                params.kn2_threshold,
+            );
+            absorb_kn_y(b"kn_y", &st0_proof.y_next, &mut tr);
+
+            let cfac = KnProjection::completeness_factor_with_threshold(
+                lay.active_polys * R128_D,
+                params.kn2_threshold,
+            );
+            let max_l2 = cfac * lay.beta_next;
+            if l2_norm_sq_i64(&st0_proof.y_next) > max_l2.saturating_mul(max_l2) {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage KN projection norm bound exceeded"));
+            }
+
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_b_right = if split_right_root.is_some() {
+                Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            } else {
+                None
+            };
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+            let g2 = gamma.mul(gamma);
+            let g3 = g2.mul(gamma);
+            let g4 = g3.mul(gamma);
+            let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
+            if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
+                b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
+            }
+            let rhs = b_rhs
+                .add(g3.mul(cur_claim))
+                .add(g4.mul(dot_eta_y(&eta_next, &st0_proof.y_next)));
+
+            let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
+            let (r_next, final_a, final_b) =
+                verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
+                    .map_err(VerifyError::SumcheckFailed)?;
+            let expected_b = eval_bridge_linear_at(
+                st0,
+                &cs,
+                &cur_r,
+                &r_next,
+                &alpha_b,
+                alpha_b_right.as_deref(),
+                &alpha_a,
+                &alpha_z,
+                &kn_next,
+                &eta_next,
+                gamma,
+            );
+            (r_next, final_a, final_b, expected_b)
         };
-        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
-        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
-        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
-
-        let g2 = gamma.mul(gamma);
-        let g3 = g2.mul(gamma);
-        let g4 = g3.mul(gamma);
-        let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
-        if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
-            b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
-        }
-        let rhs = b_rhs
-            .add(g3.mul(cur_claim))
-            .add(g4.mul(dot_eta_y(&eta_next, &st0_proof.y_next)));
-
-        let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
-        let (r_next, final_a, final_b) =
-            verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
-                .map_err(VerifyError::SumcheckFailed)?;
-
-        let expected_b = eval_bridge_linear_at(
-            st0,
-            &cs,
-            &cur_r,
-            &r_next,
-            &alpha_b,
-            alpha_b_right.as_deref(),
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            gamma,
-        );
         if final_b != expected_b {
             return Err(VerifyError::CommitmentMismatch("kestrel_reset: bridge sumcheck final_b mismatch"));
         }
@@ -4194,9 +4616,20 @@ fn verify_inner_impl(
         cur_claim = final_a;
     }
 
-    verify_remaining_stages_and_tail(params, 1, cur_u, cur_r, cur_claim, proof, tr)
+    verify_remaining_stages_and_tail(
+        params,
+        1,
+        cur_u,
+        cur_r,
+        cur_claim,
+        proof,
+        stage0_ct_kn0,
+        stage0_ct32_b0,
+        tr,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_remaining_stages_and_tail(
     params: &KestrelParams,
     start_stage: usize,
@@ -4204,65 +4637,127 @@ fn verify_remaining_stages_and_tail(
     mut cur_r: Vec<Q64Ext>,
     mut cur_claim: Q64Ext,
     proof: &KestrelProof,
+    mut ct_kn0: Option<Kn32x32>,
+    mut ct32_b0: Option<Bin1Proj256>,
     mut tr: Transcript,
 ) -> Result<(), VerifyError> {
-    for (st, st_proof) in params.stages.iter().zip(proof.stages.iter()).skip(start_stage) {
+    for (offset, (st, st_proof)) in params
+        .stages
+        .iter()
+        .zip(proof.stages.iter())
+        .skip(start_stage)
+        .enumerate()
+    {
+        let st_idx = start_stage + offset;
         let lay = &st.layout;
-        if st_proof.u_next.kappa() != lay.kappa {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
-        }
-        if st_proof.y_next.len() != KN_OUT {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage y_next length mismatch"));
-        }
+        let is_compact_last = st_idx + 1 == params.stages.len()
+            && (params.compact_tail.is_some() || params.compact32_tail.is_some());
         let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
-        st_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-        let kn_next = KnProjection::sample(
-            &mut tr,
-            b"kn_pi",
-            lay.active_polys * R128_D,
-            lay.out_polys * R128_D,
-        );
-        absorb_kn_y(b"kn_y", &st_proof.y_next, &mut tr);
+        let (r_next, final_a, final_b, expected_b) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                let ct_proof = proof
+                    .compact_tail
+                    .as_ref()
+                    .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
+                ct_kn0 = Some(verify_precommit_compact_tail(ct_p, ct_proof, &mut tr)?);
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                let ct32_proof = proof
+                    .compact32_tail
+                    .as_ref()
+                    .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
+                ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
 
-        let cfac = KnProjection::completeness_factor(lay.active_polys * R128_D);
-        let max_l2 = cfac * lay.beta_next;
-        if l2_norm_sq_i64(&st_proof.y_next) > max_l2.saturating_mul(max_l2) {
-            return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage KN projection norm bound exceeded"));
-        }
+            let g3 = gamma.mul(gamma).mul(gamma);
+            let rhs = cur_u.dot_q64_ext(&alpha_b).add(g3.mul(cur_claim));
 
-        let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
-        let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
-        let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
-        let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+            let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
+            let (r_next, final_a, final_b) =
+                verify_deg2_q64(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"bridge_sc")
+                    .map_err(VerifyError::SumcheckFailed)?;
+            let expected_b = eval_bridge_linear_at_core(
+                st,
+                &cs,
+                &cur_r,
+                &r_next,
+                &alpha_b,
+                None,
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (r_next, final_a, final_b, expected_b)
+        } else {
+            let expected_next_kappa = if st_idx + 1 < params.stages.len() {
+                params.stages[st_idx + 1].layout.kappa
+            } else {
+                params.profile.kappa()
+            };
+            if st_proof.u_next.kappa() != expected_next_kappa {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage u_next rank mismatch"));
+            }
+            if st_proof.y_next.len() != KN_OUT {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage y_next length mismatch"));
+            }
+            st_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-        let g2 = gamma.mul(gamma);
-        let g3 = g2.mul(gamma);
-        let g4 = g3.mul(gamma);
-        let rhs = cur_u
-            .dot_q64_ext(&alpha_b)
-            .add(g3.mul(cur_claim))
-            .add(g4.mul(dot_eta_y(&eta_next, &st_proof.y_next)));
+            let kn_next = KnProjection::sample_with_threshold(
+                &mut tr,
+                b"kn_pi",
+                lay.active_polys * R128_D,
+                lay.out_polys * R128_D,
+                params.kn2_threshold,
+            );
+            absorb_kn_y(b"kn_y", &st_proof.y_next, &mut tr);
 
-        let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
-        let (r_next, final_a, final_b) =
-            verify_deg2_q64(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"bridge_sc")
-                .map_err(VerifyError::SumcheckFailed)?;
+            let cfac = KnProjection::completeness_factor_with_threshold(
+                lay.active_polys * R128_D,
+                params.kn2_threshold,
+            );
+            let max_l2 = cfac * lay.beta_next;
+            if l2_norm_sq_i64(&st_proof.y_next) > max_l2.saturating_mul(max_l2) {
+                return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage KN projection norm bound exceeded"));
+            }
 
-        let expected_b = eval_bridge_linear_at(
-            st,
-            &cs,
-            &cur_r,
-            &r_next,
-            &alpha_b,
-            None,
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            gamma,
-        );
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+            let g2 = gamma.mul(gamma);
+            let g3 = g2.mul(gamma);
+            let g4 = g3.mul(gamma);
+            let rhs = cur_u
+                .dot_q64_ext(&alpha_b)
+                .add(g3.mul(cur_claim))
+                .add(g4.mul(dot_eta_y(&eta_next, &st_proof.y_next)));
+
+            let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
+            let (r_next, final_a, final_b) =
+                verify_deg2_q64(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"bridge_sc")
+                    .map_err(VerifyError::SumcheckFailed)?;
+
+            let expected_b = eval_bridge_linear_at(
+                st,
+                &cs,
+                &cur_r,
+                &r_next,
+                &alpha_b,
+                None,
+                &alpha_a,
+                &alpha_z,
+                &kn_next,
+                &eta_next,
+                gamma,
+            );
+            (r_next, final_a, final_b, expected_b)
+        };
         if final_b != expected_b {
             return Err(VerifyError::CommitmentMismatch("kestrel_reset: bridge sumcheck final_b mismatch"));
         }
@@ -4270,6 +4765,24 @@ fn verify_remaining_stages_and_tail(
         cur_u = st_proof.u_next.clone();
         cur_r = r_next;
         cur_claim = final_a;
+    }
+
+    if let Some(ct_p) = &params.compact_tail {
+        let ct_proof = proof
+            .compact_tail
+            .as_ref()
+            .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
+        let kn_0 = ct_kn0.ok_or(VerifyError::InvalidDimension("missing compact tail kn0"))?;
+        return verify_compact_tail(ct_p, &kn_0, &cur_r, cur_claim, ct_proof, &mut tr);
+    }
+
+    if let Some(ct32_p) = &params.compact32_tail {
+        let ct32_proof = proof
+            .compact32_tail
+            .as_ref()
+            .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
+        let b0 = ct32_b0.ok_or(VerifyError::InvalidDimension("missing compact32 tail bin1_0"))?;
+        return verify_compact32_tail(ct32_p, &b0, &cur_r, cur_claim, ct32_proof, &mut tr);
     }
 
     // Verify 1-tier Tree-Ajtai KN-reset Tail
@@ -4718,6 +5231,8 @@ pub fn open_fused_one_hot_with_seed_inner(
         None,
         None,
         stage_proofs,
+        None,
+        None,
         tr,
     )
 }
@@ -4956,6 +5471,8 @@ pub fn verify_fused_with_seed_inner(
         r_next,
         final_a,
         proof,
+        None,
+        None,
         tr,
     )
 }

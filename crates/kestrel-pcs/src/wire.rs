@@ -9,9 +9,11 @@ use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64, Q64_P, R128_D};
 use talon_math::kn::flat::KN_OUT;
 use talon_math::wire::{ByteReader, ByteWriter};
 
+use crate::compact32_tail::Compact32TailProof;
+use crate::compact_tail::CompactTailProof;
 use crate::engine::{
     KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailRoundProof, Q64SisNode,
+    KestrelTailRoundProof, Q64SisNode, TailMode,
 };
 use crate::error::VerifyError;
 
@@ -111,13 +113,41 @@ impl KestrelCommitment {
 impl KestrelProof {
     /// Write canonical proof body (without outer magic/version header, for embedding in composed proofs).
     pub fn write_body(&self, w: &mut ByteWriter) {
+        let is_compact = self.compact_tail.is_some() || self.compact32_tail.is_some();
         match (&self.stage1_y, &self.stage1_sc) {
             (Some(y1), Some(sc1)) => {
                 w.write_u8(1);
-                w.write_packed_i64_fixed(y1);
+                if is_compact {
+                    w.write_golomb_rice_i64_fixed(y1);
+                } else {
+                    w.write_packed_i64_fixed(y1);
+                }
                 sc1.write_to(w);
             }
             _ => w.write_u8(0),
+        }
+
+        if let Some(ct) = &self.compact_tail {
+            for (idx, st) in self.stages.iter().enumerate() {
+                if idx + 1 < self.stages.len() {
+                    st.u_next.write_to(w);
+                    w.write_golomb_rice_i64_fixed(&st.y_next);
+                }
+                st.bridge_sc.write_to(w);
+            }
+            ct.write_to(w);
+            return;
+        }
+        if let Some(ct32) = &self.compact32_tail {
+            for (idx, st) in self.stages.iter().enumerate() {
+                if idx + 1 < self.stages.len() {
+                    st.u_next.write_to(w);
+                    w.write_golomb_rice_i64_fixed(&st.y_next);
+                }
+                st.bridge_sc.write_to(w);
+            }
+            ct32.write_to(w);
+            return;
         }
 
         for st in &self.stages {
@@ -151,17 +181,83 @@ impl KestrelProof {
     /// Read canonical proof body against `params`.
     pub fn read_body(r: &mut ByteReader<'_>, params: &KestrelParams) -> Result<Self, VerifyError> {
         let kappa = params.profile.kappa();
+        let is_compact = params.tail_mode != TailMode::Q64;
         let has_s1 = r.read_u8()?;
         let (stage1_y, stage1_sc) = match (has_s1, params.stage1_kn_beta.is_some()) {
             (0, false) => (None, None),
             (1, true) => {
-                let y = r.read_packed_i64_fixed(KN_OUT)?;
+                let y = if is_compact {
+                    r.read_golomb_rice_i64_fixed(KN_OUT)?
+                } else {
+                    r.read_packed_i64_fixed(KN_OUT)?
+                };
                 let sc = SumcheckProofDeg2Q64::read_from(r, params.mu)?;
                 (Some(y), Some(sc))
             }
             (0 | 1, _) => return Err(VerifyError::InvalidDimension("stage1_kn presence mismatch")),
             (tag, _) => return Err(WireError::InvalidTag(tag).into()),
         };
+
+        if let Some(ct_p) = &params.compact_tail {
+            let mut stages = Vec::with_capacity(params.stages.len());
+            for (idx, st_p) in params.stages.iter().enumerate() {
+                let (u_next, y_next) = if idx + 1 < params.stages.len() {
+                    let next_k = params.stages[idx + 1].layout.kappa;
+                    let u = Q64SisNode::read_from(r, next_k)?;
+                    let y = r.read_golomb_rice_i64_fixed(KN_OUT)?;
+                    (u, y)
+                } else {
+                    (Q64SisNode::zero(0), Vec::new())
+                };
+                let expected_rounds = (st_p.layout.out_polys * R128_D).trailing_zeros() as usize;
+                let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
+                stages.push(KestrelStageProof {
+                    u_next,
+                    y_next,
+                    bridge_sc,
+                });
+            }
+            let ct_proof = CompactTailProof::read_from(r, ct_p)?;
+            return Ok(Self {
+                stage1_y,
+                stage1_sc,
+                stages,
+                tail_rounds: Vec::new(),
+                leaf: Vec::new(),
+                compact_tail: Some(ct_proof),
+                compact32_tail: None,
+            });
+        }
+        if let Some(ct32_p) = &params.compact32_tail {
+            let mut stages = Vec::with_capacity(params.stages.len());
+            for (idx, st_p) in params.stages.iter().enumerate() {
+                let (u_next, y_next) = if idx + 1 < params.stages.len() {
+                    let next_k = params.stages[idx + 1].layout.kappa;
+                    let u = Q64SisNode::read_from(r, next_k)?;
+                    let y = r.read_golomb_rice_i64_fixed(KN_OUT)?;
+                    (u, y)
+                } else {
+                    (Q64SisNode::zero(0), Vec::new())
+                };
+                let expected_rounds = (st_p.layout.out_polys * R128_D).trailing_zeros() as usize;
+                let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
+                stages.push(KestrelStageProof {
+                    u_next,
+                    y_next,
+                    bridge_sc,
+                });
+            }
+            let ct32_proof = Compact32TailProof::read_from(r, ct32_p)?;
+            return Ok(Self {
+                stage1_y,
+                stage1_sc,
+                stages,
+                tail_rounds: Vec::new(),
+                leaf: Vec::new(),
+                compact_tail: None,
+                compact32_tail: Some(ct32_proof),
+            });
+        }
 
         let mut stages = Vec::with_capacity(params.stages.len());
         for st_p in &params.stages {
@@ -222,6 +318,8 @@ impl KestrelProof {
             stages,
             tail_rounds,
             leaf,
+            compact_tail: None,
+            compact32_tail: None,
         })
     }
 
@@ -308,5 +406,82 @@ mod tests {
         let mut with_extra = bytes.clone();
         with_extra.push(0);
         assert!(KestrelProof::from_bytes(&with_extra, &params).is_err());
+    }
+
+    #[test]
+    fn test_kestrel_compact36_e2e_wire_and_tamper() {
+        let seed = [0xC3u8; 32];
+        // M = 2^18 (1 outer stage -> Compact36 tail) AND M = 2^20 (2 outer stages -> Compact36 tail)
+        for &mu in &[18usize, 20usize] {
+            let m_len = 1usize << mu;
+            let p_q64 = KestrelParams::setup(&seed, m_len, KestrelProfile::Profile160, 2, None);
+            let p_c36 = KestrelParams::setup_compact(&seed, m_len, KestrelProfile::Profile160, 2, None);
+
+            let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
+            let w: Vec<i64> = (0..m_len)
+                .map(|_| ((prng.next_u64() % 256) as i64) - 128)
+                .collect();
+            let r: Vec<Q64Ext> = (0..mu)
+                .map(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+                .collect();
+            let eq = build_eq_table_q64_lsb(&r);
+            let mut claim = Q64Ext::ZERO;
+            for i in 0..m_len {
+                claim = claim.add(eq[i].scale_i64(w[i]));
+            }
+
+            let cfg = ProverConfig::auto();
+            let st_q64 = commit(&p_q64, &w, &cfg);
+            let st_c36 = commit(&p_c36, &w, &cfg);
+            // Outer commitment must be IDENTICAL (0% commit change)!
+            assert_eq!(st_q64.commitment, st_c36.commitment);
+
+            let pr_q64 = open(&p_q64, &st_q64, &w, &r, claim, &cfg);
+            let pr_c36 = open(&p_c36, &st_c36, &w, &r, claim, &cfg);
+
+            let b_q64 = pr_q64.to_bytes();
+            let b_c36 = pr_c36.to_bytes();
+            let dec_c36 = KestrelProof::from_bytes(&b_c36, &p_c36).unwrap();
+            verify(&p_c36, &st_c36.commitment, &r, claim, &dec_c36, &cfg).unwrap();
+
+            let (pq, cl) = p_c36.core_svp_bits();
+            eprintln!(
+                "M=2^{mu} (P160): Q64={:.2} KiB vs Compact36={:.2} KiB (Core-SVP {:.1}b cl / {:.1}b PQ)",
+                b_q64.len() as f64 / 1024.0,
+                b_c36.len() as f64 / 1024.0,
+                cl,
+                pq
+            );
+            assert!(b_c36.len() < b_q64.len());
+
+            // Tampered claim must fail cleanly
+            assert!(verify(&p_c36, &st_c36.commitment, &r, claim.add(Q64Ext::ONE), &dec_c36, &cfg).is_err());
+            // Truncated wire must fail cleanly
+            assert!(KestrelProof::from_bytes(&b_c36[..b_c36.len() - 1], &p_c36).is_err());
+
+            // Also verify Compact32 end-to-end (for M >= 2^20 where stages is non-empty at stop<=2048!)
+            if mu >= 20 {
+                let p_c32 = KestrelParams::setup_compact32(&seed, m_len, KestrelProfile::Profile160, 2, None);
+                let st_c32 = commit(&p_c32, &w, &cfg);
+                assert_eq!(st_q64.commitment, st_c32.commitment);
+                let pr_c32 = open(&p_c32, &st_c32, &w, &r, claim, &cfg);
+                let b_c32 = pr_c32.to_bytes();
+                let dec_c32 = KestrelProof::from_bytes(&b_c32, &p_c32).unwrap();
+                verify(&p_c32, &st_c32.commitment, &r, claim, &dec_c32, &cfg).unwrap();
+                let (pq32, cl32) = p_c32.core_svp_bits();
+                eprintln!(
+                    "M=2^{mu} (P160): Compact32={:.2} KiB (Core-SVP {:.1}b cl / {:.1}b PQ)",
+                    b_c32.len() as f64 / 1024.0,
+                    cl32,
+                    pq32
+                );
+                assert!(b_c32.len() < b_c36.len());
+                assert!(verify(&p_c32, &st_c32.commitment, &r, claim.add(Q64Ext::ONE), &dec_c32, &cfg).is_err());
+                assert!(KestrelProof::from_bytes(&b_c32[..b_c32.len() - 1], &p_c32).is_err());
+            }
+        }
     }
 }
