@@ -813,6 +813,7 @@ pub struct PartialNtt64Q32 {
     z1_inv: [u32; 2],
     z2_inv: [u32; 4],
     inv8: u32,
+    w1_inv: u32,
 }
 
 impl Default for PartialNtt64Q32 {
@@ -882,6 +883,7 @@ impl PartialNtt64Q32 {
                 q32_inv(z2[3]),
             ],
             inv8: q32_inv(8),
+            w1_inv: q32_inv(w1),
         }
     }
 
@@ -959,6 +961,67 @@ impl PartialNtt64Q32 {
         self.inverse(&mut out);
         out
     }
+
+    /// Exact $\K_0$-slot constant-term lift: maps a base-field linear functional `a` in $\F_{q_{32}}^{64}$
+    /// to 8 elements `L[0..8]` in $\K_0^8$ such that for EVERY `w` in $R_{64}$ with `W = r64_to_k0_slots(w)`,
+    /// `(sum_{s=0}^7 L[s] * W[s]).c[0] == sum_{k=0}^{63} a[k] * w[k] (mod Q32_P)`!
+    ///
+    /// This shrinks each base-field lift proof from `63` non-constant `u32`s (`252 B` in $R_{64}$) down to
+    /// `7` non-constant `u32`s (`28 B` in $\K_0$ — a **9×** wire reduction with identical 128-bit soundness!).
+    #[inline]
+    pub fn r64_base_to_k0_lift_slots(&self, a: &[u32; R64_D]) -> [Q32Ext8; R64_SLOTS] {
+        // 1. Apply (forward^{-1})^T to `a`
+        let inv8 = self.inv8;
+        let mut b = [0u32; R64_D];
+        for i in 0..R64_D {
+            b[i] = q32_mul(a[i], inv8);
+        }
+        let z0i = self.z0_inv;
+        for i in 0..32 {
+            let u = b[i];
+            let t = q32_mul(b[i + 32], z0i);
+            b[i] = q32_add(u, t);
+            b[i + 32] = q32_sub(u, t);
+        }
+        for blk in 0..2 {
+            let base = blk * 32;
+            let zi = self.z1_inv[blk];
+            for i in 0..16 {
+                let u = b[base + i];
+                let t = q32_mul(b[base + i + 16], zi);
+                b[base + i] = q32_add(u, t);
+                b[base + i + 16] = q32_sub(u, t);
+            }
+        }
+        for blk in 0..4 {
+            let base = blk * 16;
+            let zi = self.z2_inv[blk];
+            for i in 0..8 {
+                let u = b[base + i];
+                let t = q32_mul(b[base + i + 8], zi);
+                b[base + i] = q32_add(u, t);
+                b[base + i + 8] = q32_sub(u, t);
+            }
+        }
+        // 2. Apply (slot_twist^{-1})^T then K_0-adjoint on each of the 8 slots
+        let w1_inv = self.w1_inv;
+        let mut out = [Q32Ext8::ZERO; R64_SLOTS];
+        for s in 0..R64_SLOTS {
+            let off = s * R64_SLOT_DEG;
+            let mut cs = [0u32; R64_SLOT_DEG];
+            for j in 0..R64_SLOT_DEG {
+                let deg = self.slot_twist_idx[s][j];
+                cs[deg] = q32_mul(b[off + j], self.slot_untwist_mul[s][deg]);
+            }
+            let mut adj = [0u32; R64_SLOT_DEG];
+            adj[0] = cs[0];
+            for k in 1..R64_SLOT_DEG {
+                adj[k] = q32_mul(cs[R64_SLOT_DEG - k], w1_inv);
+            }
+            out[s] = Q32Ext8 { c: adj };
+        }
+        out
+    }
 }
 
 #[inline]
@@ -999,7 +1062,7 @@ pub fn mul_poly_q32_ext4_by_coeff(
 /// Convert [`Challenge64`] to canonical `u32` coefficients modulo `Q32_P`.
 pub fn challenge64_to_q32_poly(c: &Challenge64) -> [u32; R64_D] {
     let mut p = [0u32; R64_D];
-    for &(pos, val) in &c.terms {
+    for &(pos, val) in c.active_terms() {
         p[pos as usize] = q32_from_i64(val as i64);
     }
     p
@@ -1009,7 +1072,7 @@ pub fn challenge64_to_q32_poly(c: &Challenge64) -> [u32; R64_D] {
 #[inline]
 pub fn challenge64_mac_q32(c: &Challenge64, dst: &mut [u32; R64_D], src: &[u32; R64_D]) {
     let mut acc = [0i64; R64_D];
-    for &(pos, val) in &c.terms {
+    for &(pos, val) in c.active_terms() {
         let p = pos as usize;
         let v = val as i64;
         for k in 0..(R64_D - p) {
@@ -1028,7 +1091,7 @@ pub fn challenge64_mac_q32(c: &Challenge64, dst: &mut [u32; R64_D], src: &[u32; 
 #[inline]
 pub fn challenge64_mac_q32_ext4(c: &Challenge64, dst: &mut [Q32Ext4; R64_D], src: &[Q32Ext4; R64_D]) {
     let mut acc = [Q32Ext4Acc::default(); R64_D];
-    for &(pos, val) in &c.terms {
+    for &(pos, val) in c.active_terms() {
         let p = pos as usize;
         let v = val as i64;
         for k in 0..(R64_D - p) {
@@ -1651,6 +1714,17 @@ mod tests {
             for s in 0..R64_SLOTS {
                 assert_eq!(sa[s].mul(sb[s]), sp[s]);
             }
+            // Verify exact K_0-slot constant-term lift: (sum_s L[s] * W[s]).c[0] == <a, b> mod Q32_P!
+            let lift = ntt.r64_base_to_k0_lift_slots(&a);
+            let mut lift_sum = Q32Ext8::ZERO;
+            for s in 0..R64_SLOTS {
+                lift_sum = lift_sum.add(lift[s].mul(sb[s]));
+            }
+            let mut dot = 0u32;
+            for i in 0..R64_D {
+                dot = q32_add(dot, q32_mul(a[i], b[i]));
+            }
+            assert_eq!(lift_sum.c[0], dot);
         }
 
         // Check compressed degree-2 sumcheck over K_0 = F_{q_{32}^8}

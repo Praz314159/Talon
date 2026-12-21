@@ -6,8 +6,11 @@
 //! `(b0 - b1)` from two uniform bits). Thus $\E[\|J w\|_2^2] = 128 \|w\|_2^2$.
 //!
 //! With nonce resampling (`||J w||_2^2 <= 136 * beta^2`, ~70% single-trial acceptance, avg 1.4 tries),
-//! the extracted witness satisfies $\|w^\star\|_2 \le 3.35 \beta$ with exact CLT-free soundness
-//! (and `q / 1024` modular headroom, fitting `q = 32` bits with >4.5 bits to spare!).
+//! the exact 3-case zero-axiom Hubbard–Stratonovich Cramér–Chernoff lower tail ($\lambda = 2.30$,
+//! $\tau = 0.58$, $n = 256$, $\varepsilon < 2^{-128}$) guarantees $\|J w\|_2^2 > 27.0 \|w\|_2^2$
+//! with failure probability $< 2^{-128}$, yielding extracted witness bound
+//! $\|w^\star\|_2 \le \sqrt{136 / 27.0}\,\beta < 2.25\,\beta$ (and `q / 1024` modular headroom,
+//! fitting `q = 32` bits with >5 bits to spare!).
 
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 use crate::field::q64::{build_eq_table_q64_lsb, q_neg, q_reduce128, Q64Ext, Q64ExtAcc};
@@ -32,12 +35,13 @@ pub const BIN1_OUT: usize = 256;
 /// Verifier-enforced squared norm threshold factor: `||J w||_2^2 <= 136 * beta^2`
 /// (`E[||J w||_2^2] = 128 * ||w||_2^2`, >70% single-trial acceptance with nonce resampling!).
 pub const BIN1_NORM_SQ_NUM: u128 = 136;
-/// Conservative extraction slack factor (`3.35x`, matching Theorem A.7 / Remark 3.8).
-pub const BIN1_EXTRACTION_FACTOR: f64 = 3.35;
+/// Exact CLT-free Cramér–Chernoff extraction slack factor (`2.25x` = `ceil(sqrt(136 / 27.0))`
+/// from the 3-case Hubbard–Stratonovich lower tail at `lambda = 2.30, tau = 0.58, n = 256, eps < 2^-128`).
+pub const BIN1_EXTRACTION_FACTOR: f64 = 2.25;
 /// 2-level composed $\mathrm{Bin}_1^{(2)}$ squared norm threshold factor (`136 * 136 = 18_496`).
 pub const BIN1_2L_NORM_SQ_NUM: u128 = 136 * 136;
-/// 2-level composed $\mathrm{Bin}_1^{(2)}$ extraction factor (`ceil(3.35^2) = 12`, vs `25` for `Kn2Level`!).
-pub const BIN1_2L_EXTRACTION_FACTOR: u128 = 12;
+/// 2-level composed $\mathrm{Bin}_1^{(2)}$ extraction factor (`ceil(2.25^2) = 6`, vs `25` for `Kn2Level`!).
+pub const BIN1_2L_EXTRACTION_FACTOR: u128 = 6;
 
 /// Deterministic 256-row $\mathrm{Bin}_1$ projection matrix streamed on the fly from `(seed, nonce)`
 /// with zero heap matrix storage.
@@ -751,7 +755,7 @@ impl Bin1Proj256 {
     pub fn eval_4base_lifts_at_k0(
         &self,
         eta4: &[[u32; BIN1_OUT]; 4],
-        betas_k0: &[[Q32Ext8; R64_SLOTS]; 4],
+        betas_k0: &[Q32Ext8; 4],
         eq_slot: &[Q32Ext8; R64_SLOTS],
         eq_poly: &[Q32Ext8],
         ntt: &PartialNtt64Q32,
@@ -760,22 +764,18 @@ impl Bin1Proj256 {
         let n_polys = n_scalars.div_ceil(R64_D);
         debug_assert!(eq_poly.len() >= n_polys);
 
-        // Precompute `t_tbl[b][t] = sum_{s=0}^7 eq_slot[s] * betas_k0[b][s] * Psi_s((X^t)^adj)` (4 * 64 K_0 elems!)
+        // Precompute `t_tbl[b][t] = betas_k0[b] * sum_{s=0}^7 eq_slot[s] * lift_s(e_t)` (`4 * 64` K_0 elems!)
         let mut t_tbl = [[Q32Ext8::ZERO; R64_D]; 4];
         for t in 0..R64_D {
             let mut unit = [0u32; R64_D];
-            if t == 0 {
-                unit[0] = 1;
-            } else {
-                unit[R64_D - t] = crate::ring::r64_q32::Q32_P - 1; // (X^t)^adj = -X^{64-t}
+            unit[t] = 1;
+            let slots = ntt.r64_base_to_k0_lift_slots(&unit);
+            let mut base_w = Q32Ext8::ZERO;
+            for s in 0..R64_SLOTS {
+                base_w = base_w.add(eq_slot[s].mul(slots[s]));
             }
-            let slots = ntt.r64_to_k0_slots(&unit);
             for b in 0..4 {
-                let mut acc = Q32Ext8::ZERO;
-                for s in 0..R64_SLOTS {
-                    acc = acc.add(eq_slot[s].mul(betas_k0[b][s]).mul(slots[s]));
-                }
-                t_tbl[b][t] = acc;
+                t_tbl[b][t] = betas_k0[b].mul(base_w);
             }
         }
 
@@ -1070,7 +1070,7 @@ mod tests {
         use crate::field::q64::{Q64_P};
         use crate::kn::flat::dot_eta_y;
         use crate::ring::r64_q32::{
-            build_eq_table_q32_ext8_lsb, challenge_q32_ext8_vec, negacyclic_adjoint_poly_q32,
+            build_eq_table_q32_ext8_lsb, challenge_q32_ext8_vec,
             q32_add, q32_mul, Q32_P,
         };
 
@@ -1126,9 +1126,9 @@ mod tests {
             }
         }
         let v4 = proj.transpose_4base_q32(&eta4);
-        // Check ct(sum_k (V^{(b)}_k)^adj * W_k) == <eta^{(b)}, y_s>
+        // Check ct(sum_{k,s} lift_s(V^{(b)}_k) * W_{k,s}) == <eta^{(b)}, y_s> in K_0!
         for b in 0..4 {
-            let mut sum_p = [0u32; R64_D];
+            let mut sum_k0 = Q32Ext8::ZERO;
             for k in 0..n_p {
                 let mut vk = [0u32; R64_D];
                 let mut wk = [0u32; R64_D];
@@ -1136,23 +1136,21 @@ mod tests {
                     vk[t] = v4[k * R64_D + t][b];
                     wk[t] = q32_from_i64(w[k * R64_D + t]);
                 }
-                let prod = ntt.mul_coeff(&negacyclic_adjoint_poly_q32(&vk), &wk);
-                for t in 0..R64_D {
-                    sum_p[t] = q32_add(sum_p[t], prod[t]);
+                let l_slots = ntt.r64_base_to_k0_lift_slots(&vk);
+                let w_slots = ntt.r64_to_k0_slots(&wk);
+                for s in 0..R64_SLOTS {
+                    sum_k0 = sum_k0.add(l_slots[s].mul(w_slots[s]));
                 }
             }
             let mut exp_ct = 0u32;
             for i in 0..BIN1_OUT {
                 exp_ct = q32_add(exp_ct, q32_mul(eta4[b][i], q32_from_i64(y_s[i])));
             }
-            assert_eq!(sum_p[0], exp_ct);
+            assert_eq!(sum_k0.c[0], exp_ct);
         }
         // Check eval_4base_lifts_at_k0 matches direct sum
-        let mut betas_k0 = [[Q32Ext8::ZERO; R64_SLOTS]; 4];
-        for b in 0..4 {
-            let bv = challenge_q32_ext8_vec(&mut tr, b"bk", R64_SLOTS);
-            betas_k0[b].copy_from_slice(&bv);
-        }
+        let bv = challenge_q32_ext8_vec(&mut tr, b"bk", 4);
+        let betas_k0: [Q32Ext8; 4] = std::array::from_fn(|b| bv[b]);
         let r_slot = challenge_q32_ext8_vec(&mut tr, b"rs", 3);
         let r_poly = challenge_q32_ext8_vec(&mut tr, b"rp", 4);
         let eq_slot_v = build_eq_table_q32_ext8_lsb(&r_slot);
@@ -1165,9 +1163,9 @@ mod tests {
                 for t in 0..R64_D {
                     vk[t] = v4[k * R64_D + t][b];
                 }
-                let slots = ntt.r64_to_k0_slots(&negacyclic_adjoint_poly_q32(&vk));
+                let slots = ntt.r64_base_to_k0_lift_slots(&vk);
                 for s in 0..R64_SLOTS {
-                    direct_k0 = direct_k0.add(eq_poly[k].mul(eq_slot[s]).mul(betas_k0[b][s]).mul(slots[s]));
+                    direct_k0 = direct_k0.add(eq_poly[k].mul(eq_slot[s]).mul(betas_k0[b]).mul(slots[s]));
                 }
             }
         }

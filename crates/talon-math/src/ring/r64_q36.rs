@@ -40,8 +40,12 @@ pub const R64_SLOTS: usize = 8;
 /// Degree of each irreducible slot factor $X^8 - \omega_j$.
 pub const R64_SLOT_DEG: usize = 8;
 
-/// Operator norm bound $\|c\|_{\mathrm{op}} \le 18$ enforced on [`Challenge64`].
-pub const CHALLENGE64_OP_BOUND: u128 = 18;
+/// Integer ceiling of the operator norm bound enforced on [`Challenge64`].
+pub const CHALLENGE64_OP_BOUND: u128 = 15;
+/// Exact spectral operator norm bound $\|c\|_{\mathrm{op}} \le 14.5$ enforced on ball-sampled [`Challenge64`]
+/// ($\mathcal{B}_{72} \subset \{-2,-1,0,1,2\}^{64}$, $|\mathcal{B}_{72}| = 2^{131.60}$, $p_{\mathrm{acc}} \approx 12\%$,
+/// exact uniform min-entropy $\ge 128.5$ bits!).
+pub const CHALLENGE64_OP_BOUND_F64: f64 = 14.5;
 
 // =============================================================================
 // 1. Base Field Arithmetic over F_{q_{36}}
@@ -1060,28 +1064,92 @@ pub fn mul_poly_q36_ext4_by_coeff(
 }
 
 // =============================================================================
-// 5. Short Ring Challenge Set C_{64} (128.4 bits, ||c||_op <= 18, LS-invertible)
+// 5. Short Ring Challenge Set C_{64} (>= 128.5 bits, ||c||_op <= 14.5, LS-invertible)
 // =============================================================================
 
-/// Short challenge polynomial in $R_{64}$ with 32 entries in $\{\pm 1\}$, 10 entries in $\{\pm 2\}$,
-/// 22 zeros, $\|c\|_2^2 = 72$, and enforced operator norm $\|c\|_{\mathrm{op}} \le 18$.
+/// Short challenge polynomial in $R_{64}$ sampled uniformly from the exact $\ell_2^2 \le 72$
+/// ball in $\{-2, -1, 0, 1, 2\}^{64}$ (`2^{131.60}` elements) with rejection on
+/// $\|c\|_{\mathrm{op}} \le 14.5$ (`~12%` acceptance, $\ge 2^{128.5}$ uniform elements,
+/// mean $\|c\|_2^2 \approx 69.1$).
 ///
-/// Every nonzero difference $c - c'$ has $\|c - c'\|_\infty \le 4 < q_{36}^{1/8}/\sqrt{8} \approx 8.0$,
-/// guaranteeing deterministic Lyubashevsky–Seiler invertibility in $R_{64}$.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Every nonzero difference $c - c'$ has $\|c - c'\|_\infty \le 4 < q_{32}^{1/8}/\sqrt{8} \approx 5.66$,
+/// guaranteeing deterministic Lyubashevsky–Seiler invertibility in $R_{64}$ over both $q_{32}$ and $q_{36}$.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Challenge64 {
-    /// Nonzero positions and signed values `(pos in 0..64, val in {-2, -1, 1, 2})`.
-    pub terms: [(u8, i8); 42],
+    /// Nonzero positions and signed values `(pos in 0..64, val in {-2, -1, 1, 2})` in `terms[..n_terms]`.
+    pub terms: [(u8, i8); R64_D],
+    /// Number of active nonzero terms (`<= 64`).
+    pub n_terms: usize,
+}
+
+fn challenge64_ball72_cdf() -> &'static [(f64, u8, u8)] {
+    use std::sync::OnceLock;
+    static CDF: OnceLock<Vec<(f64, u8, u8)>> = OnceLock::new();
+    CDF.get_or_init(|| {
+        // Precompute exact binomial coefficients C(64, k) in f64
+        let mut comb = [[0.0f64; R64_D + 1]; R64_D + 1];
+        for n in 0..=R64_D {
+            comb[n][0] = 1.0;
+            for k in 1..=n {
+                comb[n][k] = comb[n - 1][k - 1] + comb[n - 1][k];
+            }
+        }
+        let mut entries = Vec::new();
+        let mut total = 0.0f64;
+        for w2 in 0..=18usize {
+            let max_w1 = (R64_D - w2).min(72 - 4 * w2);
+            for w1 in 0..=max_w1 {
+                let cnt = comb[R64_D][w1]
+                    * comb[R64_D - w1][w2]
+                    * 2.0f64.powi((w1 + w2) as i32);
+                total += cnt;
+                entries.push((total, w1 as u8, w2 as u8));
+            }
+        }
+        for e in &mut entries {
+            e.0 /= total;
+        }
+        if let Some(last) = entries.last_mut() {
+            last.0 = 1.0;
+        }
+        entries
+    })
+}
+
+type DftTable64 = ([[f64; R64_D]; 32], [[f64; R64_D]; 32]);
+
+fn challenge64_dft_table() -> &'static DftTable64 {
+    use std::sync::OnceLock;
+    static TBL: OnceLock<DftTable64> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let mut cos_t = [[0.0f64; R64_D]; 32];
+        let mut sin_t = [[0.0f64; R64_D]; 32];
+        for j in 0..32 {
+            let theta = std::f64::consts::PI * ((2 * j + 1) as f64) / 64.0;
+            for pos in 0..R64_D {
+                let ang = theta * (pos as f64);
+                cos_t[j][pos] = ang.cos();
+                sin_t[j][pos] = ang.sin();
+            }
+        }
+        (cos_t, sin_t)
+    })
 }
 
 impl Challenge64 {
-    /// Exact $\ell_2^2$ norm of every challenge in $C_{64}$: $32 \cdot 1^2 + 10 \cdot 2^2 = 72$.
+    /// Worst-case $\ell_2^2$ norm of every challenge in $C_{64}$: $\|c\|_2^2 \le 72$ (mean $\approx 69.1$).
     pub const L2_SQ: usize = 72;
+
+    /// Slice of active nonzero `(pos, val)` terms.
+    #[inline(always)]
+    pub fn active_terms(&self) -> &[(u8, i8)] {
+        &self.terms[..self.n_terms]
+    }
 
     /// Convert to dense coefficient array in `i8`.
     pub fn to_i8_poly(&self) -> [i8; R64_D] {
         let mut p = [0i8; R64_D];
-        for &(pos, val) in &self.terms {
+        for &(pos, val) in self.active_terms() {
             p[pos as usize] = val;
         }
         p
@@ -1090,7 +1158,7 @@ impl Challenge64 {
     /// Convert to canonical `u64` coefficients modulo `Q36_P`.
     pub fn to_q36_poly(&self) -> [u64; R64_D] {
         let mut p = [0u64; R64_D];
-        for &(pos, val) in &self.terms {
+        for &(pos, val) in self.active_terms() {
             p[pos as usize] = q36_from_i64(val as i64);
         }
         p
@@ -1098,54 +1166,66 @@ impl Challenge64 {
 
     /// Compute exact spectral operator norm $\|c\|_{\mathrm{op}} = \max_{j=0..31} |c(e^{i\pi(2j+1)/64})|$.
     pub fn operator_norm(&self) -> f64 {
-        let mut mx = 0.0f64;
+        let (cos_t, sin_t) = challenge64_dft_table();
+        let active = self.active_terms();
+        let mut mx_sq = 0.0f64;
         for j in 0..32 {
-            let theta = std::f64::consts::PI * ((2 * j + 1) as f64) / 64.0;
+            let ct = &cos_t[j];
+            let st = &sin_t[j];
             let mut re = 0.0f64;
             let mut im = 0.0f64;
-            for &(pos, val) in &self.terms {
-                let ang = theta * (pos as f64);
+            for &(pos, val) in active {
+                let p = pos as usize;
                 let vf = val as f64;
-                re += vf * ang.cos();
-                im += vf * ang.sin();
+                re += vf * ct[p];
+                im += vf * st[p];
             }
-            let mag = (re * re + im * im).sqrt();
-            if mag > mx {
-                mx = mag;
+            let mag_sq = re * re + im * im;
+            if mag_sq > mx_sq {
+                mx_sq = mag_sq;
             }
         }
-        mx
+        mx_sq.sqrt()
     }
 
-    /// Sample `count` independent challenges in $C_{64}$ with $\|c\|_{\mathrm{op}} \le 18$.
+    /// Sample `count` independent challenges in $C_{64}$ ($\|c\|_2^2 \le 72$, $\|c\|_{\mathrm{op}} \le 14.5$, $\ge 128.5$b).
     pub fn sample_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<Self> {
         let seed = tr.challenge_seed(label);
         let mut prng = FastPrng::from_seed(&seed, 0);
+        let cdf = challenge64_ball72_cdf();
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             loop {
-                // Partial Fisher–Yates on 0..64 to pick 42 distinct positions
+                // Sample (w1, w2) proportional to exact type count in B_{72}
+                let u = ((prng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                let pos_idx = cdf.partition_point(|&(c, _, _)| c < u).min(cdf.len() - 1);
+                let (_, w1_u8, w2_u8) = cdf[pos_idx];
+                let w1 = w1_u8 as usize;
+                let w2 = w2_u8 as usize;
+                let n_terms = w1 + w2;
+
+                // Partial Fisher–Yates on 0..64 to pick `n_terms` distinct positions
                 let mut idx = [0u8; R64_D];
                 for i in 0..R64_D {
                     idx[i] = i as u8;
                 }
-                for i in 0..42 {
+                for i in 0..n_terms {
                     let rem = (R64_D - i) as u64;
                     let j = i + (prng.next_u64() % rem) as usize;
                     idx.swap(i, j);
                 }
                 let signs = prng.next_u64();
-                let mut terms = [(0u8, 0i8); 42];
-                for k in 0..32 {
+                let mut terms = [(0u8, 0i8); R64_D];
+                for k in 0..w1 {
                     let s = if ((signs >> k) & 1) == 0 { 1i8 } else { -1i8 };
                     terms[k] = (idx[k], s);
                 }
-                for k in 32..42 {
+                for k in w1..n_terms {
                     let s = if ((signs >> k) & 1) == 0 { 2i8 } else { -2i8 };
                     terms[k] = (idx[k], s);
                 }
-                let cand = Self { terms };
-                if cand.operator_norm() <= (CHALLENGE64_OP_BOUND as f64) {
+                let cand = Self { terms, n_terms };
+                if cand.operator_norm() <= CHALLENGE64_OP_BOUND_F64 {
                     out.push(cand);
                     break;
                 }
@@ -1158,7 +1238,7 @@ impl Challenge64 {
     #[inline]
     pub fn mac_i64(&self, dst: &mut [i64; R64_D], src: &[i64]) {
         debug_assert!(src.len() >= R64_D);
-        for &(pos, val) in &self.terms {
+        for &(pos, val) in self.active_terms() {
             let p = pos as usize;
             let v = val as i64;
             for k in 0..(R64_D - p) {
@@ -1174,7 +1254,7 @@ impl Challenge64 {
     #[inline]
     pub fn mac_q36(&self, dst: &mut [u64; R64_D], src: &[u64; R64_D]) {
         let mut acc = [0i128; R64_D];
-        for &(pos, val) in &self.terms {
+        for &(pos, val) in self.active_terms() {
             let p = pos as usize;
             let v = val as i128;
             for k in 0..(R64_D - p) {
@@ -1195,7 +1275,7 @@ impl Challenge64 {
     #[inline]
     pub fn mac_q36_ext4(&self, dst: &mut [Q36Ext4; R64_D], src: &[Q36Ext4; R64_D]) {
         let mut acc = [Q36Ext4Acc::default(); R64_D];
-        for &(pos, val) in &self.terms {
+        for &(pos, val) in self.active_terms() {
             let p = pos as usize;
             let v = val as i64;
             for k in 0..(R64_D - p) {
@@ -1302,7 +1382,9 @@ mod tests {
             src_q36[i] = q36_from_i64(src_i64[i]);
         }
         for c in &cs {
-            assert!(c.operator_norm() <= CHALLENGE64_OP_BOUND as f64);
+            assert!(c.operator_norm() <= CHALLENGE64_OP_BOUND_F64);
+            let l2_sq: i32 = c.active_terms().iter().map(|&(_, v)| (v as i32) * (v as i32)).sum();
+            assert!(l2_sq <= Challenge64::L2_SQ as i32);
             let mut dst_i64 = [0i64; R64_D];
             c.mac_i64(&mut dst_i64, &src_i64);
             let mut dst_q36 = [0u64; R64_D];

@@ -30,10 +30,12 @@ use talon_math::kn::flat::{absorb_kn_y, l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
     build_eq_table_q32_ext8_lsb, challenge64_mac_q32, challenge64_to_q32_poly,
     challenge_q32_ext8, challenge_q32_ext8_vec, gadget_decompose_i64_2, gadget_decompose_q32_base,
-    negacyclic_adjoint_poly_q32, prove_deg2_k0, q32_add, q32_from_i128, q32_from_i64, q32_mul,
-    verify_deg2_k0, PartialNtt64Q32, Q32Ext8, SlotAcc64Q32, SumcheckProofDeg2K0, Q32_BITS, Q32_P,
+    prove_deg2_k0, q32_add, q32_from_i128, q32_from_i64, q32_mul, verify_deg2_k0, PartialNtt64Q32,
+    Q32Ext8, SlotAcc64Q32, SumcheckProofDeg2K0, Q32_BITS, Q32_P,
 };
-use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND, R64_D, R64_SLOTS};
+use talon_math::ring::r64_q36::{
+    Challenge64, CHALLENGE64_OP_BOUND_F64, R64_D, R64_SLOTS, R64_SLOT_DEG,
+};
 use talon_math::transcript::{FastPrng, Transcript};
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
@@ -49,6 +51,8 @@ const ULTRA_BASE_T: i64 = 41;
 const ULTRA_ELL_T: usize = 6;
 /// Number of independent base-field lifts for 128-bit soundness (`4 * 32 = 128` bits).
 const ULTRA_LIFTS: usize = 4;
+/// Number of non-constant base-field coefficients per $\K_0$ constant-term lift (`deg(K_0) - 1 = 7`).
+const ULTRA_LIFT_HI_LEN: usize = R64_SLOT_DEG - 1;
 
 // =============================================================================
 // 1. Arbitrary-Width Truncated Q32TreeAjtai & ar-ary Root Combiner
@@ -641,7 +645,7 @@ impl UltraTailParams {
 
         // Search optimal arbitrary-integer schedule (r_i, n_i, b_w, ar_leaf) minimizing total proof bytes!
         let rms_dig = ((ULTRA_BASE_T as f64) / 2.0) / 3.0f64.sqrt();
-        let op = CHALLENGE64_OP_BOUND as f64;
+        let op = CHALLENGE64_OP_BOUND_F64;
         let l2sq = Challenge64::L2_SQ as f64;
         let slack = BIN1_EXTRACTION_FACTOR;
 
@@ -673,7 +677,7 @@ impl UltraTailParams {
                     for ar in 2..=7usize {
                         let lp = act.div_ceil(ar);
                         let rms_lf = rms * (1.0 + ((ar - 1) as f64) * l2sq).sqrt();
-                        let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * 1.25;
+                        let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * 1.15;
                         let ext_lf = 2.0 * op * beta_lf;
                         if ext_lf.log2() >= 31.5 {
                             continue;
@@ -729,7 +733,7 @@ impl UltraTailParams {
                     };
                     let u_b = if is_last { 0.0 } else { (k2 * 256) as f64 };
                     let y_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_nxt);
-                    let p_b = (ULTRA_LIFTS * 63 * 4) as f64;
+                    let p_b = (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64;
                     let mu_sc = (nxt.next_power_of_two().trailing_zeros() as usize) + 3 + 1;
                     let sc_b = ((mu_sc * 2 + 2) * 32) as f64;
                     let rd_b = u_b + y_b + p_b + sc_b;
@@ -737,7 +741,7 @@ impl UltraTailParams {
                     cands.push((score, nxt, rms_nxt, rd_b, r_i, n_i, k1, k2, b_w));
                 }
                 cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for &(_, nxt, rms_nxt, rd_b, r_i, n_i, k1, _k2, b_w) in cands.iter().take(2) {
+                for &(_, nxt, rms_nxt, rd_b, r_i, n_i, k1, _k2, b_w) in cands.iter().take(3) {
                     plan.push(PlanStage {
                         in_polys: act,
                         r_i,
@@ -772,7 +776,7 @@ impl UltraTailParams {
                 + 2.0
                 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * init_rms)
                 + 150.0
-                + (ULTRA_LIFTS * 63 * 4) as f64
+                + (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64
                 + (((in_polys_r64.trailing_zeros() as usize) + 4) * 2 + 2) as f64 * 32.0;
             let mut plan = Vec::new();
             search(
@@ -894,7 +898,7 @@ impl UltraTailParams {
             let rms_in = (st.beta_in as f64) / (((st.in_polys * R64_D) as f64).sqrt() * 1.15);
             let rms_z = rms_in * (1.0 + ((st.r_i - 1) * Challenge64::L2_SQ) as f64).sqrt();
             let beta_z = ((st.n_i * R64_D) as f64).sqrt() * rms_z * 1.15;
-            let ext_a = 2.0 * (CHALLENGE64_OP_BOUND as f64) * beta_z;
+            let ext_a = 2.0 * CHALLENGE64_OP_BOUND_F64 * beta_z;
             let (pq_a, cl_a) = core_svp_bits_generic(st.k1 * R64_D, ext_a.log2(), Q32_BITS as f64);
             min_pq = min_pq.min(pq_a);
             min_cl = min_cl.min(cl_a);
@@ -905,7 +909,7 @@ impl UltraTailParams {
             min_pq = min_pq.min(pq_b);
             min_cl = min_cl.min(cl_b);
         }
-        let ext_leaf = 2.0 * (CHALLENGE64_OP_BOUND as f64) * (self.leaf_beta as f64);
+        let ext_leaf = 2.0 * CHALLENGE64_OP_BOUND_F64 * (self.leaf_beta as f64);
         let (pq_l, cl_l) =
             core_svp_bits_generic(self.leaf_kappa * R64_D, ext_leaf.log2(), Q32_BITS as f64);
         (min_pq.min(pq_l), min_cl.min(cl_l))
@@ -929,8 +933,8 @@ pub struct UltraStageProof {
     pub u_next: Q32SisNode,
     pub y_nonce: u16,
     pub y_next: Vec<i64>,
-    /// 4 base-field lift polynomials (`63` non-constant coeffs each; constant term recovered from `y_next`!).
-    pub lifts_hi: [[u32; R64_D - 1]; ULTRA_LIFTS],
+    /// 4 $\K_0$ constant-term lift elements (`7` non-constant coeffs = `28 B` each; constant term from `y_next`!).
+    pub lifts_hi: [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
     pub bridge_sc: SumcheckProofDeg2K0,
 }
 
@@ -940,8 +944,8 @@ pub struct UltraTailProof {
     pub y0_nonce: u16,
     pub y_0: Vec<i64>,
     pub limb_dots: Vec<i64>,
-    /// 4 base-field lift polynomials for Limb + Bin1_0 (`63` non-constant coeffs each).
-    pub limb_lifts_hi: [[u32; R64_D - 1]; ULTRA_LIFTS],
+    /// 4 $\K_0$ constant-term lift elements for Limb + Bin1_0 (`7` non-constant coeffs = `28 B` each).
+    pub limb_lifts_hi: [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
     pub limb_sc: SumcheckProofDeg2K0,
     pub stages: Vec<UltraStageProof>,
     pub leaf_chunk_nodes: Vec<Q32SisNode>,
@@ -971,14 +975,14 @@ impl UltraTailProof {
             u_init_bytes: self.u_init.wire_bytes(),
             y0_bytes: 2 + golomb_rice_i64_bytes(&self.y_0),
             limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots)
-                + ULTRA_LIFTS * (R64_D - 1) * 4
+                + ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4
                 + self.limb_sc.wire_bytes(),
             ..Default::default()
         };
         for st in &self.stages {
             b.stage_nodes_bytes += st.u_next.wire_bytes();
             b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
-            b.stage_lifts_bytes += ULTRA_LIFTS * (R64_D - 1) * 4;
+            b.stage_lifts_bytes += ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4;
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
         }
         for u in &self.leaf_chunk_nodes {
@@ -1039,7 +1043,7 @@ impl UltraTailProof {
         let y0_nonce = u16::from_le_bytes([nb0[0], nb0[1]]);
         let y_0 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
         let limb_dots = r.read_golomb_rice_i64_fixed(2 * params.limbs_per_coord)?;
-        let mut limb_lifts_hi = [[0u32; R64_D - 1]; ULTRA_LIFTS];
+        let mut limb_lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
         for poly in &mut limb_lifts_hi {
             for c in poly.iter_mut() {
                 let v = r.read_u32()?;
@@ -1064,7 +1068,7 @@ impl UltraTailProof {
             let nb = r.read_bytes(2)?;
             let y_nonce = u16::from_le_bytes([nb[0], nb[1]]);
             let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
-            let mut lifts_hi = [[0u32; R64_D - 1]; ULTRA_LIFTS];
+            let mut lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
             for poly in &mut lifts_hi {
                 for c in poly.iter_mut() {
                     let v = r.read_u32()?;
@@ -1155,8 +1159,8 @@ fn challenge_k0_polys(
         .collect()
 }
 
-fn absorb_lifts_hi(label: &[u8], lifts: &[[u32; R64_D - 1]; ULTRA_LIFTS], tr: &mut Transcript) {
-    let mut buf = Vec::with_capacity(ULTRA_LIFTS * (R64_D - 1) * 4);
+fn absorb_lifts_hi(label: &[u8], lifts: &[[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS], tr: &mut Transcript) {
+    let mut buf = Vec::with_capacity(ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4);
     for p in lifts {
         for &c in p {
             buf.extend_from_slice(&c.to_le_bytes());
@@ -1217,16 +1221,16 @@ fn witness_to_grid_k0(
     out
 }
 
-/// Compute `P_b = sum_{p=0}^{n_polys-1} (V^{(b)}_p)^adj * W[p] in R_{64}` for `b = 0..4`
-/// given `v4[0..n_polys*64]` and `w_k0_flat` (already placed in grid!), returning `(lifts_hi, full_P_k0)`.
+/// Compute `P_b = sum_{p,s} lift_s(V^{(b)}_p) * W_{p,s} in K_0` for `b = 0..4`
+/// (`P_b.c[0] == <V^{(b)}, W> mod Q32_P`!), returning `(lifts_hi: [[u32; 7]; 4], P_k0: [Q32Ext8; 4])`.
 fn compute_4base_lifts_from_v4(
     ntt: &PartialNtt64Q32,
     v4: &[[u32; ULTRA_LIFTS]],
     w: &[i64],
     active_polys: usize,
-) -> ([[u32; R64_D - 1]; ULTRA_LIFTS], [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]) {
-    let run_range = |p_lo: usize, p_hi: usize| -> [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] {
-        let mut acc = [[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS];
+) -> ([[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS], [Q32Ext8; ULTRA_LIFTS]) {
+    let run_range = |p_lo: usize, p_hi: usize| -> [Q32Ext8; ULTRA_LIFTS] {
+        let mut acc = [Q32Ext8::ZERO; ULTRA_LIFTS];
         for p in p_lo..p_hi {
             let mut w_poly = [0u32; R64_D];
             let lo = p * R64_D;
@@ -1241,10 +1245,9 @@ fn compute_4base_lifts_from_v4(
                 for t in lo..v_hi {
                     v_poly[t - lo] = v4[t][b];
                 }
-                let adj = negacyclic_adjoint_poly_q32(&v_poly);
-                let v_slots = ntt.r64_to_k0_slots(&adj);
+                let v_slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
                 for s in 0..R64_SLOTS {
-                    acc[b][s] = acc[b][s].add(v_slots[s].mul(w_slots[s]));
+                    acc[b] = acc[b].add(v_slots[s].mul(w_slots[s]));
                 }
             }
         }
@@ -1256,34 +1259,31 @@ fn compute_4base_lifts_from_v4(
         let parts = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(active_polys);
-            if lo < hi { run_range(lo, hi) } else { [[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS] }
+            if lo < hi { run_range(lo, hi) } else { [Q32Ext8::ZERO; ULTRA_LIFTS] }
         });
-        let mut tot = [[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS];
+        let mut tot = [Q32Ext8::ZERO; ULTRA_LIFTS];
         for pt in parts {
             for b in 0..ULTRA_LIFTS {
-                for s in 0..R64_SLOTS {
-                    tot[b][s] = tot[b][s].add(pt[b][s]);
-                }
+                tot[b] = tot[b].add(pt[b]);
             }
         }
         tot
     } else {
         run_range(0, active_polys)
     };
-    let mut lifts_hi = [[0u32; R64_D - 1]; ULTRA_LIFTS];
+    let mut lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
     for b in 0..ULTRA_LIFTS {
-        let coeff = ntt.k0_slots_to_r64(&sum_k0[b]);
-        lifts_hi[b].copy_from_slice(&coeff[1..R64_D]);
+        lifts_hi[b].copy_from_slice(&sum_k0[b].c[1..R64_SLOT_DEG]);
     }
     (lifts_hi, sum_k0)
 }
 
-/// Add `sum_{b=0}^3 betas_k0[b][s] * Psi_s((V^{(b)}_p)^adj)` into `l_grid` (indexed by `(p/n_cols)*n_stride + p%n_cols`)!
+/// Add `sum_{b=0}^3 betas_k0[b] * lift_s(V^{(b)}_p)` into `l_grid` (indexed by `(p/n_cols)*n_stride + p%n_cols`)!
 #[allow(clippy::too_many_arguments)]
 fn add_4base_lifts_into_grid_k0(
     ntt: &PartialNtt64Q32,
     v4: &[[u32; ULTRA_LIFTS]],
-    betas_k0: &[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS],
+    betas_k0: &[Q32Ext8; ULTRA_LIFTS],
     active_polys: usize,
     n_cols: usize,
     n_stride: usize,
@@ -1299,9 +1299,9 @@ fn add_4base_lifts_into_grid_k0(
                 for t in lo..hi {
                     v_poly[t - lo] = v4[t][b];
                 }
-                let slots = ntt.r64_to_k0_slots(&negacyclic_adjoint_poly_q32(&v_poly));
+                let slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
                 for s in 0..R64_SLOTS {
-                    out[s] = out[s].add(betas_k0[b][s].mul(slots[s]));
+                    out[s] = out[s].add(betas_k0[b].mul(slots[s]));
                 }
             }
             out
@@ -1317,9 +1317,9 @@ fn add_4base_lifts_into_grid_k0(
                     for t in lo..hi {
                         v_poly[t - lo] = v4[t][b];
                     }
-                    let slots = ntt.r64_to_k0_slots(&negacyclic_adjoint_poly_q32(&v_poly));
+                    let slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
                     for s in 0..R64_SLOTS {
-                        out[s] = out[s].add(betas_k0[b][s].mul(slots[s]));
+                        out[s] = out[s].add(betas_k0[b].mul(slots[s]));
                     }
                 }
                 out
@@ -1398,7 +1398,7 @@ fn eval_limb_and_bin1_4base_lifts_at_k0(
     rho4: &[Vec<u32>; ULTRA_LIFTS],
     bin1_0: &Bin1Proj256,
     eta4_0: &[[u32; BIN1_OUT]; ULTRA_LIFTS],
-    betas_k0: &[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS],
+    betas_k0: &[Q32Ext8; ULTRA_LIFTS],
     eq_slot: &[Q32Ext8; R64_SLOTS],
     eq_active: &[Q32Ext8],
     limb_bits: u32,
@@ -1412,22 +1412,18 @@ fn eval_limb_and_bin1_4base_lifts_at_k0(
     let eq64_hi = build_eq_table_q64_lsb(&r_q64[lo_bits..]);
     debug_assert_eq!(eq64_hi.len(), n_polys);
 
-    // Precompute `t_tbl[b][t] = sum_s eq_slot[s] * betas_k0[b][s] * Psi_s((X^t)^adj)` ONCE!
+    // Precompute `t_tbl[b][t] = betas_k0[b] * sum_s eq_slot[s] * lift_s(e_t)` ONCE!
     let mut t_tbl = [[Q32Ext8::ZERO; R64_D]; ULTRA_LIFTS];
     for t in 0..R64_D {
         let mut unit = [0u32; R64_D];
-        if t == 0 {
-            unit[0] = 1;
-        } else {
-            unit[R64_D - t] = Q32_P - 1;
+        unit[t] = 1;
+        let slots = ntt.r64_base_to_k0_lift_slots(&unit);
+        let mut base_w = Q32Ext8::ZERO;
+        for s in 0..R64_SLOTS {
+            base_w = base_w.add(eq_slot[s].mul(slots[s]));
         }
-        let slots = ntt.r64_to_k0_slots(&unit);
         for b in 0..ULTRA_LIFTS {
-            let mut acc = Q32Ext8::ZERO;
-            for s in 0..R64_SLOTS {
-                acc = acc.add(eq_slot[s].mul(betas_k0[b][s]).mul(slots[s]));
-            }
-            t_tbl[b][t] = acc;
+            t_tbl[b][t] = betas_k0[b].mul(base_w);
         }
     }
 
@@ -1799,7 +1795,7 @@ fn build_ultra_bridge_linear_grid(
     alpha_a: &[[Q32Ext8; R64_SLOTS]],
     alpha_z: &[Q32Ext8; R64_SLOTS],
     v4_next: &[[u32; ULTRA_LIFTS]],
-    betas_next: &[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS],
+    betas_next: &[Q32Ext8; ULTRA_LIFTS],
     gamma: Q32Ext8,
 ) -> Vec<Q32Ext8> {
     let total_slots = st.next_r_stride * st.next_n_stride * R64_SLOTS;
@@ -1898,12 +1894,7 @@ fn build_ultra_bridge_linear_grid(
     }
 
     // 5. g4 * Bin1_next 4-base lifts
-    let mut g4_betas = [[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS];
-    for b in 0..ULTRA_LIFTS {
-        for s in 0..R64_SLOTS {
-            g4_betas[b][s] = g4.mul(betas_next[b][s]);
-        }
-    }
+    let g4_betas: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| g4.mul(betas_next[b]));
     add_4base_lifts_into_grid_k0(
         ntt,
         v4_next,
@@ -1929,7 +1920,7 @@ fn eval_ultra_bridge_linear_at(
     alpha_z: &[Q32Ext8; R64_SLOTS],
     bin1_next: &Bin1Proj256,
     eta4_next: &[[u32; BIN1_OUT]; ULTRA_LIFTS],
-    betas_next: &[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS],
+    betas_next: &[Q32Ext8; ULTRA_LIFTS],
     gamma: Q32Ext8,
 ) -> Q32Ext8 {
     let g2 = gamma.mul(gamma);
@@ -2028,12 +2019,7 @@ fn eval_ultra_bridge_linear_at(
             sub
         },
         || {
-            let mut g4_betas = [[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS];
-            for b in 0..ULTRA_LIFTS {
-                for s in 0..R64_SLOTS {
-                    g4_betas[b][s] = g4.mul(betas_next[b][s]);
-                }
-            }
+            let g4_betas: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| g4.mul(betas_next[b]));
             bin1_next.eval_4base_lifts_at_k0(eta4_next, &g4_betas, &eq_slot, &eq_active, ntt)
         },
     );
@@ -2149,8 +2135,8 @@ pub fn prove_ultra_tail(
 
     let (limb_lifts_hi, _) = compute_4base_lifts_from_v4(ntt, &v4_0, w0, params.in_polys_r64);
     absorb_lifts_hi(b"u32_pl0", &limb_lifts_hi, tr);
-    let betas0_v = challenge_k0_polys(tr, b"u32_bet0", ULTRA_LIFTS);
-    let betas0: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
+    let betas0_v = challenge_q32_ext8_vec(tr, b"u32_bet0", ULTRA_LIFTS);
+    let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
 
     let st0 = &params.stages[0];
     let w0_grid = witness_to_grid_k0(
@@ -2235,8 +2221,8 @@ pub fn prove_ultra_tail(
         let (lifts_hi, _) = compute_4base_lifts_from_v4(ntt, &v4_next, &s_next, st.active_next);
         absorb_lifts_hi(b"u32_pln", &lifts_hi, tr);
 
-        let betas_v = challenge_k0_polys(tr, b"u32_betn", ULTRA_LIFTS);
-        let betas_next: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
+        let betas_v = challenge_q32_ext8_vec(tr, b"u32_betn", ULTRA_LIFTS);
+        let betas_next: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
         let alpha_b = challenge_k0_polys(tr, b"u32_ab", st.k2);
         let alpha_a = challenge_k0_polys(tr, b"u32_aa", st.k1);
         let alpha_z = challenge_k0_polys(tr, b"u32_az", 1)[0];
@@ -2383,8 +2369,8 @@ pub fn verify_ultra_tail(
         std::array::from_fn(|b| std::array::from_fn(|i| eta4_vec[b][i]));
 
     absorb_lifts_hi(b"u32_pl0", &proof.limb_lifts_hi, tr);
-    let betas0_v = challenge_k0_polys(tr, b"u32_bet0", ULTRA_LIFTS);
-    let betas0: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
+    let betas0_v = challenge_q32_ext8_vec(tr, b"u32_bet0", ULTRA_LIFTS);
+    let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
 
     let mut rhs0 = Q32Ext8::ZERO;
     for b in 0..ULTRA_LIFTS {
@@ -2392,13 +2378,10 @@ pub fn verify_ultra_tail(
             dot_u32_i64_mod_q32(&rho4[b], &proof.limb_dots),
             dot_u32_i64_mod_q32(&eta4_0[b], &proof.y_0),
         );
-        let mut p_poly = [0u32; R64_D];
-        p_poly[0] = ct;
-        p_poly[1..R64_D].copy_from_slice(&proof.limb_lifts_hi[b]);
-        let p_slots = ntt.r64_to_k0_slots(&p_poly);
-        for s in 0..R64_SLOTS {
-            rhs0 = rhs0.add(betas0[b][s].mul(p_slots[s]));
-        }
+        let mut p_c = [0u32; R64_SLOT_DEG];
+        p_c[0] = ct;
+        p_c[1..R64_SLOT_DEG].copy_from_slice(&proof.limb_lifts_hi[b]);
+        rhs0 = rhs0.add(betas0[b].mul(Q32Ext8 { c: p_c }));
     }
 
     let st0 = &params.stages[0];
@@ -2458,8 +2441,8 @@ pub fn verify_ultra_tail(
             std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
         absorb_lifts_hi(b"u32_pln", &st_proof.lifts_hi, tr);
 
-        let betas_v = challenge_k0_polys(tr, b"u32_betn", ULTRA_LIFTS);
-        let betas_next: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
+        let betas_v = challenge_q32_ext8_vec(tr, b"u32_betn", ULTRA_LIFTS);
+        let betas_next: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
         let alpha_b = challenge_k0_polys(tr, b"u32_ab", st.k2);
         let alpha_a = challenge_k0_polys(tr, b"u32_aa", st.k1);
         let alpha_z = challenge_k0_polys(tr, b"u32_az", 1)[0];
@@ -2480,13 +2463,10 @@ pub fn verify_ultra_tail(
         let mut lift_sum = Q32Ext8::ZERO;
         for b in 0..ULTRA_LIFTS {
             let ct = dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next);
-            let mut p_poly = [0u32; R64_D];
-            p_poly[0] = ct;
-            p_poly[1..R64_D].copy_from_slice(&st_proof.lifts_hi[b]);
-            let p_slots = ntt.r64_to_k0_slots(&p_poly);
-            for s in 0..R64_SLOTS {
-                lift_sum = lift_sum.add(betas_next[b][s].mul(p_slots[s]));
-            }
+            let mut p_c = [0u32; R64_SLOT_DEG];
+            p_c[0] = ct;
+            p_c[1..R64_SLOT_DEG].copy_from_slice(&st_proof.lifts_hi[b]);
+            lift_sum = lift_sum.add(betas_next[b].mul(Q32Ext8 { c: p_c }));
         }
         rhs = rhs.add(g4.mul(lift_sum));
 
@@ -2726,21 +2706,18 @@ mod tests {
         let eta4_0: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
             std::array::from_fn(|b| std::array::from_fn(|i| eta4_vec[b][i]));
         absorb_lifts_hi(b"u32_pl0", &proof.limb_lifts_hi, &mut tr);
-        let betas0_v = challenge_k0_polys(&mut tr, b"u32_bet0", ULTRA_LIFTS);
-        let betas0: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
+        let betas0_v = challenge_q32_ext8_vec(&mut tr, b"u32_bet0", ULTRA_LIFTS);
+        let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
         let mut rhs0 = Q32Ext8::ZERO;
         for b in 0..ULTRA_LIFTS {
             let ct = q32_add(
                 dot_u32_i64_mod_q32(&rho4[b], &proof.limb_dots),
                 dot_u32_i64_mod_q32(&eta4_0[b], &proof.y_0),
             );
-            let mut p_poly = [0u32; R64_D];
-            p_poly[0] = ct;
-            p_poly[1..R64_D].copy_from_slice(&proof.limb_lifts_hi[b]);
-            let p_slots = ntt.r64_to_k0_slots(&p_poly);
-            for s in 0..R64_SLOTS {
-                rhs0 = rhs0.add(betas0[b][s].mul(p_slots[s]));
-            }
+            let mut p_c = [0u32; R64_SLOT_DEG];
+            p_c[0] = ct;
+            p_c[1..R64_SLOT_DEG].copy_from_slice(&proof.limb_lifts_hi[b]);
+            rhs0 = rhs0.add(betas0[b].mul(Q32Ext8 { c: p_c }));
         }
         let st0 = &params.stages[0];
         let mu0 = 3 + ((st0.in_r_stride * st0.in_n_stride).trailing_zeros() as usize);
@@ -2787,8 +2764,8 @@ mod tests {
             let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
                 std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
             absorb_lifts_hi(b"u32_pln", &st_proof.lifts_hi, &mut tr);
-            let betas_v = challenge_k0_polys(&mut tr, b"u32_betn", ULTRA_LIFTS);
-            let betas_next: [[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
+            let betas_v = challenge_q32_ext8_vec(&mut tr, b"u32_betn", ULTRA_LIFTS);
+            let betas_next: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
             let alpha_b = challenge_k0_polys(&mut tr, b"u32_ab", st.k2);
             let alpha_a = challenge_k0_polys(&mut tr, b"u32_aa", st.k1);
             let _alpha_z = challenge_k0_polys(&mut tr, b"u32_az", 1)[0];
@@ -2806,13 +2783,10 @@ mod tests {
             let mut lift_sum = Q32Ext8::ZERO;
             for b in 0..ULTRA_LIFTS {
                 let ct = dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next);
-                let mut p_poly = [0u32; R64_D];
-                p_poly[0] = ct;
-                p_poly[1..R64_D].copy_from_slice(&st_proof.lifts_hi[b]);
-                let p_slots = ntt.r64_to_k0_slots(&p_poly);
-                for s in 0..R64_SLOTS {
-                    lift_sum = lift_sum.add(betas_next[b][s].mul(p_slots[s]));
-                }
+                let mut p_c = [0u32; R64_SLOT_DEG];
+                p_c[0] = ct;
+                p_c[1..R64_SLOT_DEG].copy_from_slice(&st_proof.lifts_hi[b]);
+                lift_sum = lift_sum.add(betas_next[b].mul(Q32Ext8 { c: p_c }));
             }
             rhs = rhs.add(g4.mul(lift_sum));
             let mu_next = 3 + ((st.next_r_stride * st.next_n_stride).trailing_zeros() as usize);
