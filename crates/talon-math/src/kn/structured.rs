@@ -33,7 +33,7 @@ pub struct KaneNelsonMatrix {
 
 impl KaneNelsonMatrix {
     pub fn from_seed(seed: &[u8; 32], stream_id: u64, n_in: usize, n_out: usize, s: usize) -> Self {
-        assert!(s >= 1 && n_out >= s && n_out % s == 0, "n_out must be divisible by s");
+        assert!(s >= 1 && n_out >= s && n_out.is_multiple_of(s), "n_out must be divisible by s");
         let block_size = n_out / s;
         let mut prng = FastPrng::from_seed(seed, stream_id);
         let total = n_in * s;
@@ -84,7 +84,7 @@ impl KaneNelsonMatrix {
         let signs = self.signs.as_ptr();
         let out_ptr = out.as_mut_ptr();
         unsafe {
-            if s % 4 == 0 {
+            if s.is_multiple_of(4) {
                 for (col, &v) in inp.iter().enumerate() {
                     if v == 0 {
                         continue;
@@ -262,7 +262,7 @@ impl KaneNelsonMatrix {
         if self.n_in >= 2048 && nt > 1 {
             // Cap at 6 col-chunks: sequential L1 reads of `inp` & `row_idx`, minimal merge cost!
             let n_chunks = nt.min(6).min(self.n_in / 1024).max(1);
-            let chunk = (self.n_in + n_chunks - 1) / n_chunks;
+            let chunk = self.n_in.div_ceil(n_chunks);
             let partials: Vec<Vec<ExtAcc>> = crate::config::par_map_range(n_chunks, |t| {
                 let c0 = t * chunk;
                 let c1 = (c0 + chunk).min(self.n_in);
@@ -528,7 +528,7 @@ impl<'a> DeferredSknState<'a> {
                     let nt = crate::config::num_threads()
                         .min(row_len / 256)
                         .max(1);
-                    let ch = (row_len + nt - 1) / nt;
+                    let ch = row_len.div_ceil(nt);
                     let eq_ref = &eq_outer;
                     crate::config::par_scope(|s| {
                         for (tid, dst_ch) in next_a.chunks_mut(ch).enumerate() {
@@ -643,7 +643,7 @@ impl StructuredKaneNelson {
         assert!(total_len.is_power_of_two() && total_len >= 16);
         let log_n = total_len.trailing_zeros() as usize;
 
-        let (stage_j, c_mid, s_step, s_final) = if n_out >= 1024 && n_out % 32 == 0 {
+        let (stage_j, c_mid, s_step, s_final) = if n_out >= 1024 && n_out.is_multiple_of(32) {
             let mut js = Vec::with_capacity(4);
             if log_n <= 12 {
                 // Single stage (total_len <= 4096): literally 1-layer 128-bit Kane-Nelson!
@@ -682,9 +682,9 @@ impl StructuredKaneNelson {
                 let bits = base_bits + if t < extra { 1 } else { 0 };
                 js.push(1usize << bits);
             }
-            let s_final = if n_out % 16 == 0 {
+            let s_final = if n_out.is_multiple_of(16) {
                 16
-            } else if n_out % 8 == 0 {
+            } else if n_out.is_multiple_of(8) {
                 8
             } else {
                 4.min(n_out)
@@ -749,7 +749,7 @@ impl StructuredKaneNelson {
         let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
-        let chunk = (m0 + nt - 1) / nt;
+        let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
                 let b_start = tid * chunk;
@@ -779,7 +779,7 @@ impl StructuredKaneNelson {
                 let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
-                let ch = (next_m + nt_t - 1) / nt_t;
+                let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
                         let b_start = tid * ch;
@@ -830,7 +830,7 @@ impl StructuredKaneNelson {
         let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
-        let chunk = (m0 + nt - 1) / nt;
+        let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, (d0_ch, d1_ch)) in cur0
                 .chunks_mut(chunk * c0)
@@ -870,7 +870,7 @@ impl StructuredKaneNelson {
                 let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
-                let ch = (next_m + nt_t - 1) / nt_t;
+                let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, (d0_ch, d1_ch)) in next0
                         .chunks_mut(ch * c_out)
@@ -943,7 +943,7 @@ impl StructuredKaneNelson {
         let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
-        let chunk = (m0 + nt - 1) / nt;
+        let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
                 let b_start = tid * chunk;
@@ -976,7 +976,7 @@ impl StructuredKaneNelson {
                 let nt_t = crate::config::num_threads()
                     .min(next_m)
                     .max(1);
-                let ch = (next_m + nt_t - 1) / nt_t;
+                let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
                         let b_start = tid * ch;
@@ -1026,7 +1026,7 @@ impl StructuredKaneNelson {
                 let nt = crate::config::num_threads()
                     .min(m_t)
                     .max(1);
-                let ch = (m_t + nt - 1) / nt;
+                let ch = m_t.div_ceil(nt);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in prev.chunks_mut(ch * in_len).enumerate() {
                         let b_start = tid * ch;
@@ -1097,7 +1097,7 @@ impl StructuredKaneNelson {
                     let nt = crate::config::num_threads()
                         .min(m_t)
                         .max(1);
-                    let ch = (m_t + nt - 1) / nt;
+                    let ch = m_t.div_ceil(nt);
                     let cur_ref = &curs[k];
                     crate::config::par_scope(|s| {
                         for (tid, dst_chunk) in prev.chunks_mut(ch * in_len).enumerate() {
@@ -1153,7 +1153,7 @@ impl StructuredKaneNelson {
         let nt = crate::config::num_threads()
             .min(m0)
             .max(1);
-        let ch = (m0 + nt - 1) / nt;
+        let ch = m0.div_ceil(nt);
         let [ref c0, ref c1, ref c2] = curs;
         crate::config::par_scope(|sc| {
             for (tid, ((d0, d1), d2)) in out0
@@ -1319,7 +1319,7 @@ impl BilinearTensorJl {
             .min(self.n_rows)
             .max(1);
         let mut out = vec![0i64; self.n_rows];
-        let chunk = (self.n_rows + n_threads - 1) / n_threads;
+        let chunk = self.n_rows.div_ceil(n_threads);
 
         crate::config::par_scope(|s| {
             for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
@@ -1361,7 +1361,7 @@ impl BilinearTensorJl {
         let n_threads = crate::config::num_threads()
             .min(self.rows)
             .max(1);
-        let row_chunk = (self.rows + n_threads - 1) / n_threads;
+        let row_chunk = self.rows.div_ceil(n_threads);
         let neg_lambda: Vec<ExtElem> = lambda.iter().map(|&l| l.neg(fp)).collect();
 
         crate::config::par_scope(|s| {

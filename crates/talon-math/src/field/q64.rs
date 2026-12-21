@@ -507,6 +507,12 @@ pub struct DualNegacyclicNtt128 {
     pub inv_n2: u64,
 }
 
+impl Default for DualNegacyclicNtt128 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DualNegacyclicNtt128 {
     pub fn new() -> Self {
         let n = R128_D;
@@ -1283,7 +1289,7 @@ pub fn prove_deg2_q64_small(
     };
     let (g0, g2) = if nt > 1 && half0 >= 4096 {
         let n_chunks = (nt * 2).min(half0 / 1024).max(1);
-        let chunk = (half0 + n_chunks - 1) / n_chunks;
+        let chunk = half0.div_ceil(n_chunks);
         let b_ref = &b;
         let partials = crate::config::par_map_range(n_chunks, |t| {
             let start = t * chunk;
@@ -1334,7 +1340,7 @@ pub fn prove_deg2_q64_small(
     if nt > 1 && half0 >= 4096 {
         use rayon::prelude::*;
         let n_chunks = (nt * 2).min(half0 / 1024).max(1);
-        let chunk = (half0 + n_chunks - 1) / n_chunks;
+        let chunk = half0.div_ceil(n_chunks);
         let b_ref = &b;
         a.par_chunks_mut(chunk)
             .zip(next_b.par_chunks_mut(chunk))
@@ -1372,7 +1378,7 @@ pub fn prove_deg2_q64_small(
         };
         let (g0, g2) = if nt > 1 && half >= 4096 {
             let n_chunks = (nt * 2).min(half / 1024).max(1);
-            let chunk = (half + n_chunks - 1) / n_chunks;
+            let chunk = half.div_ceil(n_chunks);
             let a_ref = &a;
             let b_ref = &b;
             let partials = crate::config::par_map_range(n_chunks, |t| {
@@ -1422,7 +1428,7 @@ pub fn prove_deg2_q64_small(
         if nt > 1 && half >= 4096 {
             use rayon::prelude::*;
             let n_chunks = (nt * 2).min(half / 1024).max(1);
-            let chunk = (half + n_chunks - 1) / n_chunks;
+            let chunk = half.div_ceil(n_chunks);
             na_buf.resize(half, Q64Ext::ZERO);
             nb_buf.resize(half, Q64Ext::ZERO);
             let a_ref = &a;

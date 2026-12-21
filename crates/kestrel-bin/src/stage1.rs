@@ -290,7 +290,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
         j_start: usize,
         n_cols: usize,
     ) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
-        debug_assert!(n_cols <= 8 && r_s % 8 == 0);
+        debug_assert!(n_cols <= 8 && r_s.is_multiple_of(8));
         #[cfg(target_arch = "x86_64")]
         if n_cols % 4 == 0 && has_avx512bw() {
             return match witness {
@@ -327,9 +327,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
                 BinaryWitness::PackedS648(pk) => {
                     for c_idx in 0..n_cols {
                         let col_base = (j_start + c_idx) * r_s + rho_blk;
-                        for r in 0..8 {
-                            packed_bytes[c_idx][r] = pk[col_base + r];
-                        }
+                        packed_bytes[c_idx].copy_from_slice(&pk[col_base..col_base + 8]);
                     }
                 }
             }
@@ -517,9 +515,9 @@ pub fn fold_w1_streaming_1prime(
         .collect();
 
     let n_workers = num_threads().min(m_s / 4).max(1);
-    let cols_per_worker = (((m_s + n_workers - 1) / n_workers) + 3) & !3;
-    let actual_workers = (m_s + cols_per_worker - 1) / cols_per_worker;
-    let use_avx = has_avx512bw() && r_s % 4 == 0;
+    let cols_per_worker = (m_s.div_ceil(n_workers) + 3) & !3;
+    let actual_workers = m_s.div_ceil(cols_per_worker);
+    let use_avx = has_avx512bw() && r_s.is_multiple_of(4);
 
     let partial_ntts: Vec<Vec<[I16x8; S648_N81]>> = par_map_range(actual_workers, |wi| {
         let j_begin = wi * cols_per_worker;
@@ -627,9 +625,9 @@ pub fn fold_w1_streaming_2prime_exact(
     let prod01 = p0_i * p1_i;
 
     let n_workers = num_threads().min(m_s / 8).max(1);
-    let cols_per_worker = (((m_s + n_workers - 1) / n_workers) + 7) & !7;
-    let actual_workers = (m_s + cols_per_worker - 1) / cols_per_worker;
-    let partial_ntts: Vec<(Vec<[I16x8; S648_N81]>, Vec<[I16x8; S648_N81]>)> =
+    let cols_per_worker = (m_s.div_ceil(n_workers) + 7) & !7;
+    let actual_workers = m_s.div_ceil(cols_per_worker);
+    let partial_ntts: Vec<_> =
         par_map_range(actual_workers, |wi| {
             let j_begin = wi * cols_per_worker;
             let j_end = (j_begin + cols_per_worker).min(m_s);

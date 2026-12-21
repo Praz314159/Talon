@@ -1,4 +1,4 @@
-//! 50-bit Multi-Prime AVX-512IFMA (`vpmadd52`) Negacyclic $R_{128} = \Z[Y]/(Y^{128}+1)$ NTT & CRT Engine.
+//! 50-bit Multi-Prime AVX-512IFMA (`vpmadd52`) Negacyclic $R_{128} = \Z\[Y\]/(Y^{128}+1)$ NTT & CRT Engine.
 //!
 //! Uses three 50-bit Crandall NTT primes $p_0, p_1, p_2 \in (2^{49}, 2^{50})$ with $p_r \equiv 1 \pmod{256}$:
 //! - $p_0 = 2^{50} - 1791$
@@ -82,8 +82,8 @@ fn shoup_const_52(w: u64, p: u64) -> u64 {
 #[inline(always)]
 pub fn shoup_mul_50(x: u64, w: u64, w_shoup: u64, p: u64) -> u64 {
     let q = (((x as u128) * (w_shoup as u128)) >> 52) as u64;
-    let r = (x.wrapping_mul(w)).wrapping_sub(q.wrapping_mul(p)) & ((1u64 << 52) - 1);
-    r
+    
+    (x.wrapping_mul(w)).wrapping_sub(q.wrapping_mul(p)) & ((1u64 << 52) - 1)
 }
 
 /// Reduce a 50-bit Crandall `p = 2^50 - c` deferred IFMA accumulator `lo + 2^52 * hi`
@@ -324,12 +324,10 @@ impl IfmaNttPlan128 {
         let mut fwd_ws1 = [0u64; 64];
         let mut inv_w1 = [0u64; 64];
         let mut inv_ws1 = [0u64; 64];
-        for i in 0..64 {
-            fwd_w1[i] = fwd_w[64 + i];
-            fwd_ws1[i] = fwd_ws[64 + i];
-            inv_w1[i] = inv_w[64 + i];
-            inv_ws1[i] = inv_ws[64 + i];
-        }
+        fwd_w1.copy_from_slice(&fwd_w[64..128]);
+        fwd_ws1.copy_from_slice(&fwd_ws[64..128]);
+        inv_w1.copy_from_slice(&inv_w[64..128]);
+        inv_ws1.copy_from_slice(&inv_ws[64..128]);
 
         Self {
             p,
@@ -462,7 +460,7 @@ impl IfmaNttPlan128 {
     }
 }
 
-/// Complete 3-prime 50-bit IFMA CRT NTT engine over $R_{128} = \Z[Y]/(Y^{128}+1)$.
+/// Complete 3-prime 50-bit IFMA CRT NTT engine over $R_{128} = \Z\[Y\]/(Y^{128}+1)$.
 #[derive(Clone, Debug)]
 pub struct IfmaCrtNtt128 {
     pub plans: [IfmaNttPlan128; 3],

@@ -156,7 +156,6 @@ impl ExtAcc {
             vst1q_u64(ap.add(4), vaddw_u32(vld1q_u64(ap.add(4)), vget_low_u32(b1)));
             vst1q_u64(ap.add(6), vaddw_high_u32(vld1q_u64(ap.add(6)), b1));
             vst1q_u64(ap.add(8), vaddw_u32(vld1q_u64(ap.add(8)), vget_low_u32(b2)));
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -178,7 +177,6 @@ impl ExtAcc {
             vst1q_u64(ap.add(4), vaddq_u64(vld1q_u64(ap.add(4)), vld1q_u64(bp.add(4))));
             vst1q_u64(ap.add(6), vaddq_u64(vld1q_u64(ap.add(6)), vld1q_u64(bp.add(6))));
             vst1q_u64(ap.add(8), vaddq_u64(vld1q_u64(ap.add(8)), vld1q_u64(bp.add(8))));
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -206,7 +204,6 @@ impl ExtAcc {
             vst1q_u64(ap.add(4), vmlal_u32(vld1q_u64(ap.add(4)), vget_low_u32(b1), vs2));
             vst1q_u64(ap.add(6), vmlal_high_u32(vld1q_u64(ap.add(6)), b1, vs4));
             vst1q_u64(ap.add(8), vmlal_u32(vld1q_u64(ap.add(8)), vget_low_u32(b2), vs2));
-            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -289,7 +286,7 @@ impl ExtElem {
             add4!(0);
             add4!(4);
             add4!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         unsafe {
@@ -341,7 +338,7 @@ impl ExtElem {
             sub4!(0);
             sub4!(4);
             sub4!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         unsafe {
@@ -394,7 +391,7 @@ impl ExtElem {
             neg4!(0);
             neg4!(4);
             neg4!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -436,7 +433,7 @@ impl ExtElem {
             scale4!(0);
             scale4!(4);
             scale4!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -481,7 +478,7 @@ impl ExtElem {
             lc4!(0);
             lc4!(4);
             lc4!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -535,7 +532,7 @@ impl ExtElem {
             lc8!(0);
             lc8!(4);
             lc8!(8);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -562,11 +559,11 @@ impl ExtElem {
         #[cfg(target_arch = "aarch64")]
         {
             if fp.p == 12289 && fp.deg == 10 {
-                return unsafe { self.mul_neon_12289_d10(rhs, fp) };
+                unsafe { self.mul_neon_12289_d10(rhs, fp) }
             } else if fp.deg == 10 {
-                return unsafe { self.mul_neon_d10(rhs, fp) };
+                unsafe { self.mul_neon_d10(rhs, fp) }
             } else {
-                return unsafe { self.mul_neon_d9(rhs, fp) };
+                unsafe { self.mul_neon_d9(rhs, fp) }
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -990,7 +987,7 @@ impl ExtElem {
         }
     }
 
-    /// Exact multiplicative inverse via extended Euclidean algorithm in F_p[X].
+    /// Exact multiplicative inverse via extended Euclidean algorithm in F_p\[X\].
     pub fn inv(self, fp: ExtFieldParams) -> Option<Self> {
         if self.is_zero(fp) {
             return None;
@@ -1041,9 +1038,7 @@ impl ExtElem {
             trim(&mut rem);
             let new_len = t0.len().max(q_poly.len() + t1.len());
             let mut t_new = vec![0u64; new_len];
-            for i in 0..t0.len() {
-                t_new[i] = t0[i];
-            }
+            t_new[..t0.len()].copy_from_slice(&t0);
             for i in 0..q_poly.len() {
                 for j in 0..t1.len() {
                     let sub = (q_poly[i] * t1[j]) % p;

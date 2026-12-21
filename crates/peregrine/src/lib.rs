@@ -219,7 +219,7 @@ impl EpochRegistry {
         let nt = talon_math::config::num_threads()
             .min(n_validators)
             .max(1);
-        let ch = (n_validators + nt - 1) / nt;
+        let ch = n_validators.div_ceil(nt);
         talon_math::config::par_scope(|s| {
             for (tid, dst_ch) in h_ntt.chunks_mut(ch * FALCON_N).enumerate() {
                 let start = tid * ch;
@@ -431,7 +431,7 @@ fn build_records_h_ntt_par(records: &[FalconRecord], ntt: &NttPlan) -> Vec<u16> 
     let nt = talon_math::config::num_threads()
         .min(n_sigs)
         .max(1);
-    let ch = (n_sigs + nt - 1) / nt;
+    let ch = n_sigs.div_ceil(nt);
     talon_math::config::par_scope(|s| {
         for (tid, dst_ch) in h_ntt.chunks_mut(ch * FALCON_N).enumerate() {
             let start = tid * ch;
@@ -880,7 +880,7 @@ impl PeregrineAggregator {
         let nt_prep = talon_math::config::num_threads()
             .min(n_sigs)
             .max(1);
-        let sig_ch_p = (n_sigs + nt_prep - 1) / nt_prep;
+        let sig_ch_p = n_sigs.div_ceil(nt_prep);
         talon_math::config::par_scope(|s| {
             for (tid, ((s1_ch, s2_ch), ec_ch)) in s1_flat
                 .chunks_mut(sig_ch_p * FALCON_N)
@@ -928,7 +928,7 @@ impl PeregrineAggregator {
             return Err("input Falcon signature exceeds beta^2 norm bound");
         }
 
-        let mut mask_bytes = vec![0u8; (n_sigs + 7) / 8];
+        let mut mask_bytes = vec![0u8; n_sigs.div_ceil(8)];
         for (i, &b) in bitmask.iter().enumerate() {
             if b {
                 mask_bytes[i / 8] |= 1u8 << (i % 8);
@@ -1045,7 +1045,7 @@ impl PeregrineAggregator {
         let nt = talon_math::config::num_threads()
             .min(n_sigs)
             .max(1);
-        let sig_ch = (n_sigs + nt - 1) / nt;
+        let sig_ch = n_sigs.div_ceil(nt);
 
         // Pass 1: `h_col[0..512] = sum_i sig_w[i] * H[i, j]` (thread-local 48 KiB L1-resident ExtAcc[512]!)
         let mut partial_cols: Vec<Vec<ExtAcc>> = (0..nt).map(|_| vec![ExtAcc::ZERO; FALCON_N]).collect();
@@ -1191,7 +1191,7 @@ impl PeregrineAggregator {
             return Err("EpochPeregrine proof dimension mismatch");
         }
 
-        let mut mask_bytes = vec![0u8; (n_sigs + 7) / 8];
+        let mut mask_bytes = vec![0u8; n_sigs.div_ceil(8)];
         for (i, &b) in bitmask.iter().enumerate() {
             if b {
                 mask_bytes[i / 8] |= 1u8 << (i % 8);

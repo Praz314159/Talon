@@ -1,6 +1,6 @@
-//! Small-modulus cyclotomic ring $R_{64} = \Z_{q_{36}}[X]/(X^{64} + 1)$ over the 36-bit Crandall prime
+//! Small-modulus cyclotomic ring $R_{64} = \Z_{q_{36}}\[X\]/(X^{64} + 1)$ over the 36-bit Crandall prime
 //! $q_{36} = 2^{36} - 303 \equiv 17 \pmod{32}$ and its degree-4 extension field
-//! $\F_{q_{36}^4} = \F_{q_{36}}[u]/(u^4 - 5)$ (144-bit soundness).
+//! $\F_{q_{36}^4} = \F_{q_{36}}\[u\]/(u^4 - 5)$ (144-bit soundness).
 //!
 //! Because $q_{36} \equiv 17 \pmod{32}$, $16 \mid (q_{36} - 1)$ and $32 \nmid (q_{36} - 1)$, so:
 //! - $X^{64} + 1$ splits over $\F_{q_{36}}$ into 8 irreducible degree-8 factors
@@ -28,10 +28,10 @@ pub const Q36_BITS: u32 = 36;
 const Q36_MASK: u64 = (1u64 << 36) - 1;
 /// Primitive 16-th root of unity $\omega \in \F_{q_{36}}$ ($\omega^8 \equiv -1 \pmod{q_{36}}$).
 pub const Q36_OMEGA16: u64 = 56_092_626_265;
-/// Non-residue $g = 5$ defining $\F_{q_{36}^4} = \F_{q_{36}}[u]/(u^4 - 5)$.
+/// Non-residue $g = 5$ defining $\F_{q_{36}^4} = \F_{q_{36}}\[u\]/(u^4 - 5)$.
 pub const Q36_EXT_NR: u64 = 5;
 
-/// Ring degree $d = 64$ for $R_{64} = \Z_{q_{36}}[X]/(X^{64} + 1)$.
+/// Ring degree $d = 64$ for $R_{64} = \Z_{q_{36}}\[X\]/(X^{64} + 1)$.
 pub const R64_D: usize = 64;
 /// $\log_2(64) = 6$.
 pub const R64_LOG_D: usize = 6;
@@ -557,7 +557,7 @@ impl SumcheckProofDeg2Q36 {
     }
 }
 
-/// Degree-2 sumcheck prover for $\sum_{x \in \{0,1\}^\mu} a[x] \cdot b[x]$ where `a` starts as small signed integers
+/// Degree-2 sumcheck prover for $\sum_{x \in \{0,1\}^\mu} a\[x\] \cdot b\[x\]$ where `a` starts as small signed integers
 /// and `b` lives in $\F_{q_{36}^4}$ (LSB variable binding order: round 0 binds bit 0).
 pub fn prove_deg2_q36_small(
     a_small: &[i64],
@@ -575,7 +575,7 @@ pub fn prove_deg2_q36_small(
     let half0 = n / 2;
     let (g0_0, g2_0) = if half0 >= 4096 && num_threads() > 1 {
         let chunks = num_threads().min(half0 / 1024).max(1);
-        let csz = (half0 + chunks - 1) / chunks;
+        let csz = half0.div_ceil(chunks);
         let partials: Vec<(Q36Ext4, Q36Ext4)> = par_map_range(chunks, |cid| {
             let lo = cid * csz;
             let hi = (lo + csz).min(half0);
@@ -664,7 +664,7 @@ pub fn prove_deg2_q36_small(
         let mut s2 = Q36Ext4::ZERO;
         if half >= 4096 && num_threads() > 1 {
             let chunks = num_threads().min(half / 1024).max(1);
-            let csz = (half + chunks - 1) / chunks;
+            let csz = half.div_ceil(chunks);
             let partials: Vec<(Q36Ext4, Q36Ext4)> = par_map_range(chunks, |cid| {
                 let lo = cid * csz;
                 let hi = (lo + csz).min(half);
@@ -762,7 +762,7 @@ pub fn verify_deg2_q36(
 // 4. Cyclotomic Ring R_64 = Z_{q_{36}}[X]/(X^64 + 1) ~= (F_{q_{36}^8})^8
 // =============================================================================
 
-/// Precomputed 3-stage partial NTT engine for $R_{64} = \Z_{q_{36}}[X]/(X^{64} + 1)$.
+/// Precomputed 3-stage partial NTT engine for $R_{64} = \Z_{q_{36}}\[X\]/(X^{64} + 1)$.
 ///
 /// Splits any degree-64 polynomial into 8 independent degree-8 slot polynomials
 /// modulo $X^8 - \omega_j$ ($j = 0..8$), where $\omega_j = \omega^{2j+1}$ are the 8 roots of $T^8 + 1$.
@@ -1035,7 +1035,7 @@ pub fn negacyclic_adjoint_poly_q36(a: &[u64; R64_D]) -> [u64; R64_D] {
     out
 }
 
-/// Negacyclic product of a small ring polynomial `c` with a polynomial `z` in $\F_{q_{36}^4}[X]/(X^{64}+1)$.
+/// Negacyclic product of a small ring polynomial `c` with a polynomial `z` in $\F_{q_{36}^4}\[X\]/(X^{64}+1)$.
 pub fn mul_poly_q36_ext4_by_coeff(
     ntt: &PartialNtt64Q36,
     c: &[u64; R64_D],
@@ -1190,7 +1190,7 @@ impl Challenge64 {
         }
     }
 
-    /// Exact negacyclic sparse multiply-accumulate on $\F_{q_{36}^4}[X]/(X^{64}+1)$:
+    /// Exact negacyclic sparse multiply-accumulate on $\F_{q_{36}^4}\[X\]/(X^{64}+1)$:
     /// `dst += c * src`.
     #[inline]
     pub fn mac_q36_ext4(&self, dst: &mut [Q36Ext4; R64_D], src: &[Q36Ext4; R64_D]) {

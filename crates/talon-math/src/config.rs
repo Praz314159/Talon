@@ -12,16 +12,12 @@ thread_local! {
 
 /// Runtime execution configuration for provers and verifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default)]
 pub struct ProverConfig {
     /// Number of worker threads (`None` = use available hardware parallelism).
     pub threads: Option<usize>,
 }
 
-impl Default for ProverConfig {
-    fn default() -> Self {
-        Self { threads: None }
-    }
-}
 
 impl ProverConfig {
     /// Use all available hardware threads.
@@ -155,7 +151,7 @@ pub fn par_map_range<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T
         return (0..n).map(f).collect();
     }
     let f_ref = &f;
-    (0..n).into_par_iter().map(|i| f_ref(i)).collect()
+    (0..n).into_par_iter().map(f_ref).collect()
 }
 
 /// Execute `f(chunk_idx, slice)` in parallel across exact fixed-size chunks of `data`
@@ -166,7 +162,7 @@ pub fn par_for_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     f: F,
 ) {
     assert!(chunk_size > 0);
-    let n_chunks = (data.len() + chunk_size - 1) / chunk_size;
+    let n_chunks = data.len().div_ceil(chunk_size);
     let nt = num_threads().min(n_chunks);
     if nt <= 1 || n_chunks <= 1 {
         for (idx, chunk) in data.chunks_mut(chunk_size).enumerate() {

@@ -17,7 +17,7 @@ use crate::tree_ajtai::{Q64SisNode, Q64TreeAjtai};
 /// Target leaf polynomial count for the 1-tier Tree-Ajtai tail.
 pub const KR_TAIL_TARGET_LEAF_POLYS: usize = 64;
 
-/// Security profile selecting the Module-SIS rank $\kappa \in \{4, 5, 6\}$ over $R_q = \Z_q[Y]/(Y^{128} + 1)$.
+/// Security profile selecting the Module-SIS rank $\kappa \in \{4, 5, 6\}$ over $R_q = \Z_q\[Y\]/(Y^{128} + 1)$.
 ///
 /// Exact BKZ Core-SVP security depends on the extracted norm $\beta_{\mathrm{ext}}$
 /// (see [`KestrelParams::core_svp_bits`] and [`KestrelParams::recommended_profile`]):
@@ -98,7 +98,7 @@ pub struct PolyBlock {
 /// For `kappa > 4`, `T_hat` is split into two exact power-of-2 blocks:
 /// - `t_block` (`k = 0..4`: `m_i * 32` polys)
 /// - `tb_block` (`k = 4..kappa`: `m_i * (kappa - 4).next_power_of_two() * 8` polys)
-/// eliminating all `kappa_pad = 8` waste so `kappa = 5` and `kappa = 6` both fold all the way down to `1024` polys!
+///   eliminating all `kappa_pad = 8` waste so `kappa = 5` and `kappa = 6` both fold all the way down to `1024` polys!
 #[derive(Clone, Debug)]
 pub struct KestrelStageLayout {
     pub in_polys: usize,
@@ -160,7 +160,7 @@ impl KestrelStageLayout {
         if tb_sz > 0 {
             order.push((3, tb_sz));
         }
-        order.sort_by(|a, b| b.1.cmp(&a.1));
+        order.sort_by_key(|b| std::cmp::Reverse(b.1));
         let mut cursor = 0usize;
         let mut w_block = PolyBlock { offset: 0, size: w_sz, log_size: w_sz.trailing_zeros() as usize };
         let mut t_block = PolyBlock { offset: 0, size: ta_sz, log_size: ta_sz.trailing_zeros() as usize };

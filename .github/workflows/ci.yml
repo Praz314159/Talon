@@ -23,7 +23,16 @@ jobs:
         run: cargo check --workspace --all-targets
         env:
           RUSTFLAGS: "-D warnings"
+      - name: Clippy lints (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rustdoc check (zero warnings)
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - name: Run release test suite
         run: cargo test --workspace --release
       - name: Smoke test talon-bench CLI
-        run: cargo run --release -p talon-bench -- --suite all --max-mu 20 --packed
+        run: |
+          cargo run --release -p talon-bench -- --suite all --max-mu 20 --packed
+          cargo run --release -p talon-bench -- --suite pcs-ab --max-mu 20
+          cargo run --release -p talon-bench -- --suite bin --tail ultra --max-mu 20

@@ -2,7 +2,7 @@
 //! tail stages over $q_{32} = 2^{32} - 527$ and $\F_{q_{32}^4}$.
 //!
 //! Each matrix entry $J_{i, x} \in \{-1, 0, 1\}$ is sampled independently with distribution
-//! $\mathrm{Bin}_1$: $\Pr[-1] = 1/4$, $\Pr[0] = 1/2$, $\Pr[+1] = 1/4$ (2 bits per entry:
+//! $\mathrm{Bin}_1$: $\Pr[-1] = 1/4$, $\Pr\[0\] = 1/2$, $\Pr[+1] = 1/4$ (2 bits per entry:
 //! `(b0 - b1)` from two uniform bits). Thus $\E[\|J w\|_2^2] = 128 \|w\|_2^2$.
 //!
 //! With nonce resampling (`||J w||_2^2 <= 136 * beta^2`, ~70% single-trial acceptance, avg 1.4 tries),
@@ -113,7 +113,7 @@ impl Bin1Proj256 {
         debug_assert!(w.len() >= n);
         let (k0, k1) = self.keys();
         const CHUNK: usize = 8192;
-        let n_chunks = (n + CHUNK - 1) / CHUNK;
+        let n_chunks = n.div_ceil(CHUNK);
 
         let run_range = |lo: usize, hi: usize| -> [i64; BIN1_OUT] {
             let mut loc = [0i64; BIN1_OUT];
@@ -391,7 +391,7 @@ impl Bin1Proj256 {
         };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
-            let blk = ((n + nt - 1) / nt + TILE - 1) / TILE * TILE;
+            let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
             par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
                 run_slice(cid * blk, slice);
             });
@@ -414,7 +414,7 @@ impl Bin1Proj256 {
         let eq_lo = build_eq_table_q32_lsb(&r[..lo_bits]);
         let eq_hi = build_eq_table_q32_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits; // <= 256 (acc buffer is <= 8 KiB, L1-resident!)
-        let n_hi = (n + lo_len - 1) / lo_len;
+        let n_hi = n.div_ceil(lo_len);
 
         let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
@@ -448,7 +448,7 @@ impl Bin1Proj256 {
         };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads().min(n_hi);
-            let blk = (n_hi + nt - 1) / nt;
+            let blk = n_hi.div_ceil(nt);
             let sums = par_map_range(nt, |tid| {
                 let hi_lo = tid * blk;
                 let hi_hi = (hi_lo + blk).min(n_hi);
@@ -639,7 +639,7 @@ impl Bin1Proj256 {
         };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
-            let blk = ((n + nt - 1) / nt + TILE - 1) / TILE * TILE;
+            let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
             par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| run_slice(cid * blk, slice));
         } else {
             run_slice(0, &mut dst[..n]);
@@ -658,7 +658,7 @@ impl Bin1Proj256 {
         let eq_lo = build_eq_table_q64_lsb(&r[..lo_bits]);
         let eq_hi = build_eq_table_q64_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits;
-        let n_hi = (n + lo_len - 1) / lo_len;
+        let n_hi = n.div_ceil(lo_len);
         let luts = Self::build_eta_nibble_luts_q64(eta, Q64Ext::ONE);
         let eval_block = |hi: usize| -> Q64Ext {
             let start = hi * lo_len;
@@ -677,7 +677,7 @@ impl Bin1Proj256 {
         };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads().min(n_hi);
-            let blk = (n_hi + nt - 1) / nt;
+            let blk = n_hi.div_ceil(nt);
             let sums = par_map_range(nt, |tid| {
                 let hi_lo = tid * blk;
                 let hi_hi = (hi_lo + blk).min(n_hi);
@@ -738,7 +738,7 @@ impl Bin1Proj256 {
         };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
-            let blk = ((n + nt - 1) / nt + TILE - 1) / TILE * TILE;
+            let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
             par_for_chunks_mut(&mut out, blk, |cid, slice| run_slice(cid * blk, slice));
         } else {
             run_slice(0, &mut out);
@@ -757,7 +757,7 @@ impl Bin1Proj256 {
         ntt: &PartialNtt64Q32,
     ) -> Q32Ext8 {
         let n_scalars = self.active_len;
-        let n_polys = (n_scalars + R64_D - 1) / R64_D;
+        let n_polys = n_scalars.div_ceil(R64_D);
         debug_assert!(eq_poly.len() >= n_polys);
 
         // Precompute `t_tbl[b][t] = sum_{s=0}^7 eq_slot[s] * betas_k0[b][s] * Psi_s((X^t)^adj)` (4 * 64 K_0 elems!)
@@ -863,7 +863,7 @@ impl Bin1Proj256 {
 
         if n_polys >= 64 && num_threads() > 1 {
             let nt = num_threads().min(n_polys / 16).max(1);
-            let blk = (n_polys + nt - 1) / nt;
+            let blk = n_polys.div_ceil(nt);
             let parts = par_map_range(nt, |tid| {
                 let lo = tid * blk;
                 let hi = (lo + blk).min(n_polys);
@@ -905,7 +905,7 @@ impl Bin1Proj2Level {
         let target = (16.0 * (active_len as f64).sqrt()).ceil() as usize;
         let n_in = target.next_power_of_two().max(256).min(padded_len);
         let log_n_in = n_in.trailing_zeros() as usize;
-        let m_blks = (active_len + n_in - 1) / n_in;
+        let m_blks = active_len.div_ceil(n_in);
         (n_in, log_n_in, m_blks)
     }
 

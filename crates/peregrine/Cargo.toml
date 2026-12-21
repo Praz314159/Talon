@@ -8,3 +8,6 @@ repository.workspace = true
 
 [dependencies]
 talon-math = { path = "../talon-math" }
+
+[lints]
+workspace = true

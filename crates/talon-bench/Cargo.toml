@@ -11,3 +11,6 @@ talon-math = { path = "../talon-math" }
 kestrel-pcs = { path = "../kestrel-pcs" }
 kestrel-bin = { path = "../kestrel-bin" }
 peregrine = { path = "../peregrine" }
+
+[lints]
+workspace = true

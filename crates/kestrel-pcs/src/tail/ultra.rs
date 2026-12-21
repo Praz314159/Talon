@@ -89,7 +89,7 @@ impl Q32TruncatedTreeAjtai {
     ) -> Self {
         assert!(n_polys >= 1 && kappa >= 1);
         let leaf_polys = 64usize.min(n_polys);
-        let n_leaves = (n_polys + leaf_polys - 1) / leaf_polys;
+        let n_leaves = n_polys.div_ceil(leaf_polys);
         let depth = n_leaves.next_power_of_two().trailing_zeros() as usize;
 
         let mut prng = FastPrng::from_seed(seed, domain_id);
@@ -180,7 +180,7 @@ impl Q32TruncatedTreeAjtai {
 
     /// Commit to `w` (up to `n_polys * 64` signed scalars; shorter slices are zero-padded).
     pub fn commit_i64(&self, w: &[i64]) -> Q32SisNode {
-        let active_p = ((w.len() + R64_D - 1) / R64_D).min(self.n_polys);
+        let active_p = w.len().div_ceil(R64_D).min(self.n_polys);
         if active_p == 0 {
             return Q32SisNode::zero(self.kappa);
         }
@@ -212,7 +212,7 @@ impl Q32TruncatedTreeAjtai {
 
         let lp = self.leaf_polys;
         let k = self.kappa;
-        let active_leaves = (active_p + lp - 1) / lp;
+        let active_leaves = active_p.div_ceil(lp);
         let commit_leaf = |l: usize| -> Vec<[u32; R64_D]> {
             let p_lo = l * lp;
             let cnt = lp.min(active_p - p_lo);
@@ -234,7 +234,7 @@ impl Q32TruncatedTreeAjtai {
         };
 
         for lvl in 0..self.depth {
-            let mut next = Vec::with_capacity((nodes.len() + 1) / 2);
+            let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
             let mut i = 0;
             while i < nodes.len() {
                 let mut m_left = self.apply_m0_ntt(lvl, &nodes[i]);
@@ -356,7 +356,7 @@ impl Q32TruncatedTreeAjtai {
         }
         let k = self.kappa;
         let lp = self.leaf_polys;
-        let active_leaves = (len + lp - 1) / lp;
+        let active_leaves = len.div_ceil(lp);
         let alphas = self.leaf_alphas_k0(alpha, active_leaves);
 
         let eval_row = |row: usize| -> Q32Ext8 {
@@ -645,7 +645,8 @@ impl UltraTailParams {
         let l2sq = Challenge64::L2_SQ as f64;
         let slack = BIN1_EXTRACTION_FACTOR;
 
-        let mut best: Option<(f64, Vec<PlanStage>, usize, usize, usize, f64)> = None;
+        type BestUltraPlan = (f64, Vec<PlanStage>, usize, usize, usize, f64);
+        let mut best: Option<BestUltraPlan> = None;
 
         for max_st in 2..=4usize {
             #[allow(clippy::too_many_arguments)]
@@ -662,16 +663,15 @@ impl UltraTailParams {
                 op: f64,
                 l2sq: f64,
                 slack: f64,
-                best: &mut Option<(f64, Vec<PlanStage>, usize, usize, usize, f64)>,
+                best: &mut Option<BestUltraPlan>,
             ) {
-                if let Some((b_tot, ..)) = best {
-                    if acc_b >= *b_tot {
+                if let Some((b_tot, ..)) = best
+                    && acc_b >= *b_tot {
                         return;
                     }
-                }
                 if st == max_st {
                     for ar in 2..=7usize {
-                        let lp = (act + ar - 1) / ar;
+                        let lp = act.div_ceil(ar);
                         let rms_lf = rms * (1.0 + ((ar - 1) as f64) * l2sq).sqrt();
                         let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * 1.25;
                         let ext_lf = 2.0 * op * beta_lf;
@@ -683,7 +683,7 @@ impl UltraTailParams {
                         let lf_z = (ar * 256) as f64;
                         let lf_v = est_gr_bytes(lp * R64_D, rms_lf);
                         let tot = acc_b + lf_u + lf_z + lf_v;
-                        if best.as_ref().map_or(true, |b| tot < b.0) {
+                        if best.as_ref().is_none_or(|b| tot < b.0) {
                             *best = Some((tot, plan.clone(), ar, lp, k_lf, beta_lf));
                         }
                     }
@@ -692,7 +692,7 @@ impl UltraTailParams {
 
                 let mut cands = Vec::new();
                 for r_i in 3..=20usize {
-                    let n_i = (act + r_i - 1) / r_i;
+                    let n_i = act.div_ceil(r_i);
                     if n_i < 16 {
                         continue;
                     }
@@ -967,11 +967,14 @@ pub struct UltraWireBreakdown {
 
 impl UltraTailProof {
     pub fn wire_breakdown(&self) -> UltraWireBreakdown {
-        let mut b = UltraWireBreakdown::default();
-        b.u_init_bytes = self.u_init.wire_bytes();
-        b.y0_bytes = 2 + golomb_rice_i64_bytes(&self.y_0);
-        b.limb_bridge_bytes =
-            golomb_rice_i64_bytes(&self.limb_dots) + ULTRA_LIFTS * (R64_D - 1) * 4 + self.limb_sc.wire_bytes();
+        let mut b = UltraWireBreakdown {
+            u_init_bytes: self.u_init.wire_bytes(),
+            y0_bytes: 2 + golomb_rice_i64_bytes(&self.y_0),
+            limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots)
+                + ULTRA_LIFTS * (R64_D - 1) * 4
+                + self.limb_sc.wire_bytes(),
+            ..Default::default()
+        };
         for st in &self.stages {
             b.stage_nodes_bytes += st.u_next.wire_bytes();
             b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
@@ -1249,7 +1252,7 @@ fn compute_4base_lifts_from_v4(
     };
     let sum_k0 = if active_polys >= 64 && num_threads() > 1 {
         let nt = num_threads().min(active_polys / 16).max(1);
-        let blk = (active_polys + nt - 1) / nt;
+        let blk = active_polys.div_ceil(nt);
         let parts = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(active_polys);
@@ -1631,7 +1634,7 @@ fn eval_limb_and_bin1_4base_lifts_at_k0(
 
     if n_polys >= 64 && num_threads() > 1 {
         let nt = num_threads().min(n_polys / 16).max(1);
-        let blk = (n_polys + nt - 1) / nt;
+        let blk = n_polys.div_ceil(nt);
         let parts = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(n_polys);
@@ -1712,7 +1715,7 @@ fn compute_stage_zs_r64(
         let mut acc = [Q32Ext8::ZERO; R64_SLOTS];
         let r_base = row * row_scalars;
         if r_base < w.len() {
-            let max_j = ((w.len() - r_base + R64_D - 1) / R64_D).min(n_i);
+            let max_j = (w.len() - r_base).div_ceil(R64_D).min(n_i);
             for j in 0..max_j {
                 let mut coeff = [0u32; R64_D];
                 let lo = r_base + j * R64_D;
@@ -2138,7 +2141,7 @@ pub fn prove_ultra_tail(
     };
     if params.n_scalars >= 8192 && num_threads() > 1 {
         let nt = num_threads();
-        let blk = (params.n_scalars + nt - 1) / nt;
+        let blk = params.n_scalars.div_ceil(nt);
         par_for_chunks_mut(&mut v4_0, blk, |tid, sl| add_limb_chunk(tid * blk, sl));
     } else {
         add_limb_chunk(0, &mut v4_0);

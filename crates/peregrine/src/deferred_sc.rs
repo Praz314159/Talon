@@ -8,7 +8,7 @@
 //!    `h_w` in negacyclic NTT domain across all upper signature rounds (`0..n_upper`):
 //!    - `sum_j w2_ring[j] * s2[j] == 512^{-1} * sum_s gt_ntt[s] * h_w[s] * s2_ntt[s]`
 //!    - `sum_j s2[j]^2 == 256^{-1} * sum_{s=0}^{255} s2_ntt[s] * s2_ntt[511 ^ s]` (2x fewer muls!)
-//!    Only `<= 8` inverse NTTs are run once at the Stage-0 handoff (`< 0.15 ms`)!
+//!      Only `<= 8` inverse NTTs are run once at the Stage-0 handoff (`< 0.15 ms`)!
 //! 3. **Pure-Integer Rounds 0, 1, AND 2 (`ZERO` `ExtElem`/`Gl2` allocation until `N/8`!):**
 //!    Defers field-vector materialization all the way down to `N/8` (`4,096` sigs at 32K = 8x smaller
 //!    than Round 0, cutting >2.6 GiB of DRAM allocation & page-fault traffic!), using pure 32-bit
@@ -44,9 +44,9 @@ fn nthreads(work: usize) -> usize {
 
 #[inline(always)]
 fn fast_mod_12289(v: i64, fp: ExtFieldParams) -> u32 {
-    if v >= 0 && v < 12289 {
+    if (0..12289).contains(&v) {
         v as u32
-    } else if v >= -12288 && v < 0 {
+    } else if (-12288..0).contains(&v) {
         (v + 12289) as u32
     } else {
         fp.reduce_i64(v)
@@ -205,7 +205,7 @@ fn build_gt_ntt_and_alpha(
 fn compute_s2_ntt_par(s2_flat: &[i64], n_sigs: usize, ntt: &NttPlan, fp: ExtFieldParams) -> Vec<u16> {
     let mut s2_ntt = vec![0u16; n_sigs * FALCON_N];
     let nt = nthreads(n_sigs * 16).min(n_sigs).max(1);
-    let ch = (n_sigs + nt - 1) / nt;
+    let ch = n_sigs.div_ceil(nt);
     talon_math::config::par_scope(|s| {
         for (tid, dst_ch) in s2_ntt.chunks_mut(ch * FALCON_N).enumerate() {
             let s_start = tid * ch;
@@ -275,7 +275,7 @@ pub fn prove_peregrine_msb_deferred(
 
         let mut dots = vec![ExtElem::ZERO; n_sigs];
         let nt = nthreads(n_sigs * 16).min(n_sigs).max(1);
-        let ch = (n_sigs + nt - 1) / nt;
+        let ch = n_sigs.div_ceil(nt);
         let eq_c = rc.eq_coef.as_slice();
         talon_math::config::par_scope(|s| {
             for (tid, dst_ch) in dots.chunks_mut(ch).enumerate() {
@@ -327,7 +327,7 @@ pub fn prove_peregrine_msb_deferred(
         let half_sigs = n_sigs / 2;
         let half_n = n / 2;
         let nt0 = nthreads(half_n).min(half_sigs).max(1);
-        let sig_chunk = (half_sigs + nt0 - 1) / nt0;
+        let sig_chunk = half_sigs.div_ceil(nt0);
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt0];
 
         let h_ntt_ref = ring_ctx.as_ref().map(|rc| rc.h_ntt);
@@ -516,7 +516,7 @@ pub fn prove_peregrine_msb_deferred(
             let half_sigs = cur_sigs / 2;
             let half_n = half_sigs * FALCON_N;
             let nt1 = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt1 - 1) / nt1;
+            let sig_chunk = half_sigs.div_ceil(nt1);
 
             let om_r0 = ExtElem::one().sub(r0, fp);
             let r0_sq = r0.square(fp);
@@ -787,7 +787,7 @@ pub fn prove_peregrine_msb_deferred(
             let half_sigs = cur_sigs / 2; // n_sigs / 8
             let half_n = half_sigs * FALCON_N;
             let nt2 = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt2 - 1) / nt2;
+            let sig_chunk = half_sigs.div_ceil(nt2);
 
             // Precompute 10 symmetric quadratic basis constants:
             // diag: b4[a]^2 (4), off-diag: 2 * b4[a] * b4[b] (6)
@@ -1127,7 +1127,7 @@ pub fn prove_peregrine_msb_deferred(
             let half_n = cur_n / 2;
 
             let nt = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt - 1) / nt;
+            let sig_chunk = half_sigs.div_ceil(nt);
             let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt];
             let has_ring = ring_ctx.is_some();
             let mut ring_partials: Vec<Vec<ExtAcc>> = if has_ring {
@@ -1952,7 +1952,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
         let half_sigs = n_sigs / 2;
         let half_n = n / 2;
         let nt0 = nthreads(half_n).min(half_sigs).max(1);
-        let sig_chunk = (half_sigs + nt0 - 1) / nt0;
+        let sig_chunk = half_sigs.div_ceil(nt0);
         let mut partials = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO, Gl2Acc::ZERO); nt0];
         let e_norm_ref = &e_norm;
 
@@ -2068,7 +2068,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
             let half_sigs = cur_sigs / 2;
             let half_n = half_sigs * FALCON_N;
             let nt1 = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt1 - 1) / nt1;
+            let sig_chunk = half_sigs.div_ceil(nt1);
             let mut partials1 = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO, Gl2Acc::ZERO); nt1];
 
             let two_r0 = r0.add(r0);
@@ -2229,7 +2229,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
             let cur_n = cur_sigs * FALCON_N;
             let half_n = half_sigs * FALCON_N;
             let nt2 = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt2 - 1) / nt2;
+            let sig_chunk = half_sigs.div_ceil(nt2);
             let mut partials2 = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO, Gl2Acc::ZERO); nt2];
 
             let b_sq = [
@@ -2443,7 +2443,7 @@ pub fn prove_peregrine_msb_deferred_gl2(
             let half_n = cur_n / 2;
 
             let nt = nthreads(half_n).min(half_sigs).max(1);
-            let sig_chunk = (half_sigs + nt - 1) / nt;
+            let sig_chunk = half_sigs.div_ceil(nt);
             let mut partials = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO, Gl2Acc::ZERO); nt];
             let e_norm_ref = &e_norm;
             let e_comp_ref = &e_comp_ext;

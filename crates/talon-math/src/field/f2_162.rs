@@ -1,11 +1,11 @@
-//! Binary Extension Field $\F_{2^{162}} = \F_2[X]/(X^{162} + X^{81} + 1)$,
-//! Conductor-$243$ Cyclotomic Ring $R^{(3)} = \Z[X]/(X^{162} + X^{81} + 1)$,
+//! Binary Extension Field $\F_{2^{162}} = \F_2\[X\]/(X^{162} + X^{81} + 1)$,
+//! Conductor-$243$ Cyclotomic Ring $R^{(3)} = \Z\[X\]/(X^{162} + X^{81} + 1)$,
 //! Admissible Weight-44 Binary Challenges $\mathcal{C}_{162}^{\mathrm{bin}}$ ($T_3 = 38$, $|\mathcal{C}| > 2^{132}$),
 //! and 31-bit Crandall Radix-$243$ NTT Engine (`3`-prime binary commit + `4`-prime full $R^{(3)}_q$ arithmetic).
 
 use crate::transcript::{FastPrng, Transcript};
 
-/// Degree of the conductor-$243$ cyclotomic ring $R^{(3)} = \Z[X]/(X^{162} + X^{81} + 1)$.
+/// Degree of the conductor-$243$ cyclotomic ring $R^{(3)} = \Z\[X\]/(X^{162} + X^{81} + 1)$.
 pub const R162_D: usize = 162;
 /// Cyclic NTT size dividing $X^{243} - 1 = (X^{81} - 1)(X^{162} + X^{81} + 1)$.
 pub const NTT_243: usize = 243;
@@ -93,7 +93,7 @@ fn clmul64_portable(a: u64, b: u64) -> u128 {
 /// Mask for the top limb (`bits 128..162` = 34 bits).
 const TOP_MASK_34: u64 = (1u64 << 34) - 1;
 
-/// Element of $\F_{2^{162}} = \F_2[X]/(X^{162} + X^{81} + 1)$ stored as 3 little-endian `u64` limbs.
+/// Element of $\F_{2^{162}} = \F_2\[X\]/(X^{162} + X^{81} + 1)$ stored as 3 little-endian `u64` limbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct F2_162 {
     pub w: [u64; 3],

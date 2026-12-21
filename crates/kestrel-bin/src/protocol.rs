@@ -59,9 +59,7 @@ fn extend_alpha_r162_q64(alpha: &[Q64Ext; R162_D]) -> Vec<Q64Ext> {
     for m in R162_D..(R162_D + 81) {
         ext[m] = alpha[m - 81].add(alpha[m - R162_D]).neg();
     }
-    for m in (R162_D + 81)..(2 * R162_D) {
-        ext[m] = alpha[m - 243];
-    }
+    ext[(R162_D + 81)..(2 * R162_D)].copy_from_slice(&alpha[..(2 * R162_D - 243)]);
     ext
 }
 
@@ -295,7 +293,7 @@ pub(crate) fn commit_inner<const KAPPA_S: usize, const NP: usize>(
     assert_eq!(witness.n_elems(), lay.n_elems);
     let t0 = Instant::now();
 
-    let n_col_blks = (lay.m_s + 7) / 8;
+    let n_col_blks = lay.m_s.div_ceil(8);
     let blk_results: Vec<Vec<[[[i16; S648_D]; KAPPA_S]; NP]>> = par_map_range(n_col_blks, |b| {
         let j_start = b * 8;
         let n_cols = (lay.m_s - j_start).min(8);
@@ -482,7 +480,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         v_fold = v_fold.add(z1[j].mul(cs[j].to_f2_162()));
     }
     let n_s_chunks = 8.min(lay.r_s).max(1);
-    let s_chunk_sz = (lay.r_s + n_s_chunks - 1) / n_s_chunks;
+    let s_chunk_sz = lay.r_s.div_ceil(n_s_chunks);
     let s_partials: Vec<[i64; 243]> = par_map_range(n_s_chunks, |ci| {
         let start = ci * s_chunk_sz;
         let end = (start + s_chunk_sz).min(lay.r_s);
@@ -590,7 +588,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let total_t_slots = n_ch * S648_D;
     let slot_stride = 2usize << log_m;
     let nt_l = num_threads().min(16);
-    let slots_per_t = (((total_t_slots + nt_l - 1) / nt_l) + 7) & !7;
+    let slots_per_t = (total_t_slots.div_ceil(nt_l) + 7) & !7;
     let use_avx = talon_math::arch::avx512::has_avx512_q64();
     let cs_pos_arr: Vec<[u8; 40]> = cs.iter().map(|c| c.pos).collect();
     let cs_sgn_arr: Vec<[i8; 40]> = cs.iter().map(|c| c.sgn).collect();
@@ -746,7 +744,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         row_w
     });
     let w_sc_len = S648_D << log_r;
-    let c_per_t = (S648_D + nt_l - 1) / nt_l;
+    let c_per_t = S648_D.div_ceil(nt_l);
     talon_math::config::par_scope(|s| {
         let l_w_slice = &mut l_vec[lay.w_offset..lay.w_offset + w_sc_len];
         let wr = &w_row_weights;

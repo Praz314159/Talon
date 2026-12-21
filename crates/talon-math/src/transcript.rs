@@ -1,4 +1,4 @@
-//! FIPS-202 Keccak-f[1600] / SHAKE256 Fiat–Shamir transcript & deterministic SplitMix64 PRNG.
+//! FIPS-202 Keccak-f\[1600\] / SHAKE256 Fiat–Shamir transcript & deterministic SplitMix64 PRNG.
 //!
 //! Zero external dependencies, domain-separated, deterministic across platforms.
 
@@ -22,7 +22,7 @@ const PI: [usize; 24] = [
     10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
 ];
 
-/// Keccak-f[1600] permutation.
+/// Keccak-f\[1600\] permutation.
 pub fn keccak_f1600(st: &mut [u64; 25]) {
     for &rc in &RC {
         let mut c = [0u64; 5];

@@ -2,7 +2,7 @@
 //!
 //! **Kestrel**: Multi-stage linear-time post-quantum lattice polynomial commitment scheme
 //! with non-circular modular Kane–Nelson denominator reset over $q = 2^{64} - 59$
-//! and $R_q = \Z_q[Y]/(Y^{128} + 1)$.
+//! and $R_q = \Z_q\[Y\]/(Y^{128} + 1)$.
 //!
 //! - **Zero FFTs, zero LaBRADOR recursion, zero Gaussian JL heuristics.**
 //! - **Linear homomorphism:** [`KestrelCommitment::combine_add`] adds commitments over $R_q^\kappa$.
@@ -218,4 +218,83 @@ pub fn verify_fused_with_seed(
             seed,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tail::Q32SisNode;
+    use talon_math::error::WireError;
+    use talon_math::field::q64::eval_mle_i64_q64_lsb;
+    use talon_math::ring::r64_q32::Q32_P;
+    use talon_math::wire::{ByteReader, ByteWriter};
+
+    #[test]
+    fn all_tail_modes_share_identical_commitment_and_verify() {
+        let seed = [0x42u8; 32];
+        let m_len = 1usize << 18;
+        let w: Vec<i64> = (0..m_len).map(|i| ((i * 17 + 3) % 3) as i64 - 1).collect();
+        let r: Vec<Q64Ext> = (0..18)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 11) * 1_000_003,
+                c1: (i as u64 + 29) * 999_983,
+            })
+            .collect();
+        let claim = eval_mle_i64_q64_lsb(&w, &r);
+        let cfg = ProverConfig::default();
+
+        let modes = [
+            TailMode::Q64,
+            TailMode::Compact36,
+            TailMode::Compact32,
+            TailMode::Ultra,
+        ];
+        let mut expected_comm_bytes: Option<Vec<u8>> = None;
+        for mode in modes {
+            let params = KestrelParams::setup_with_tail_mode(
+                &seed,
+                m_len,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                mode,
+            );
+            let state = commit(&params, &w, &cfg);
+            let comm_bytes = state.commitment.to_bytes();
+            match &expected_comm_bytes {
+                None => expected_comm_bytes = Some(comm_bytes),
+                Some(prev) => assert_eq!(
+                    prev, &comm_bytes,
+                    "commitment must be byte-identical across all TailModes (mismatch on {mode:?})"
+                ),
+            }
+            let proof = open(&params, &state, &w, &r, claim, &cfg);
+            verify(&params, &state.commitment, &r, claim, &proof, &cfg)
+                .unwrap_or_else(|e| panic!("verify failed for {mode:?}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn q32_sis_node_rejects_non_canonical_and_truncated_wire() {
+        let mut node = Q32SisNode::zero(1);
+        node.polys[0][0] = Q32_P;
+        let mut w = ByteWriter::new();
+        node.write_to(&mut w);
+        let bytes = w.into_bytes();
+        let mut r = ByteReader::new(&bytes);
+        assert!(matches!(
+            Q32SisNode::read_from(&mut r, 1),
+            Err(WireError::NonCanonicalFieldElement)
+        ));
+
+        let valid = Q32SisNode::zero(1);
+        let mut w_valid = ByteWriter::new();
+        valid.write_to(&mut w_valid);
+        let valid_bytes = w_valid.into_bytes();
+        let mut short_r = ByteReader::new(&valid_bytes[..valid_bytes.len() - 1]);
+        assert!(matches!(
+            Q32SisNode::read_from(&mut short_r, 1),
+            Err(WireError::UnexpectedEof)
+        ));
+    }
 }

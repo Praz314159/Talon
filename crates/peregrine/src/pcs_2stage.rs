@@ -515,7 +515,6 @@ fn ring_mac_unreduced_i32_64(w: &mut [i32; 128], y: &[i64], c: &[i8; KESTREL_D])
                 _ => {}
             }
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -1050,7 +1049,7 @@ impl GlTreeAjtai {
             let nt = talon_math::config::num_threads()
                 .min(n_leaves / 2)
                 .max(1);
-            let ch = (n_leaves + nt - 1) / nt;
+            let ch = n_leaves.div_ceil(nt);
             let mut res = vec![GlSisNode::zero(); n_leaves];
             talon_math::config::par_scope(|s| {
                 for (tid, dst) in res.chunks_mut(ch).enumerate() {
@@ -1079,7 +1078,7 @@ impl GlTreeAjtai {
                 let nt = talon_math::config::num_threads()
                     .min(half / 2)
                     .max(1);
-                let ch = (half + nt - 1) / nt;
+                let ch = half.div_ceil(nt);
                 let mut next = vec![GlSisNode::zero(); half];
                 let prev = &nodes;
                 talon_math::config::par_scope(|s| {
@@ -1241,7 +1240,7 @@ impl GlTreeAjtai {
                 let nt = talon_math::config::num_threads()
                     .min(nodes.len() / 2)
                     .max(1);
-                let ch = (nodes.len() + nt - 1) / nt;
+                let ch = nodes.len().div_ceil(nt);
                 let prev = &nodes;
                 talon_math::config::par_scope(|s| {
                     for (tid, dst) in next.chunks_mut(ch * 2).enumerate() {
@@ -1270,7 +1269,7 @@ impl GlTreeAjtai {
             let nt = talon_math::config::num_threads()
                 .min(nodes.len() / 2)
                 .max(1);
-            let ch = (nodes.len() + nt - 1) / nt;
+            let ch = nodes.len().div_ceil(nt);
             let nodes_ref = &nodes;
             talon_math::config::par_scope(|s| {
                 for (tid, dst) in out.chunks_mut(ch * leaf_len).enumerate() {
@@ -1538,7 +1537,7 @@ impl GlTreeAjtai32 {
             let nt = talon_math::config::num_threads()
                 .min(n_leaves)
                 .max(1);
-            let ch = (n_leaves + nt - 1) / nt;
+            let ch = n_leaves.div_ceil(nt);
             let mut res = vec![GlSisNode::zero(); n_leaves];
             talon_math::config::par_scope(|s| {
                 for (tid, dst) in res.chunks_mut(ch).enumerate() {
@@ -1566,7 +1565,7 @@ impl GlTreeAjtai32 {
                 let nt = talon_math::config::num_threads()
                     .min(half)
                     .max(1);
-                let ch = (half + nt - 1) / nt;
+                let ch = half.div_ceil(nt);
                 let mut next = vec![GlSisNode::zero(); half];
                 let prev = &nodes;
                 talon_math::config::par_scope(|s| {
@@ -1789,7 +1788,7 @@ pub fn prove_deg2_gl2_small(
         let nt = talon_math::config::num_threads()
             .min(half0 / 2048)
             .max(1);
-        let chunk = (half0 + nt - 1) / nt;
+        let chunk = half0.div_ceil(nt);
         let mut partials = vec![(Gl2Acc::ZERO, Gl2Acc::ZERO); nt];
         let a_ref = &a;
         talon_math::config::par_scope(|s| {
@@ -1856,7 +1855,7 @@ pub fn prove_deg2_gl2_small(
     let mut b = vec![Gl2::ZERO; half0];
     if half0 >= 2048 && talon_math::config::num_threads() > 1 {
         let nt = talon_math::config::num_threads().min(half0 / 1024).max(1);
-        let chunk = (half0 + nt - 1) / nt;
+        let chunk = half0.div_ceil(nt);
         let a_ref = &a;
         talon_math::config::par_scope(|s| {
             for (tid, (a_dst, b_dst)) in a_next
@@ -1923,7 +1922,7 @@ pub fn prove_deg2_gl2_small(
             1
         };
         let (g0, g2) = if nt_rd > 1 {
-            let chunk = (half + nt_rd - 1) / nt_rd;
+            let chunk = half.div_ceil(nt_rd);
             let a_ref = &a;
             let b_ref = &b;
             let partials: Vec<(Gl2, Gl2)> = talon_math::config::par_map_range(nt_rd, |tid| {
@@ -1996,7 +1995,7 @@ pub fn prove_deg2_gl2_small(
         rounds.push(SumcheckRoundDeg2Gl2 { g0, g2 });
         ch.push(r);
         if nt_rd > 1 {
-            let chunk = (half + nt_rd - 1) / nt_rd;
+            let chunk = half.div_ceil(nt_rd);
             let mut a_new = vec![Gl2::ZERO; half];
             let mut b_new = vec![Gl2::ZERO; half];
             let a_ref = &a;
@@ -2151,16 +2150,16 @@ impl GlTail32Opening {
             }
         }
         // Enforced signed 21-bit range (`|v| < 2^20`) -> exact 21 bits/int = 5,376 B = 5.25 KiB!
-        bytes += (self.leaf.len() * 21 + 7) / 8;
+        bytes += (self.leaf.len() * 21).div_ceil(8);
         bytes
     }
 }
 
 #[inline(always)]
 fn fast_mod_12289(v: i64, fp0: ExtFieldParams) -> u32 {
-    if v >= 0 && v < 12289 {
+    if (0..12289).contains(&v) {
         v as u32
-    } else if v >= -12288 && v < 0 {
+    } else if (-12288..0).contains(&v) {
         (v + 12289) as u32
     } else {
         fp0.reduce_i64(v)
@@ -2691,7 +2690,7 @@ fn verify_gl_tail_32(
     // Strict signed 21-bit wire bound (`|v| < 2^20`) AND L2 norm bound (`||leaf||_2 <= 2^22` -> 132.1b PQ!)
     let mut l2_sq: u128 = 0;
     for &v in &opening.leaf {
-        if v < -TAIL_LEAF_MAX_ABS || v >= TAIL_LEAF_MAX_ABS {
+        if !(-TAIL_LEAF_MAX_ABS..TAIL_LEAF_MAX_ABS).contains(&v) {
             return Err("kt32 leaf exceeds 21-bit wire bound");
         }
         let av = v.unsigned_abs() as u128;
@@ -2878,7 +2877,7 @@ impl KestrelPcs {
         let nt = talon_math::config::num_threads()
             .min(n_cols)
             .max(1);
-        let ch = (n_cols + nt - 1) / nt;
+        let ch = n_cols.div_ceil(nt);
         talon_math::config::par_scope(|s| {
             for (tid, dst) in t_hat.chunks_mut(ch * col_stride).enumerate() {
                 let start = tid * ch;
@@ -2939,7 +2938,7 @@ impl KestrelPcs {
         let nt = talon_math::config::num_threads()
             .min(n_cols)
             .max(1);
-        let ch = (n_cols + nt - 1) / nt;
+        let ch = n_cols.div_ceil(nt);
         let m_per = self.m_per;
         talon_math::config::par_scope(|s| {
             for (tid, dst) in t_hat_w.chunks_mut(ch * col_stride).enumerate() {
@@ -3069,7 +3068,7 @@ impl KestrelPcs {
         let nt = talon_math::config::num_threads()
             .min(self.m1)
             .max(1);
-        let ch_m1 = (self.m1 + nt - 1) / nt;
+        let ch_m1 = self.m1.div_ceil(nt);
         talon_math::config::par_scope(|s| {
             let eq0_ref = &eq_row0;
             let eqh_ref = &eq_rowh;
@@ -3157,7 +3156,7 @@ impl KestrelPcs {
         let nt_r = talon_math::config::num_threads()
             .min(self.r1 / 16)
             .max(1);
-        let ch_r = (self.r1 + nt_r - 1) / nt_r;
+        let ch_r = self.r1.div_ceil(nt_r);
         talon_math::config::par_scope(|s| {
             let c1_ref = &c1;
             for (tid, dst) in w1.chunks_mut(ch_r * KESTREL_D).enumerate() {
@@ -3185,7 +3184,7 @@ impl KestrelPcs {
                             );
                         }
                         if let Some(ec) = e_compact {
-                            if row % 8 == 0 {
+                            if row.is_multiple_of(8) {
                                 let sig_in_col = row / 8;
                                 for j in 0..m_per {
                                     let off = j * e_col_len + sig_in_col * 4;
@@ -3244,7 +3243,7 @@ impl KestrelPcs {
             let nt2 = talon_math::config::num_threads()
                 .min(self.m2)
                 .max(1);
-            let ch2 = (self.m2 + nt2 - 1) / nt2;
+            let ch2 = self.m2.div_ceil(nt2);
             let active_slice = &mut t_hat_2_pad[..self.t2_polys * KESTREL_D];
             for (tid, dst) in active_slice.chunks_mut(ch2 * col2_stride).enumerate() {
                 let start = tid * ch2;
@@ -3305,7 +3304,7 @@ impl KestrelPcs {
             let nt2 = talon_math::config::num_threads()
                 .min(self.m2)
                 .max(1);
-            let ch2 = (self.m2 + nt2 - 1) / nt2;
+            let ch2 = self.m2.div_ceil(nt2);
             let active_z2 = &mut z2_pad[..self.m2 * z_col_stride];
             let w2_ref = &w2;
             let eq0_ref = &eq2_row0;
@@ -3347,7 +3346,7 @@ impl KestrelPcs {
             let nt_r2 = talon_math::config::num_threads()
                 .min(self.r2 / 8)
                 .max(1);
-            let ch_r2 = (self.r2 + nt_r2 - 1) / nt_r2;
+            let ch_r2 = self.r2.div_ceil(nt_r2);
             let w2_ref = &w2;
             let c2_ref = &c2;
             let m2 = self.m2;
@@ -3605,7 +3604,7 @@ impl KestrelPcs {
         let nt = talon_math::config::num_threads()
             .min(self.m1)
             .max(1);
-        let ch_m = (self.m1 + nt - 1) / nt;
+        let ch_m = self.m1.div_ceil(nt);
         let z1_slice = &mut l_vec[z1_off..z1_off + self.m1 * z_col_stride];
         let m_per = self.m_per;
         talon_math::config::par_scope(|s| {

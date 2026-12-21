@@ -86,7 +86,7 @@ impl Kn32x32 {
         debug_assert!(w.len() >= n);
         let (k0, k1) = self.keys();
         const CHUNK: usize = 8192;
-        let n_chunks = (n + CHUNK - 1) / CHUNK;
+        let n_chunks = n.div_ceil(CHUNK);
 
         let partials: Vec<[i128; KN_OUT]> = if n_chunks >= 2 {
             par_map_range(n_chunks, |ci| {
@@ -346,7 +346,7 @@ impl Kn32x32 {
         }
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
-            let blk = (n + nt - 1) / nt;
+            let blk = n.div_ceil(nt);
             par_for_chunks_mut(&mut dst[..n], blk, |t, chunk| {
                 let base = t * blk;
                 for (off, slot) in chunk.iter_mut().enumerate() {
@@ -378,7 +378,7 @@ impl Kn32x32 {
         let eq_lo = build_eq_table_q64_lsb(&r[..lo_bits]);
         let eq_hi = build_eq_table_q64_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits;
-        let n_hi = (n + lo_len - 1) / lo_len;
+        let n_hi = n.div_ceil(lo_len);
 
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
@@ -464,7 +464,7 @@ impl Kn2Level {
         let target = (32.0 * (active_len as f64).sqrt()).ceil() as usize;
         let n_in = target.next_power_of_two().max(1024).min(padded_len);
         let log_n_in = n_in.trailing_zeros() as usize;
-        let m_blks = (active_len + n_in - 1) / n_in;
+        let m_blks = active_len.div_ceil(n_in);
         let p1 = Kn32x32::sample(tr, label, n_in);
         let p2 = Kn32x32::sample(tr, label, m_blks * KN_OUT);
         Self {
@@ -768,7 +768,7 @@ impl Kn32x32 {
         }
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
-            let blk = (n + nt - 1) / nt;
+            let blk = n.div_ceil(nt);
             par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
                 let base = cid * blk;
                 for (j, slot) in slice.iter_mut().enumerate() {
@@ -798,7 +798,7 @@ impl Kn32x32 {
         let eq_lo = build_eq_table_q36_lsb(&r[..lo_bits]);
         let eq_hi = build_eq_table_q36_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits;
-        let n_hi = (n + lo_len - 1) / lo_len;
+        let n_hi = n.div_ceil(lo_len);
 
         let mut eta_t = [[0i64; 4]; KN_OUT];
         for i in 0..KN_OUT {

@@ -10,9 +10,9 @@ pub struct NttPlan {
     pub log_n: usize,
     pub n_inv: u32,
     pub q_inv_31: i32,
-    /// Bit-reversed forward twiddles w[k] in [0, q)
+    /// Bit-reversed forward twiddles w\[k\] in [0, q)
     pub fwd_w: Vec<i32>,
-    /// Precomputed round(w[k] * 2^31 / q) for single-cycle NEON `vqrdmulhq_s32`
+    /// Precomputed round(w\[k\] * 2^31 / q) for single-cycle NEON `vqrdmulhq_s32`
     pub fwd_w_bar: Vec<i32>,
     /// Gentleman-Sande inverse twiddles
     pub inv_w: Vec<i32>,
@@ -100,7 +100,6 @@ impl NttPlan {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             self.forward_neon(a);
-            return;
         }
         #[cfg(target_arch = "x86_64")]
         {

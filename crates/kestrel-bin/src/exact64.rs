@@ -34,12 +34,12 @@ struct PrimeNtt648U64 {
 }
 
 fn is_prime_u64(n: u64) -> bool {
-    if n < 2 || n % 2 == 0 {
+    if n < 2 || n.is_multiple_of(2) {
         return n == 2;
     }
     let mut d = 3u64;
     while d * d <= n {
-        if n % d == 0 {
+        if n.is_multiple_of(d) {
             return false;
         }
         d += 2;
@@ -387,9 +387,9 @@ impl ExactS648Mul64 {
         r_s: usize,
     ) -> [[i64; S648_D]; 2] {
         let n_chunks = num_threads().min(r_s).max(1);
-        let chunk_sz = (r_s + n_chunks - 1) / n_chunks;
+        let chunk_sz = r_s.div_ceil(n_chunks);
         let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<([[[u64; 8]; S648_N81]; 2], [[[u64; 8]; S648_N81]; 2])> =
+        let partials: Vec<_> =
             par_map_range(n_chunks, |ci| {
                 let start = ci * chunk_sz;
                 let end = (start + chunk_sz).min(r_s);
@@ -498,9 +498,9 @@ impl ExactS648Mul64 {
         r_s: usize,
     ) -> [i64; S648_D] {
         let n_chunks = num_threads().min(r_s).max(1);
-        let chunk_sz = (r_s + n_chunks - 1) / n_chunks;
+        let chunk_sz = r_s.div_ceil(n_chunks);
         let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<([[u64; 8]; S648_N81], [[u64; 8]; S648_N81])> =
+        let partials: Vec<_> =
             par_map_range(n_chunks, |ci| {
                 let start = ci * chunk_sz;
                 let end = (start + chunk_sz).min(r_s);
@@ -594,9 +594,9 @@ impl ExactS648Mul64 {
     ) -> [[i64; S648_D]; NC] {
         let m_s = t_cols.len();
         let n_chunks = num_threads().min(m_s).max(1);
-        let chunk_sz = (m_s + n_chunks - 1) / n_chunks;
+        let chunk_sz = m_s.div_ceil(n_chunks);
         let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<([[[u64; 8]; S648_N81]; NC], [[[u64; 8]; S648_N81]; NC])> =
+        let partials: Vec<_> =
             par_map_range(n_chunks, |ci| {
                 let start = ci * chunk_sz;
                 let end = (start + chunk_sz).min(m_s);

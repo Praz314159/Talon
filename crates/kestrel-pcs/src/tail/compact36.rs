@@ -284,7 +284,7 @@ impl Q36TreeAjtai {
     pub fn commit_leaf_i64(&self, leaf: &[i64]) -> Q36SisNode {
         let lp = self.leaf_polys;
         let k = self.kappa;
-        let active_p = (leaf.len() + R64_D - 1) / R64_D;
+        let active_p = leaf.len().div_ceil(R64_D);
         let active_p = active_p.min(lp);
         if active_p == 0 || leaf.iter().all(|&v| v == 0) {
             return Q36SisNode::zero(k);
@@ -516,7 +516,7 @@ pub struct CompactPolyBlock {
 
 impl CompactPolyBlock {
     fn new(offset: usize, size: usize) -> Self {
-        debug_assert!(size.is_power_of_two() && offset % size == 0);
+        debug_assert!(size.is_power_of_two() && offset.is_multiple_of(size));
         Self {
             offset,
             size,
@@ -632,7 +632,7 @@ impl CompactTailParams {
         while cur_active_polys > 1024 && st_idx < 3 {
             let r_i = 8usize.min(cur_in_polys / 16).max(4);
             let n_i = cur_in_polys / r_i;
-            let r_active = (cur_active_polys + n_i - 1) / n_i;
+            let r_active = cur_active_polys.div_ceil(n_i);
             let beta_in = (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.35).ceil() as u128;
 
             // Folded witness RMS: W_0 + sum_{j=1}^{r_active-1} c_j * W_j, ||c_j||_2^2 = 72
@@ -659,7 +659,7 @@ impl CompactTailParams {
                 }
                 items.push((r_len * 4 * CT_ELL_TH, BlkKind::Z(rc_idx)));
             }
-            items.sort_by(|a, b| b.0.cmp(&a.0));
+            items.sort_by_key(|b| std::cmp::Reverse(b.0));
 
             let mut cursor = 0usize;
             let mut w_block = CompactPolyBlock::new(0, 1);
@@ -843,7 +843,7 @@ pub struct CompactTailProof {
     pub stages: Vec<CompactStageProof>,
     /// `leaf_arity - 1` chunk commitments `u_0 .. u_{arity-2}` (last derived from `u_leaf`).
     pub leaf_chunk_nodes: Vec<Q36SisNode>,
-    /// `leaf_arity` chunk evaluation polynomials $Z_0 \dots Z_{\mathrm{arity}-1} \in \F_{q_{36}^4}[X]/(X^{64}+1)$.
+    /// `leaf_arity` chunk evaluation polynomials $Z_0 \dots Z_{\mathrm{arity}-1} \in \F_{q_{36}^4}\[X\]/(X^{64}+1)$.
     pub leaf_chunk_zs: Vec<[Q36Ext4; R64_D]>,
     /// Final folded leaf vector `z_leaf` (`leaf_polys * 64` signed integers, Golomb–Rice).
     pub leaf: Vec<i64>,
@@ -866,10 +866,12 @@ pub struct CompactTailWireBreakdown {
 
 impl CompactTailProof {
     pub fn wire_breakdown(&self) -> CompactTailWireBreakdown {
-        let mut b = CompactTailWireBreakdown::default();
-        b.u_init_bytes = self.u_init.wire_bytes();
-        b.y0_bytes = golomb_rice_i64_bytes(&self.y_0);
-        b.limb_bridge_bytes = golomb_rice_i64_bytes(&self.limb_dots) + self.limb_sc.wire_bytes();
+        let mut b = CompactTailWireBreakdown {
+            u_init_bytes: self.u_init.wire_bytes(),
+            y0_bytes: golomb_rice_i64_bytes(&self.y_0),
+            limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots) + self.limb_sc.wire_bytes(),
+            ..Default::default()
+        };
         for st in &self.stages {
             b.stage_nodes_bytes += st.u_next.wire_bytes();
             b.stage_kn_bytes += golomb_rice_i64_bytes(&st.y_next);
@@ -1522,7 +1524,7 @@ fn compute_limb_dots(r_q64: &[Q64Ext], w: &[i64]) -> (Vec<Q64Ext>, [i64; 16]) {
     let n = w.len();
     let dots = if n >= 8192 && num_threads() > 1 {
         let nt = num_threads();
-        let blk = (n + nt - 1) / nt;
+        let blk = n.div_ceil(nt);
         let parts: Vec<[i128; 16]> = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(n);
@@ -1586,7 +1588,7 @@ fn build_limb_linear_vec(eq_q64: &[Q64Ext], rhos: &[Q36Ext4]) -> Vec<Q36Ext4> {
     };
     if n >= 8192 && num_threads() > 1 {
         let nt = num_threads();
-        let blk = (n + nt - 1) / nt;
+        let blk = n.div_ceil(nt);
         par_for_chunks_mut(&mut out, blk, |tid, slice| fill(tid * blk, slice));
     } else {
         fill(0, &mut out);

@@ -1,6 +1,6 @@
 #![allow(unused_unsafe)]
 //! **14-Bit RNS Exact 648-Point Cyclotomic NTT** over the superring
-//! $S = \Z[Y] / (Y^{648} - Y^{324} + 1)$ (conductor $1944 = 2^3 \cdot 3^5$).
+//! $S = \Z\[Y\] / (Y^{648} - Y^{324} + 1)$ (conductor $1944 = 2^3 \cdot 3^5$).
 //!
 //! Designed for Stage-1 of `Kestrel-Bin` v2:
 //! - Three fully-splitting `< 2^{15}` primes $p_\ell \equiv 1 \pmod{1944}$:
@@ -11,7 +11,7 @@
 //!   - Levels 3–6 (`81 -> 27 -> 9 -> 3 -> 1`) run 4 in-register radix-3 stages across all
 //!     8 blocks simultaneously in one `int16x8_t` NEON register (3-instruction Kyber `fqmul`
 //!     + 3-instruction signed `barrett`).
-//! - Exact $R^{(3)} = \Z[X]/(X^{162} + X^{81} + 1) \hookrightarrow S$ embedding via
+//! - Exact $R^{(3)} = \Z\[X\]/(X^{162} + X^{81} + 1) \hookrightarrow S$ embedding via
 //!   $X \mapsto -Y^4$: packs 4 elements of $\F_{2^{162}}$ into 1 element of $S$ with zero
 //!   cross-talk under $R^{(3)}$-challenge multiplication.
 
@@ -39,7 +39,7 @@ pub fn has_avx512bw() -> bool {
     }
 }
 
-/// Degree of the cyclotomic superring $S = \Z[Y]/(Y^{648} - Y^{324} + 1)$.
+/// Degree of the cyclotomic superring $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$.
 pub const S648_D: usize = 648;
 /// Number of size-81 blocks after Levels 0–2 (`648 = 8 * 81`).
 pub const S648_N81: usize = 81;
@@ -385,7 +385,7 @@ impl MontPair16x8 {
 // 3. Exact 648-Point Cyclotomic NTT Engine for one prime `p_l`
 // =============================================================================
 
-/// Exact 648-point cyclotomic NTT for $S = \Z_{p}[Y]/(Y^{648} - Y^{324} + 1)$.
+/// Exact 648-point cyclotomic NTT for $S = \Z_{p}\[Y\]/(Y^{648} - Y^{324} + 1)$.
 ///
 /// Coefficient layout in the NTT domain: `[I16x8; 81]` where slot `(idx, lane)`
 /// (`idx in 0..81`, `lane in 0..8`) is the evaluation of $f(Y)$ at one of the
@@ -1941,9 +1941,15 @@ impl S648PrimeNtt {
     }
 }
 
-/// Complete 3-prime 14/15-bit RNS NTT engine for $S = \Z[Y]/(Y^{648} - Y^{324} + 1)$.
+/// Complete 3-prime 14/15-bit RNS NTT engine for $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$.
 pub struct S648RnsNtt {
     pub primes: [S648PrimeNtt; S648_NUM_PRIMES],
+}
+
+impl Default for S648RnsNtt {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl S648RnsNtt {
@@ -2216,7 +2222,7 @@ pub fn pack_witness_f2_to_s648(w1: &[F2_162]) -> Vec<[u8; S648_N81]> {
     let n_s = w1.len() / 4;
     let mut out = vec![[0u8; S648_N81]; n_s];
     let n_threads = crate::config::num_threads().min(16).min(n_s.max(1));
-    let chunk = (n_s + n_threads - 1) / n_threads;
+    let chunk = n_s.div_ceil(n_threads);
     crate::config::par_scope(|s| {
         for (ti, dst_chunk) in out.chunks_mut(chunk).enumerate() {
             let start = ti * chunk;
@@ -2399,7 +2405,7 @@ pub fn pack_4_f2_162_to_s648_bytes(elems: &[F2_162; 4]) -> [u8; S648_N81] {
 }
 
 /// Extract the 4 $R^{(3)}$ integer polynomials $\pi_u(g)$ from $g \in S$:
-/// $\pi_u(g)[c] = (-1)^c \cdot g[4c + u]$ for $c \in [0, 162)$, $u \in [0, 4)$.
+/// $\pi_u(g)\[c\] = (-1)^c \cdot g[4c + u]$ for $c \in [0, 162)$, $u \in [0, 4)$.
 /// Under $X \mapsto -Y^4$, $\pi_u(c(-Y^4) \cdot g(Y)) = c(X) \cdot \pi_u(g)(X)$ identically over $\Z$!
 #[inline]
 pub fn unpack_s648_to_4_r162_i64(g: &[i64; S648_D]) -> [[i64; R162_D]; 4] {
@@ -2421,11 +2427,11 @@ pub fn unpack_s648_to_4_r162_i64(g: &[i64; S648_D]) -> [[i64; R162_D]; 4] {
     out
 }
 
-/// Signed weight-40 challenge in $R^{(3)} = \Z[X]/(X^{162} + X^{81} + 1)$:
+/// Signed weight-40 challenge in $R^{(3)} = \Z\[X\]/(X^{162} + X^{81} + 1)$:
 /// - Support has exact weight 40 ($\binom{162}{40} > 2^{130.9}$).
 /// - Signs in $\{-1, +1\}$ are a deterministic function of the support (LaBinius §5.1.3),
 ///   guaranteeing **injectivity modulo 2**: distinct challenges always satisfy $c - c' \notin 2 R^{(3)}$!
-/// - Embeds into $S = \Z[Y]/(Y^{648} - Y^{324} + 1)$ via $X \mapsto -Y^4$.
+/// - Embeds into $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$ via $X \mapsto -Y^4$.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Challenge162Signed {
     /// Sorted support indices in `0..162`.
@@ -2513,7 +2519,7 @@ impl Challenge162Signed {
         F2_162 { w }
     }
 
-    /// Embed $c(X) \in R^{(3)}$ into $S = \Z[Y]/(Y^{648} - Y^{324} + 1)$ via $X \mapsto -Y^4$:
+    /// Embed $c(X) \in R^{(3)}$ into $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$ via $X \mapsto -Y^4$:
     /// coefficient `4 * k` receives `(-1)^k * c[k]`.
     pub fn to_s648_i16(&self) -> [i16; S648_D] {
         let mut out = [0i16; S648_D];
@@ -2549,7 +2555,7 @@ impl Challenge162Signed {
     }
 }
 
-/// Exact schoolbook multiplication in $S = \Z[Y]/(Y^{648} - Y^{324} + 1)$ over $\Z$ (for tests!).
+/// Exact schoolbook multiplication in $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$ over $\Z$ (for tests!).
 pub fn mul_s648_schoolbook_i64(a: &[i64; S648_D], b: &[i64; S648_D]) -> [i64; S648_D] {
     let mut raw = [0i64; 2 * S648_D];
     for i in 0..S648_D {
@@ -2563,9 +2569,7 @@ pub fn mul_s648_schoolbook_i64(a: &[i64; S648_D], b: &[i64; S648_D]) -> [i64; S6
     }
     // Reduce mod (Y^648 - Y^324 + 1): Y^648 = Y^324 - 1, Y^972 = -1
     let mut out = [0i64; S648_D];
-    for i in 0..S648_D {
-        out[i] = raw[i];
-    }
+    out.copy_from_slice(&raw[..S648_D]);
     for i in S648_D..(S648_D + 324) {
         let v = raw[i];
         let r = i - S648_D;

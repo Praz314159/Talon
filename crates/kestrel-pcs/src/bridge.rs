@@ -488,7 +488,7 @@ pub(crate) fn fold_and_decompose_w(
     let col_scalars = r_i * R128_D;
     let nt = num_threads().max(1);
     let band_rows = (r_i / nt).clamp(16, 256).min(r_i).next_power_of_two().min(r_i);
-    let n_bands = (r_i + band_rows - 1) / band_rows;
+    let n_bands = r_i.div_ceil(band_rows);
 
     let fold_band_scalar = |rho_start: usize, b_len: usize| -> Vec<[i64; R128_D]> {
         let mut accs = vec![[0i64; R128_D]; b_len];
@@ -681,7 +681,7 @@ pub(crate) fn fold_and_decompose_w(
 
     #[cfg(not(target_arch = "x86_64"))]
     let bands: Vec<Vec<[i64; R128_D]>> = {
-        let use_gl = m_i >= 8 && m_i <= 4096;
+        let use_gl = (8..=4096).contains(&m_i);
         if use_gl {
             let c_hat: Vec<[u64; R128_D]> = (0..m_i)
                 .map(|j| {

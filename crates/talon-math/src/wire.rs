@@ -60,13 +60,13 @@ pub fn golomb_rice_i64_bytes(slice: &[i64]) -> usize {
     for &v in slice {
         bits += (k as u128) + 1 + ((zigzag_encode(v) >> k) as u128);
     }
-    1 + ((bits + 7) / 8) as usize
+    1 + bits.div_ceil(8) as usize
 }
 
 /// Exact byte count for `count` signed integers packed at `bits_per_elem` bits each.
 #[inline]
 pub const fn packed_signed_bytes(count: usize, bits_per_elem: u32) -> usize {
-    (count * bits_per_elem as usize + 7) / 8
+    (count * bits_per_elem as usize).div_ceil(8)
 }
 
 /// Minimum bit-width `b in 1..=64` such that every `v in slice` satisfies `|v| < 2^{b-1}`

@@ -1019,7 +1019,7 @@ impl Q64TreeAjtai {
         }];
         for lvl in (0..self.depth).rev() {
             let prev = &cur;
-            let pairs: Vec<(Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>)> = if prev.len() >= 8 {
+            let pairs: Vec<_> = if prev.len() >= 8 {
                 par_map_range(prev.len(), |i| {
                     let left = self.apply_m0_adj_ext(lvl, &prev[i]);
                     (left, prev[i].clone())
@@ -1086,7 +1086,7 @@ impl Q64TreeAjtai {
         let mut cur: Vec<Vec<[Q64Ext; R128_D]>> = vec![mk(alpha_left), mk(alpha_right)];
         for lvl in (0..(self.depth - 1)).rev() {
             let prev = &cur;
-            let pairs: Vec<(Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>)> = if prev.len() >= 8 {
+            let pairs: Vec<_> = if prev.len() >= 8 {
                 par_map_range(prev.len(), |i| {
                     let left = self.apply_m0_adj_ext(lvl, &prev[i]);
                     (left, prev[i].clone())

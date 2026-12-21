@@ -185,7 +185,7 @@ impl Q32TreeAjtai {
     pub fn commit_leaf_i64(&self, leaf: &[i64]) -> Q32SisNode {
         let lp = self.leaf_polys;
         let k = self.kappa;
-        let active_p = ((leaf.len() + R64_D - 1) / R64_D).min(lp);
+        let active_p = leaf.len().div_ceil(R64_D).min(lp);
         if active_p == 0 || leaf.iter().all(|&v| v == 0) {
             return Q32SisNode::zero(k);
         }
@@ -628,8 +628,8 @@ impl Q32TreeAjtai {
                     }
                 }
             }
-            if lvl > 0 {
-                if let Some(cv) = cur_v.take() {
+            if lvl > 0
+                && let Some(cv) = cur_v.take() {
                     let sub_lvl = lvl - 1;
                     let rb = r_poly_base[log_leaf + sub_lvl];
                     if rb == Q32Ext4::ONE {
@@ -650,7 +650,6 @@ impl Q32TreeAjtai {
                         }
                     }
                 }
-            }
         }
 
         let mut total = small_leaf_sum;
@@ -824,7 +823,7 @@ impl Compact32TailParams {
                 8usize.min(cur_in_polys / 16).max(4)
             };
             let n_i = cur_in_polys / r_i;
-            let r_active = (cur_active_polys + n_i - 1) / n_i;
+            let r_active = cur_active_polys.div_ceil(n_i);
             let beta_in = (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.25).ceil() as u128;
 
             let rms_z = cur_rms * (1.0 + ((r_active - 1) * Challenge64::L2_SQ) as f64).sqrt();
@@ -895,7 +894,7 @@ impl Compact32TailParams {
                     }
                     items.push((r_len * 4 * C32_ELL_TH, BlkItem::Z(rc_idx)));
                 }
-                items.sort_by(|a, b| b.0.cmp(&a.0));
+                items.sort_by_key(|b| std::cmp::Reverse(b.0));
 
                 let mut row_fills = [0usize; 4];
                 for (sz, kind) in items {
@@ -923,7 +922,7 @@ impl Compact32TailParams {
                 max_row_fill = *row_fills.iter().max().unwrap();
 
                 // Pack t_blocks contiguously inside b_tree (sorted descending by block size for exact alignment!)
-                t_blocks.sort_by(|a, b| b.2.size.cmp(&a.2.size));
+                t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
                 let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
                 let mut t_cur = 0usize;
                 for (_, _, blk) in &t_blocks {
@@ -991,7 +990,7 @@ impl Compact32TailParams {
                     }
                     items.push((r_len * 4 * C32_ELL_TH, BlkItem::Z(rc_idx)));
                 }
-                items.sort_by(|a, b| b.0.cmp(&a.0));
+                items.sort_by_key(|b| std::cmp::Reverse(b.0));
 
                 let mut cursor = 0usize;
                 for (sz, kind) in items {
@@ -1014,7 +1013,7 @@ impl Compact32TailParams {
                 }
                 max_row_fill = cursor;
 
-                t_blocks.sort_by(|a, b| b.2.size.cmp(&a.2.size));
+                t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
                 let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
                 let mut t_cur = 0usize;
                 for (_, _, blk) in &t_blocks {
@@ -1189,10 +1188,12 @@ pub struct Compact32WireBreakdown {
 
 impl Compact32TailProof {
     pub fn wire_breakdown(&self) -> Compact32WireBreakdown {
-        let mut b = Compact32WireBreakdown::default();
-        b.u_init_bytes = self.u_init.wire_bytes();
-        b.y0_bytes = 2 + golomb_rice_i64_bytes(&self.y_0);
-        b.limb_bridge_bytes = golomb_rice_i64_bytes(&self.limb_dots) + self.limb_sc.wire_bytes();
+        let mut b = Compact32WireBreakdown {
+            u_init_bytes: self.u_init.wire_bytes(),
+            y0_bytes: 2 + golomb_rice_i64_bytes(&self.y_0),
+            limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots) + self.limb_sc.wire_bytes(),
+            ..Default::default()
+        };
         for st in &self.stages {
             b.stage_nodes_bytes += st.u_next.wire_bytes();
             b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
@@ -1880,7 +1881,7 @@ fn build_limb_linear_vec(
     };
     if n >= 8192 && num_threads() > 1 {
         let nt = num_threads();
-        let blk = (n + nt - 1) / nt;
+        let blk = n.div_ceil(nt);
         par_for_chunks_mut(&mut out, blk, |tid, slice| fill(tid * blk, slice));
     } else {
         fill(0, &mut out);
@@ -1951,7 +1952,7 @@ fn eval_limb_linear_at(
     };
     if hi_len >= 8 && num_threads() > 1 {
         let nt = num_threads().min(hi_len);
-        let blk = (hi_len + nt - 1) / nt;
+        let blk = hi_len.div_ceil(nt);
         let parts = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(hi_len);

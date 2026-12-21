@@ -153,7 +153,7 @@ fn fold_table_par(src: &[ExtElem], r: ExtElem, fp: ExtFieldParams) -> Vec<ExtEle
         fold_slice_ext(src, &mut out, 0, r, fp);
         return out;
     }
-    let chunk = (half + nt - 1) / nt;
+    let chunk = half.div_ceil(nt);
     crate::config::par_scope(|s| {
         for (t, dst_chunk) in out.chunks_mut(chunk).enumerate() {
             let start = t * chunk;
@@ -174,7 +174,7 @@ fn fold_many_ext_par(srcs: &[&[ExtElem]], r: ExtElem, fp: ExtFieldParams) -> Vec
         }
         return outs;
     }
-    let chunk = (half + nt - 1) / nt;
+    let chunk = half.div_ceil(nt);
     let mut iters: Vec<_> = outs.iter_mut().map(|v| v.chunks_mut(chunk)).collect();
     crate::config::par_scope(|s| {
         for t in 0..nt {
@@ -189,7 +189,7 @@ fn fold_many_ext_par(srcs: &[&[ExtElem]], r: ExtElem, fp: ExtFieldParams) -> Vec
                 break;
             }
             s.spawn(move || {
-                for (src, dst) in srcs.iter().zip(thread_dsts.into_iter()) {
+                for (src, dst) in srcs.iter().zip(thread_dsts) {
                     fold_slice_ext(src, dst, start, r, fp);
                 }
             });
@@ -256,7 +256,7 @@ pub fn prove_unified_small_blocked(
     // --- ROUND 0 (SMALL-VALUE SIMD FAST PATH: V_k are plain i64!) ---
     let half0 = n / 2;
     let nt0 = num_threads_for(half0);
-    let chunk0 = (half0 + nt0 - 1) / nt0;
+    let chunk0 = half0.div_ceil(nt0);
     let mut partial0 = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt0];
 
     crate::config::par_scope(|s| {
@@ -445,7 +445,7 @@ pub fn prove_unified_small_blocked(
     // --- ROUND 1 (FUSED: folds Round 0's `v_small` & `w_tbls` directly while accumulating Round 1!) ---
     let half1 = half0 / 2; // == n / 4
     let nt1 = num_threads_for(half1);
-    let chunk1 = (half1 + nt1 - 1) / nt1;
+    let chunk1 = half1.div_ceil(nt1);
     let mut partials1 = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt1];
 
     let fold_e_rd1 = e_block_shift == 0;
@@ -614,7 +614,7 @@ pub fn prove_unified_small_blocked(
         let cur_len = v_tbls[0].len() / 2; // length after folding rd-1
         let half = cur_len / 2; // pairs in round `rd`
         let nt = num_threads_for(half);
-        let chunk = (half + nt - 1) / nt;
+        let chunk = half.div_ceil(nt);
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt];
 
         let fold_e = rd > e_block_shift;
@@ -827,7 +827,7 @@ pub fn prove_deg2_small(
     // Round 0: small-value fast path!
     let half0 = a.len() / 2;
     let nt0 = num_threads_for(half0);
-    let chunk0 = (half0 + nt0 - 1) / nt0;
+    let chunk0 = half0.div_ceil(nt0);
     let mut partial0 = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt0];
     crate::config::par_scope(|s| {
         for (t, slot) in partial0.iter_mut().enumerate() {
@@ -881,7 +881,7 @@ pub fn prove_deg2_small(
     // Round 1 (fused with Round 0's fold!)
     let half1 = half0 / 2;
     let nt1 = num_threads_for(half1);
-    let chunk1 = (half1 + nt1 - 1) / nt1;
+    let chunk1 = half1.div_ceil(nt1);
     let mut partials1 = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt1];
     let mut next_a = vec![ExtElem::ZERO; half0];
     let mut b = vec![ExtElem::ZERO; half0];
@@ -941,7 +941,7 @@ pub fn prove_deg2_small(
         let cur_len = a.len() / 2;
         let half = cur_len / 2;
         let nt = num_threads_for(half);
-        let chunk = (half + nt - 1) / nt;
+        let chunk = half.div_ceil(nt);
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt];
         let mut na = vec![ExtElem::ZERO; cur_len];
         let mut nb = vec![ExtElem::ZERO; cur_len];
@@ -1017,7 +1017,7 @@ pub fn prove_deg2(
     for _ in 0..n_vars {
         let half = a.len() / 2;
         let nt = num_threads_for(half);
-        let chunk = (half + nt - 1) / nt;
+        let chunk = half.div_ceil(nt);
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO); nt];
         crate::config::par_scope(|s| {
             for (t, slot) in partials.iter_mut().enumerate() {
@@ -1103,7 +1103,7 @@ pub fn prove_deg3(
     for _ in 0..n_vars {
         let half = a.len() / 2;
         let nt = num_threads_for(half);
-        let chunk = (half + nt - 1) / nt;
+        let chunk = half.div_ceil(nt);
         let mut partials = vec![(ExtAcc::ZERO, ExtAcc::ZERO, ExtAcc::ZERO); nt];
         crate::config::par_scope(|s| {
             for (t, slot) in partials.iter_mut().enumerate() {
@@ -1215,7 +1215,7 @@ pub fn build_eq_table_lsb(tau: &[ExtElem], fp: ExtFieldParams) -> Vec<ExtElem> {
             exact = next;
         } else {
             let nt = crate::config::num_threads().min(cur_len / 512).max(1);
-            let chunk = (cur_len + nt - 1) / nt;
+            let chunk = cur_len.div_ceil(nt);
             let mut next = vec![ExtElem::ZERO; cur_len * 2];
             crate::config::par_scope(|s| {
                 for (t, dst) in next.chunks_mut(chunk * 2).enumerate() {

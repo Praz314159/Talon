@@ -2,7 +2,7 @@
 //!
 //! **Kestrel-Bin**: $O(\log M)$-RAM streaming post-quantum binary-field lattice polynomial
 //! commitment scheme over $\F_{2^{162}}$ and the 14/15-bit cyclotomic superring
-//! $S_{648} = \Z[Y]/(Y^{648} - Y^{324} + 1)$, unified with Split-Root `kestrel-pcs`.
+//! $S_{648} = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$, unified with Split-Root `kestrel-pcs`.
 //!
 //! Const-generic over `(KAPPA_S, NP)` with three standard security presets:
 //! - [`KestrelBinV2Params`] (`KAPPA_S = 2, NP = 2`, $q_1 \approx 2^{28.34}$): `120b` PQ Core-SVP.

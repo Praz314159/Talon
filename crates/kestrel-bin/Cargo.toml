@@ -9,3 +9,6 @@ repository.workspace = true
 [dependencies]
 talon-math = { path = "../talon-math" }
 kestrel-pcs = { path = "../kestrel-pcs" }
+
+[lints]
+workspace = true

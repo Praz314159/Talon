@@ -18,3 +18,8 @@ repository = "https://github.com/Praz314159/Talon"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+should_implement_trait = "allow"

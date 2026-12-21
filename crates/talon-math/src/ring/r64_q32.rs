@@ -1,6 +1,6 @@
-//! Native `u64`-arithmetic cyclotomic ring $R_{64} = \Z_{q_{32}}[X]/(X^{64} + 1)$ over the 32-bit
+//! Native `u64`-arithmetic cyclotomic ring $R_{64} = \Z_{q_{32}}\[X\]/(X^{64} + 1)$ over the 32-bit
 //! Crandall prime $q_{32} = 2^{32} - 527 \equiv 17 \pmod{32}$ and its degree-4 extension field
-//! $\F_{q_{32}^4} = \F_{q_{32}}[u]/(u^4 - 3)$ (128-bit soundness, 16-byte canonical elements).
+//! $\F_{q_{32}^4} = \F_{q_{32}}\[u\]/(u^4 - 3)$ (128-bit soundness, 16-byte canonical elements).
 //!
 //! Because $q_{32} < 2^{32}$, every base-field product fits natively in `u64` (zero `u128` anywhere!),
 //! and carry-free `SlotAcc64Q32` accumulates `(lo32, hi32)` halves in `u64` with one final Crandall
@@ -23,7 +23,7 @@ pub const Q32_C: u64 = 527;
 pub const Q32_BITS: u32 = 32;
 /// Primitive 16-th root of unity $\omega \in \F_{q_{32}}$ ($\omega^8 \equiv -1 \pmod{q_{32}}$).
 pub const Q32_OMEGA16: u32 = 934_114_644;
-/// Non-residue $g = 3$ defining $\F_{q_{32}^4} = \F_{q_{32}}[u]/(u^4 - 3)$.
+/// Non-residue $g = 3$ defining $\F_{q_{32}^4} = \F_{q_{32}}\[u\]/(u^4 - 3)$.
 pub const Q32_EXT_NR: u64 = 3;
 
 // =============================================================================
@@ -320,7 +320,7 @@ impl Q32Ext4 {
         self.scale(q32_from_i64(s))
     }
 
-    /// Fast multiplication in $\F_{q_{32}}[u]/(u^4 - 3)$ using 4 Crandall reductions instead of 20.
+    /// Fast multiplication in $\F_{q_{32}}\[u\]/(u^4 - 3)$ using 4 Crandall reductions instead of 20.
     #[inline(always)]
     pub const fn mul(self, rhs: Self) -> Self {
         let a0 = self.c[0] as u64;
@@ -566,8 +566,8 @@ pub fn prove_deg2_q32_small(
             Q32Ext4 {
                 c: std::array::from_fn(|l| {
                     let v = arr[l];
-                    let rem = v.rem_euclid(Q32_P64 as i128) as u32;
-                    rem
+                    
+                    v.rem_euclid(Q32_P64 as i128) as u32
                 }),
             }
         };
@@ -575,7 +575,7 @@ pub fn prove_deg2_q32_small(
     };
     let (g0_0, g2_0) = if half0 >= 4096 && num_threads() > 1 {
         let chunks = num_threads().min(half0 / 1024).max(1);
-        let csz = (half0 + chunks - 1) / chunks;
+        let csz = half0.div_ceil(chunks);
         let partials = par_map_range(chunks, |cid| {
             let lo = cid * csz;
             let hi = (lo + csz).min(half0);
@@ -638,7 +638,7 @@ pub fn prove_deg2_q32_small(
         let mut s2 = Q32Ext4::ZERO;
         if half >= 4096 && num_threads() > 1 {
             let chunks = num_threads().min(half / 1024).max(1);
-            let csz = (half + chunks - 1) / chunks;
+            let csz = half.div_ceil(chunks);
             let partials: Vec<(Q32Ext4, Q32Ext4)> = par_map_range(chunks, |cid| {
                 let lo = cid * csz;
                 let hi = (lo + csz).min(half);
@@ -801,7 +801,7 @@ impl SlotAcc64Q32 {
 pub struct PartialNtt64Q32 {
     pub slot_roots: [u32; R64_SLOTS],
     /// Monomial twist tables for the exact CRT ring isomorphism $\Psi: R_{64} \xrightarrow{\sim} \K_0^8$
-    /// where $\K_0 = \F_{q_{32}}[Y]/(Y^8 - \omega_{16})$: slot $s$ maps $X^j \mapsto \text{mul} \cdot Y^{\text{idx}}$.
+    /// where $\K_0 = \F_{q_{32}}\[Y\]/(Y^8 - \omega_{16})$: slot $s$ maps $X^j \mapsto \text{mul} \cdot Y^{\text{idx}}$.
     pub slot_twist_idx: [[usize; R64_SLOT_DEG]; R64_SLOTS],
     pub slot_twist_mul: [[u32; R64_SLOT_DEG]; R64_SLOTS],
     pub slot_untwist_idx: [[usize; R64_SLOT_DEG]; R64_SLOTS],
@@ -1024,7 +1024,7 @@ pub fn challenge64_mac_q32(c: &Challenge64, dst: &mut [u32; R64_D], src: &[u32; 
     }
 }
 
-/// Sparse negacyclic multiply-accumulate over $\F_{q_{32}^4}[X]/(X^{64}+1)$: `dst += c * src`.
+/// Sparse negacyclic multiply-accumulate over $\F_{q_{32}^4}\[X\]/(X^{64}+1)$: `dst += c * src`.
 #[inline]
 pub fn challenge64_mac_q32_ext4(c: &Challenge64, dst: &mut [Q32Ext4; R64_D], src: &[Q32Ext4; R64_D]) {
     let mut acc = [Q32Ext4Acc::default(); R64_D];
@@ -1047,7 +1047,7 @@ pub fn challenge64_mac_q32_ext4(c: &Challenge64, dst: &mut [Q32Ext4; R64_D], src
 // 6. 8-Slot CRT Field K_0 = F_{q_{32}}[Y]/(Y^8 - omega_16) (256-bit, 32 B/elem)
 // =============================================================================
 
-/// Element $\sum_{j=0}^7 c_j Y^j \in \K_0 = \F_{q_{32}}[Y]/(Y^8 - \omega_{16})$ ($256$-bit field).
+/// Element $\sum_{j=0}^7 c_j Y^j \in \K_0 = \F_{q_{32}}\[Y\]/(Y^8 - \omega_{16})$ ($256$-bit field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Q32Ext8 {
     pub c: [u32; 8],
@@ -1147,7 +1147,7 @@ impl Q32Ext8 {
         Self { c }
     }
 
-    /// Fast multiplication in $\K_0 = \F_{q_{32}}[Y]/(Y^8 - \omega_{16})$ via flat `u128` convolution
+    /// Fast multiplication in $\K_0 = \F_{q_{32}}\[Y\]/(Y^8 - \omega_{16})$ via flat `u128` convolution
     /// (specialised 67-bit Crandall reduction: zero `x3` term).
     #[inline(always)]
     pub const fn mul(self, rhs: Self) -> Self {
@@ -1407,7 +1407,7 @@ pub fn prove_deg2_k0(
         let half = cur / 2;
         let (s0, s2) = if half >= 2048 && num_threads() > 1 {
             let chunks = num_threads().min(half / 512).max(1);
-            let csz = (half + chunks - 1) / chunks;
+            let csz = half.div_ceil(chunks);
             let parts: Vec<(Q32Ext8, Q32Ext8)> = par_map_range(chunks, |cid| {
                 let lo = cid * csz;
                 let hi = (lo + csz).min(half);
