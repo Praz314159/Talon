@@ -1,0 +1,677 @@
+//! Kestrel PCS multi-stage opening prover (`open_inner`, `open_with_seed_inner`, `open_split_inner`, `open_one_hot_with_seed_inner`).
+
+use super::commit::KestrelHalfState;
+use talon_math::config::par_for_chunks_mut;
+use talon_math::field::q64::{
+    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec,
+    prove_deg2_q64_small, Challenge128, Q64Ext, SumcheckProofDeg2Q64,
+    R128_D, R128_LOG_D,
+};
+use talon_math::projections::bin1::{
+    Bin1Proj256, Bin1Proj2Level, BIN1_OUT,
+};
+use talon_math::projections::kane_nelson::{absorb_kn_y, Kn32x32, KnProjection, KN_OUT};
+use talon_math::transcript::Transcript;
+
+use crate::bridge::{
+    absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
+    build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot, decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, SparseOneHotWitness,
+};
+use crate::params::{
+    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
+    KestrelTailKnReset, KestrelTailRoundProof, TailMode,
+};
+use crate::tail::compact32::{
+    precommit_compact32_tail, prove_compact32_tail, Compact32PreCommit,
+};
+use crate::tail::compact36::{
+    precommit_compact_tail, prove_compact_tail, CompactPreCommit,
+};
+use crate::tail::ultra::{
+    precommit_ultra_tail, prove_ultra_tail,
+    UltraPreCommit,
+};
+use crate::tree_ajtai::Q64SisNode;
+
+
+/// streaming Stage 0 directly from the sparse one-hot indices.
+/// Open a `SparseOneHotWitness` at `r_query` with optional external Fiat-Shamir bridge seed,
+pub fn open_one_hot_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    witness: &SparseOneHotWitness,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let w = witness.to_dense_i64(params.m_len);
+        return open_inner_impl(params, state, None, Stage0Source::Dense(&w), r_query, claim, extra_seed);
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::OneHot(witness),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
+/// Open `w~(r_query) = claim` for a Split-Root commitment `(left_state, right_state)` where
+/// `left_state` independently binds `w[0..m_len/2]` and `right_state` independently binds `w[m_len/2..m_len]`.
+pub fn open_split_inner(
+    params: &KestrelParams,
+    left: &KestrelHalfState,
+    right: &KestrelHalfState,
+    w: &[i64],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+) -> KestrelProof {
+    let mut t_a = Vec::with_capacity(left.stage0_t_hat_a.len() + right.stage0_t_hat_a.len());
+    t_a.extend_from_slice(&left.stage0_t_hat_a);
+    t_a.extend_from_slice(&right.stage0_t_hat_a);
+    let mut t_b = Vec::with_capacity(left.stage0_t_hat_b.len() + right.stage0_t_hat_b.len());
+    t_b.extend_from_slice(&left.stage0_t_hat_b);
+    t_b.extend_from_slice(&right.stage0_t_hat_b);
+    let combined_state = KestrelCommitState {
+        commitment: KestrelCommitment {
+            root: left.root.clone(),
+        },
+        stage0_t_hat_a: t_a,
+        stage0_t_hat_b: t_b,
+    };
+    open_inner_impl(
+        params,
+        &combined_state,
+        Some(&right.root),
+        Stage0Source::Dense(w),
+        r_query,
+        claim,
+        None,
+    )
+}
+
+/// Open `w~(r_query) = claim` (LSB-first `r_query in F_{q^2}^{mu}`) using Multi-Stage KN-Reset $\Kestrel$.
+pub fn open_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w: &[i64],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+) -> KestrelProof {
+    open_inner_impl(params, state, None, Stage0Source::Dense(w), r_query, claim, None)
+}
+
+/// Open `w~(r_query) = claim` with an external 32-byte Fiat-Shamir bridge seed absorbed into the transcript.
+pub fn open_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w: &[i64],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: &[u8; 32],
+) -> KestrelProof {
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::Dense(w),
+        r_query,
+        claim,
+        Some(extra_seed),
+    )
+}
+
+enum Stage0Source<'a> {
+    Dense(&'a [i64]),
+    OneHot(&'a SparseOneHotWitness),
+}
+
+fn open_inner_impl(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    split_right_root: Option<&Q64SisNode>,
+    source: Stage0Source<'_>,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    if let Stage0Source::Dense(w) = source {
+        assert_eq!(w.len(), params.m_len);
+    }
+    assert_eq!(r_query.len(), params.mu);
+
+    let mut tr = Transcript::new(b"kestrel_reset_q64_v1");
+    if let Some(seed) = extra_seed {
+        tr.absorb_bytes(b"ext_seed", seed);
+    }
+    state.commitment.root.absorb_into(b"u1", &mut tr);
+    if let Some(ur) = split_right_root {
+        ur.absorb_into(b"u1_right", &mut tr);
+    }
+    for &ri in r_query {
+        ri.absorb_into(b"rq", &mut tr);
+    }
+    claim.absorb_into(b"claim", &mut tr);
+
+    let mut cur_r = r_query.to_vec();
+    let mut cur_claim = claim;
+
+    // Optional Stage-1 Deferred KN (`Pi_reset^{(1)}`)
+    let (stage1_y, stage1_sc) = if let Some(_beta1) = params.stage1_kn_beta {
+        let w = match source {
+            Stage0Source::Dense(w) => w,
+            Stage0Source::OneHot(_) => unreachable!("stage1_kn_beta falls back to dense"),
+        };
+        let kn1 = KnProjection::sample(&mut tr, b"kn1_pi", params.m_len, params.m_len);
+        let y1 = kn1.apply_i64(w);
+        absorb_kn_y(b"kn1_y", &y1, &mut tr);
+        let eta1 = challenge_q64_ext_vec(&mut tr, b"kn1_eta", KN_OUT);
+        let gamma1 = challenge_q64_ext(&mut tr, b"kn1_gamma");
+
+        let mut b_vec = build_eq_table_q64_lsb(&cur_r);
+        kn1.add_scaled_transpose_into(&mut b_vec, &eta1, gamma1);
+        let (sc1, r_new) = prove_deg2_q64_small(w, b_vec, &mut tr, b"kn1_sc");
+        cur_r = r_new;
+        cur_claim = sc1.final_a;
+        (Some(y1), Some(sc1))
+    } else {
+        (None, None)
+    };
+
+    let mut cur_w_owned: Option<Vec<i64>> = None;
+    let mut cur_t_hat_a = state.stage0_t_hat_a.clone();
+    let mut cur_t_hat_b = state.stage0_t_hat_b.clone();
+    let mut stage_proofs = Vec::with_capacity(params.stages.len());
+
+    let mut stage0_ct_pre: Option<(CompactPreCommit, Kn32x32)> = None;
+    let mut stage0_ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)> = None;
+    let mut stage0_ul_pre: Option<(UltraPreCommit, Bin1Proj256)> = None;
+
+    if let Some(st0) = params.stages.first() {
+        let lay = &st0.layout;
+        let log_r = lay.r_i.trailing_zeros() as usize;
+        let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
+
+        let zs = match &source {
+            Stage0Source::Dense(w) => compute_stage_zs(w, lay.r_i, lay.m_i, r_poly),
+            Stage0Source::OneHot(oh) => compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, r_poly),
+        };
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+
+        let w_hat = match &source {
+            Stage0Source::Dense(w) => {
+                fold_and_decompose_w(w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad, &st0.a_tree.ntt)
+            }
+            Stage0Source::OneHot(oh) => {
+                fold_and_decompose_w_one_hot(oh, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad)
+            }
+        };
+        let z_hat = decompose_zs(&zs);
+
+        let mut w_next = vec![0i64; lay.out_polys * R128_D];
+        let w_off = lay.w_block.offset * R128_D;
+        let t_off = lay.t_block.offset * R128_D;
+        let z_off = lay.z_block.offset * R128_D;
+        w_next[w_off..w_off + w_hat.len()].copy_from_slice(&w_hat);
+        w_next[t_off..t_off + cur_t_hat_a.len()].copy_from_slice(&cur_t_hat_a);
+        if let Some(tb) = lay.tb_block {
+            let tb_off = tb.offset * R128_D;
+            w_next[tb_off..tb_off + cur_t_hat_b.len()].copy_from_slice(&cur_t_hat_b);
+        }
+        w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
+
+        let is_compact_last = params.stages.len() == 1
+            && (params.compact_tail.is_some()
+                || params.compact32_tail.is_some()
+                || params.ultra_tail.is_some());
+        let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
+            } else if let Some(ul_p) = &params.ultra_tail {
+                stage0_ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_b_right = if split_right_root.is_some() {
+                Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            } else {
+                None
+            };
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+            let l_vec = build_bridge_linear_vec_core(
+                st0,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                alpha_b_right.as_deref(),
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
+        } else {
+            let (u_next, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
+                commit_2tier_stage(&params.stages[1], &w_next)
+            } else {
+                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            };
+            u_next.absorb_into(b"u_next", &mut tr);
+
+            if params.tail_mode == TailMode::Ultra {
+                let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
+                    &mut tr,
+                    b"bin1_2l_pi",
+                    &w_next,
+                    lay.active_polys * R128_D,
+                    lay.out_polys * R128_D,
+                    lay.beta_next,
+                );
+                tr.absorb_bytes(b"bin1_2l_nonce", &b2.nonce.to_le_bytes());
+                absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", BIN1_OUT);
+                let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+                let alpha_b_right = if split_right_root.is_some() {
+                    Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+                } else {
+                    None
+                };
+                let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+                let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+                let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+                let l_vec = build_bridge_linear_vec_bin1_2l(
+                    st0,
+                    &cs,
+                    &cur_r,
+                    &alpha_b,
+                    alpha_b_right.as_deref(),
+                    &alpha_a,
+                    &alpha_z,
+                    &b2,
+                    &eta_next,
+                    gamma,
+                );
+                (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
+            } else {
+                let kn_next = KnProjection::sample_with_threshold(
+                    &mut tr,
+                    b"kn_pi",
+                    lay.active_polys * R128_D,
+                    lay.out_polys * R128_D,
+                    params.kn2_threshold,
+                );
+                let y_next = kn_next.apply_i64(&w_next);
+                absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+                let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+                let alpha_b_right = if split_right_root.is_some() {
+                    Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+                } else {
+                    None
+                };
+                let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+                let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+                let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+                let l_vec = build_bridge_linear_vec(
+                    st0,
+                    &cs,
+                    &cur_r,
+                    &alpha_b,
+                    alpha_b_right.as_deref(),
+                    &alpha_a,
+                    &alpha_z,
+                    &kn_next,
+                    &eta_next,
+                    gamma,
+                );
+                (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
+            }
+        };
+        let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
+
+        cur_r = r_next;
+        cur_claim = bridge_sc.final_a;
+        cur_w_owned = Some(w_next);
+        cur_t_hat_a = next_t_hat_a;
+        cur_t_hat_b = next_t_hat_b;
+
+        stage_proofs.push(KestrelStageProof {
+            u_next,
+            y_next,
+            y_nonce,
+            bridge_sc,
+        });
+    }
+
+    let tail_w_init = match cur_w_owned {
+        Some(v) => v,
+        None => match source {
+            Stage0Source::Dense(w) => w.to_vec(),
+            Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
+        },
+    };
+    open_remaining_stages_and_tail(
+        params,
+        1,
+        tail_w_init,
+        cur_t_hat_a,
+        cur_t_hat_b,
+        cur_r,
+        cur_claim,
+        stage1_y,
+        stage1_sc,
+        stage_proofs,
+        stage0_ct_pre,
+        stage0_ct32_pre,
+        stage0_ul_pre,
+        tr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_remaining_stages_and_tail(
+    params: &KestrelParams,
+    start_stage: usize,
+    mut cur_w: Vec<i64>,
+    mut cur_t_hat_a: Vec<i64>,
+    mut cur_t_hat_b: Vec<i64>,
+    mut cur_r: Vec<Q64Ext>,
+    mut cur_claim: Q64Ext,
+    stage1_y: Option<Vec<i64>>,
+    stage1_sc: Option<SumcheckProofDeg2Q64>,
+    mut stage_proofs: Vec<KestrelStageProof>,
+    mut ct_pre: Option<(CompactPreCommit, Kn32x32)>,
+    mut ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)>,
+    mut ul_pre: Option<(UltraPreCommit, Bin1Proj256)>,
+    mut tr: Transcript,
+) -> KestrelProof {
+    for (offset, st) in params.stages.iter().skip(start_stage).enumerate() {
+        let st_idx = start_stage + offset;
+        let lay = &st.layout;
+        let log_r = lay.r_i.trailing_zeros() as usize;
+        let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
+
+        let zs = compute_stage_zs(&cur_w, lay.r_i, lay.m_i, r_poly);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+
+        let w_hat = fold_and_decompose_w(&cur_w, lay.r_i, lay.m_i, &cs, lay.ell_w, lay.ell_w_pad, &st.a_tree.ntt);
+        let z_hat = decompose_zs(&zs);
+
+        let mut w_next = vec![0i64; lay.out_polys * R128_D];
+        let w_off = lay.w_block.offset * R128_D;
+        let t_off = lay.t_block.offset * R128_D;
+        let z_off = lay.z_block.offset * R128_D;
+        w_next[w_off..w_off + w_hat.len()].copy_from_slice(&w_hat);
+        w_next[t_off..t_off + cur_t_hat_a.len()].copy_from_slice(&cur_t_hat_a);
+        if let Some(tb) = lay.tb_block {
+            let tb_off = tb.offset * R128_D;
+            w_next[tb_off..tb_off + cur_t_hat_b.len()].copy_from_slice(&cur_t_hat_b);
+        }
+        w_next[z_off..z_off + z_hat.len()].copy_from_slice(&z_hat);
+
+        let is_compact_last = st_idx + 1 == params.stages.len()
+            && (params.compact_tail.is_some()
+                || params.compact32_tail.is_some()
+                || params.ultra_tail.is_some());
+        let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
+            if let Some(ct_p) = &params.compact_tail {
+                ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
+            } else if let Some(ct32_p) = &params.compact32_tail {
+                ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
+            } else if let Some(ul_p) = &params.ultra_tail {
+                ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+            }
+            let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+            let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+            let l_vec = build_bridge_linear_vec_core(
+                st,
+                &cs,
+                &cur_r,
+                &alpha_b,
+                None,
+                &alpha_a,
+                &alpha_z,
+                gamma,
+            );
+            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
+        } else {
+            let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
+                commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+            } else {
+                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            };
+            u_next.absorb_into(b"u_next", &mut tr);
+
+            if params.tail_mode == TailMode::Ultra {
+                let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
+                    &mut tr,
+                    b"bin1_2l_pi",
+                    &w_next,
+                    lay.active_polys * R128_D,
+                    lay.out_polys * R128_D,
+                    lay.beta_next,
+                );
+                tr.absorb_bytes(b"bin1_2l_nonce", &b2.nonce.to_le_bytes());
+                absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", BIN1_OUT);
+                let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+                let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+                let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+                let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+                let l_vec = build_bridge_linear_vec_bin1_2l(
+                    st,
+                    &cs,
+                    &cur_r,
+                    &alpha_b,
+                    None,
+                    &alpha_a,
+                    &alpha_z,
+                    &b2,
+                    &eta_next,
+                    gamma,
+                );
+                (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
+            } else {
+                let kn_next = KnProjection::sample_with_threshold(
+                    &mut tr,
+                    b"kn_pi",
+                    lay.active_polys * R128_D,
+                    lay.out_polys * R128_D,
+                    params.kn2_threshold,
+                );
+                let y_next = kn_next.apply_i64(&w_next);
+                absorb_kn_y(b"kn_y", &y_next, &mut tr);
+
+                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+                let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
+                let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa * R128_D);
+                let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
+                let gamma = challenge_q64_ext(&mut tr, b"bridge_gamma");
+
+                let l_vec = build_bridge_linear_vec(
+                    st,
+                    &cs,
+                    &cur_r,
+                    &alpha_b,
+                    None,
+                    &alpha_a,
+                    &alpha_z,
+                    &kn_next,
+                    &eta_next,
+                    gamma,
+                );
+                (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
+            }
+        };
+        let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
+
+        cur_r = r_next;
+        cur_claim = bridge_sc.final_a;
+        cur_w = w_next;
+        cur_t_hat_a = next_t_hat_a;
+        cur_t_hat_b = next_t_hat_b;
+
+        stage_proofs.push(KestrelStageProof {
+            u_next,
+            y_next,
+            y_nonce,
+            bridge_sc,
+        });
+    }
+
+    // Compact36 Pure-KN(32, 32) Tail path
+    if let Some(ct_p) = &params.compact_tail {
+        let (pre, kn_0) = ct_pre.expect("compact_tail precommit missing");
+        let _ = cur_claim;
+        let ct_proof = prove_compact_tail(ct_p, pre, &kn_0, &cur_w, &cur_r, &mut tr);
+        return KestrelProof {
+            stage1_y,
+            stage1_sc,
+            stages: stage_proofs,
+            tail_rounds: Vec::new(),
+            leaf: Vec::new(),
+            compact_tail: Some(ct_proof),
+            compact32_tail: None,
+            ultra_tail: None,
+        };
+    }
+
+    // Compact32 Hybrid KN/Bin1 32-bit Tail path
+    if let Some(ct32_p) = &params.compact32_tail {
+        let (pre, bin1_0) = ct32_pre.expect("compact32_tail precommit missing");
+        let _ = cur_claim;
+        let ct32_proof = prove_compact32_tail(ct32_p, pre, &bin1_0, &cur_w, &cur_r, &mut tr);
+        return KestrelProof {
+            stage1_y,
+            stage1_sc,
+            stages: stage_proofs,
+            tail_rounds: Vec::new(),
+            leaf: Vec::new(),
+            compact_tail: None,
+            compact32_tail: Some(ct32_proof),
+            ultra_tail: None,
+        };
+    }
+
+    // Ultra-compact 32-bit Ring-CRT / Flat-Ajtai Tail path
+    if let Some(ul_p) = &params.ultra_tail {
+        let (pre, bin1_0) = ul_pre.expect("ultra_tail precommit missing");
+        let _ = cur_claim;
+        let ul_proof = prove_ultra_tail(ul_p, pre, &bin1_0, &cur_w, &cur_r, &mut tr);
+        return KestrelProof {
+            stage1_y,
+            stage1_sc,
+            stages: stage_proofs,
+            tail_rounds: Vec::new(),
+            leaf: Vec::new(),
+            compact_tail: None,
+            compact32_tail: None,
+            ultra_tail: Some(ul_proof),
+        };
+    }
+
+    // 1-tier Tree-Ajtai KN-reset Tail (`cur_w -> leaf`)
+    let mut tail_w: Vec<i64> = cur_w;
+    let mut cur_polys = params.tail.tree.n_polys;
+    let mut tail_rounds = Vec::with_capacity(params.tail.arities.len());
+
+    for (rd_idx, &k) in params.tail.arities.iter().enumerate() {
+        let log_k = k.trailing_zeros() as usize;
+        let sub_polys = cur_polys / k;
+        let sub_tree = params.tail.tree.subtree(sub_polys);
+        let chunk_scalars = sub_polys * R128_D;
+
+        // 1. Commit to first `k - 1` chunks (verifier derives chunk `k - 1` from `u_cur`!)
+        let chunk_nodes: Vec<Q64SisNode> = (0..(k - 1))
+            .map(|j| sub_tree.commit_i64(&tail_w[j * chunk_scalars..(j + 1) * chunk_scalars]))
+            .collect();
+        for u in &chunk_nodes {
+            u.absorb_into(b"tail_u", &mut tr);
+        }
+
+        // 2. Compute chunk evaluation polys `Z_0 .. Z_{k-1}` at `r_poly_rest`
+        let log_sub = sub_polys.trailing_zeros() as usize;
+        let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
+        debug_assert_eq!(cur_r.len(), R128_LOG_D + log_sub + log_k);
+        let chunk_zs = compute_stage_zs(&tail_w, sub_polys, k, r_poly_rest);
+        absorb_z_polys(b"tail_z", &chunk_zs, &mut tr);
+
+        // 3. Sample `k - 1` challenges `c_1 .. c_{k-1} in C_128` (`c_0 = 1`) and fold!
+        let cs = Challenge128::sample_vec(&mut tr, b"tail_c", k - 1);
+        let mut next_w = tail_w[..chunk_scalars].to_vec();
+        par_for_chunks_mut(&mut next_w, R128_D, |rho, dst_slice| {
+            let mut dst = [0i64; R128_D];
+            dst.copy_from_slice(dst_slice);
+            let row_off = rho * R128_D;
+            for j in 1..k {
+                let src = &tail_w[j * chunk_scalars + row_off..j * chunk_scalars + row_off + R128_D];
+                cs[j - 1].mac_i64(&mut dst, src);
+            }
+            dst_slice.copy_from_slice(&dst);
+        });
+
+        // 4. If NOT final round, run Tail KN-reset + tiny linking sumcheck to refresh pure MLE `(cur_r, cur_claim)`!
+        let is_last = rd_idx + 1 == params.tail.arities.len();
+        let kn_reset = if !is_last {
+            let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
+            let y_t = kn_t.apply_i64(&next_w);
+            absorb_kn_y(b"tail_kn_y", &y_t, &mut tr);
+            let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
+            let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
+            let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
+
+            // Linear vector `eq(r_poly_rest) (x) alpha_z + gamma_t * Pi_t^T eta_t`
+            let eq_rest = build_eq_table_q64_lsb(r_poly_rest);
+            let mut b_vec = vec![Q64Ext::ZERO; chunk_scalars];
+            par_for_chunks_mut(&mut b_vec, R128_D, |rho, row| {
+                let e = eq_rest[rho];
+                for coeff in 0..R128_D {
+                    row[coeff] = e.mul(alpha_z[coeff]);
+                }
+            });
+            kn_t.add_scaled_transpose_into(&mut b_vec, &eta_t, gamma_t);
+            let (sc_t, r_new) = prove_deg2_q64_small(&next_w, b_vec, &mut tr, b"tail_sc");
+            cur_r = r_new;
+            cur_claim = sc_t.final_a;
+            Some(KestrelTailKnReset { y: y_t, sc: sc_t })
+        } else {
+            // Keep `cur_r` truncated to `(r_coeff, r_poly_rest)` for leaf check!
+            cur_r.truncate(R128_LOG_D + log_sub);
+            None
+        };
+
+        tail_w = next_w;
+        cur_polys = sub_polys;
+        tail_rounds.push(KestrelTailRoundProof {
+            chunk_nodes,
+            chunk_zs,
+            kn_reset,
+        });
+    }
+
+    let _ = cur_claim;
+    KestrelProof {
+        stage1_y,
+        stage1_sc,
+        stages: stage_proofs,
+        tail_rounds,
+        leaf: tail_w,
+        compact_tail: None,
+        compact32_tail: None,
+        ultra_tail: None,
+    }
+}
+

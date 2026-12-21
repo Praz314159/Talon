@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use talon_math::field::q64::{DualNegacyclicNtt128, Q64Ext, SumcheckProofDeg2Q64, R128_D};
-use talon_math::kn::bin1::BIN1_2L_EXTRACTION_FACTOR;
-use talon_math::kn::flat::{kn_y_wire_bytes, KnProjection, KN_2LEVEL_THRESHOLD};
+use talon_math::projections::bin1::BIN1_2L_EXTRACTION_FACTOR;
+use talon_math::projections::kane_nelson::{kn_y_wire_bytes, KnProjection, KN_2LEVEL_THRESHOLD};
 use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
 
 use crate::gadget::KR_ELL_G;

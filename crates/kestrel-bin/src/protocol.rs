@@ -16,7 +16,7 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small,
     verify_deg2_q64, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64,
 };
-use talon_math::kn::flat::{
+use talon_math::projections::kane_nelson::{
     absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, KnProjection, KN_OUT,
 };
 #[cfg(target_arch = "x86_64")]

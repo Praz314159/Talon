@@ -6,8 +6,8 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, eval_eq_q64_lsb, Challenge128, DualNegacyclicNtt128,
     Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
 };
-use talon_math::kn::bin1::Bin1Proj2Level;
-use talon_math::kn::flat::KnProjection;
+use talon_math::projections::bin1::Bin1Proj2Level;
+use talon_math::projections::kane_nelson::KnProjection;
 use talon_math::transcript::Transcript;
 
 use crate::gadget::{

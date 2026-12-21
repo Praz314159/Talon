@@ -6,10 +6,10 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb,
     prove_deg2_q64_small, verify_deg2_q64, Challenge128, Q64Ext, R128_D, R128_LOG_D,
 };
-use talon_math::kn::bin1::{
+use talon_math::projections::bin1::{
     Bin1Proj256, Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_OUT,
 };
-use talon_math::kn::flat::{absorb_kn_y, dot_eta_y, l2_norm_sq_i64, Kn32x32, KnProjection, KN_OUT};
+use talon_math::projections::kane_nelson::{absorb_kn_y, dot_eta_y, l2_norm_sq_i64, Kn32x32, KnProjection, KN_OUT};
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{

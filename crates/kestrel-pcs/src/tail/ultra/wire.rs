@@ -1,0 +1,224 @@
+//! Wire structs, byte breakdown, and canonical serialization for `TailMode::Ultra`.
+
+use super::params::*;
+use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+
+use talon_math::error::WireError;
+use talon_math::projections::bin1::BIN1_OUT;
+use talon_math::ring::r64_q32::{
+    SumcheckProofDeg2K0, Q32_P,
+};
+use talon_math::ring::r64_q36::R64_D;
+use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
+
+use crate::error::VerifyError;
+use crate::tail::Q32SisNode;
+
+
+
+// =============================================================================
+// 3. Proof Structures & Canonical Wire Codec
+// =============================================================================
+
+#[derive(Clone)]
+pub struct UltraPreCommit {
+    pub u_init: Q32SisNode,
+    pub stage0_t_hat: Vec<[i64; R64_D]>,
+    pub y0_nonce: u16,
+    pub y_0: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UltraStageProof {
+    pub u_next: Q32SisNode,
+    pub y_nonce: u16,
+    pub y_next: Vec<i64>,
+    /// 4 $\K_0$ constant-term lift elements (`7` non-constant coeffs = `28 B` each; constant term from `y_next`!).
+    pub lifts_hi: [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
+    pub bridge_sc: SumcheckProofDeg2K0,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UltraTailProof {
+    pub u_init: Q32SisNode,
+    pub y0_nonce: u16,
+    pub y_0: Vec<i64>,
+    pub limb_dots: Vec<i64>,
+    /// 4 $\K_0$ constant-term lift elements for Limb + Bin1_0 (`7` non-constant coeffs = `28 B` each).
+    pub limb_lifts_hi: [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
+    pub limb_sc: SumcheckProofDeg2K0,
+    pub stages: Vec<UltraStageProof>,
+    pub leaf_chunk_nodes: Vec<Q32SisNode>,
+    /// `ar` single base-ring polynomials $Z_0, \dots, Z_{ar-1} \in R_{64}$ (`256 B` each, 4× smaller than `Compact32`!).
+    pub leaf_chunk_zs: Vec<[u32; R64_D]>,
+    pub leaf: Vec<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UltraWireBreakdown {
+    pub u_init_bytes: usize,
+    pub y0_bytes: usize,
+    pub limb_bridge_bytes: usize,
+    pub stage_nodes_bytes: usize,
+    pub stage_kn_bytes: usize,
+    pub stage_lifts_bytes: usize,
+    pub stage_sc_bytes: usize,
+    pub leaf_nodes_bytes: usize,
+    pub leaf_zs_bytes: usize,
+    pub leaf_vec_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl UltraTailProof {
+    pub fn wire_breakdown(&self) -> UltraWireBreakdown {
+        let mut b = UltraWireBreakdown {
+            u_init_bytes: self.u_init.wire_bytes(),
+            y0_bytes: 2 + golomb_rice_i64_bytes(&self.y_0),
+            limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots)
+                + ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4
+                + self.limb_sc.wire_bytes(),
+            ..Default::default()
+        };
+        for st in &self.stages {
+            b.stage_nodes_bytes += st.u_next.wire_bytes();
+            b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
+            b.stage_lifts_bytes += ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4;
+            b.stage_sc_bytes += st.bridge_sc.wire_bytes();
+        }
+        for u in &self.leaf_chunk_nodes {
+            b.leaf_nodes_bytes += u.wire_bytes();
+        }
+        b.leaf_zs_bytes = self.leaf_chunk_zs.len() * R64_D * 4;
+        b.leaf_vec_bytes = golomb_rice_i64_bytes(&self.leaf);
+        b.total_bytes = b.u_init_bytes
+            + b.y0_bytes
+            + b.limb_bridge_bytes
+            + b.stage_nodes_bytes
+            + b.stage_kn_bytes
+            + b.stage_lifts_bytes
+            + b.stage_sc_bytes
+            + b.leaf_nodes_bytes
+            + b.leaf_zs_bytes
+            + b.leaf_vec_bytes;
+        b
+    }
+
+    pub fn write_to(&self, w: &mut ByteWriter) {
+        self.u_init.write_to(w);
+        w.write_bytes(&self.y0_nonce.to_le_bytes());
+        w.write_golomb_rice_i64_fixed(&self.y_0);
+        w.write_golomb_rice_i64_fixed(&self.limb_dots);
+        for poly in &self.limb_lifts_hi {
+            for &c in poly {
+                w.write_u32(c);
+            }
+        }
+        self.limb_sc.write_to(w);
+        for st in &self.stages {
+            st.u_next.write_to(w);
+            w.write_bytes(&st.y_nonce.to_le_bytes());
+            w.write_golomb_rice_i64_fixed(&st.y_next);
+            for poly in &st.lifts_hi {
+                for &c in poly {
+                    w.write_u32(c);
+                }
+            }
+            st.bridge_sc.write_to(w);
+        }
+        for u in &self.leaf_chunk_nodes {
+            u.write_to(w);
+        }
+        for poly in &self.leaf_chunk_zs {
+            for &c in poly {
+                w.write_u32(c);
+            }
+        }
+        w.write_golomb_rice_i64_fixed(&self.leaf);
+    }
+
+    pub fn read_from(r: &mut ByteReader<'_>, params: &UltraTailParams) -> Result<Self, VerifyError> {
+        let init_kappa = params.stages[0].k2;
+        let u_init = Q32SisNode::read_from(r, init_kappa)?;
+        let nb0 = r.read_bytes(2)?;
+        let y0_nonce = u16::from_le_bytes([nb0[0], nb0[1]]);
+        let y_0 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+        let limb_dots = r.read_golomb_rice_i64_fixed(2 * params.limbs_per_coord)?;
+        let mut limb_lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
+        for poly in &mut limb_lifts_hi {
+            for c in poly.iter_mut() {
+                let v = r.read_u32()?;
+                if v >= Q32_P {
+                    return Err(WireError::NonCanonicalFieldElement.into());
+                }
+                *c = v;
+            }
+        }
+        let st0 = &params.stages[0];
+        let mu0 = 3 + ((st0.in_r_stride * st0.in_n_stride).trailing_zeros() as usize);
+        let limb_sc = SumcheckProofDeg2K0::read_from(r, mu0)?;
+
+        let mut stages = Vec::with_capacity(params.stages.len());
+        for (idx, st_p) in params.stages.iter().enumerate() {
+            let next_kappa = if idx + 1 < params.stages.len() {
+                params.stages[idx + 1].k2
+            } else {
+                params.leaf_kappa
+            };
+            let u_next = Q32SisNode::read_from(r, next_kappa)?;
+            let nb = r.read_bytes(2)?;
+            let y_nonce = u16::from_le_bytes([nb[0], nb[1]]);
+            let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+            let mut lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
+            for poly in &mut lifts_hi {
+                for c in poly.iter_mut() {
+                    let v = r.read_u32()?;
+                    if v >= Q32_P {
+                        return Err(WireError::NonCanonicalFieldElement.into());
+                    }
+                    *c = v;
+                }
+            }
+            let mu_next = 3 + ((st_p.next_r_stride * st_p.next_n_stride).trailing_zeros() as usize);
+            let bridge_sc = SumcheckProofDeg2K0::read_from(r, mu_next)?;
+            stages.push(UltraStageProof {
+                u_next,
+                y_nonce,
+                y_next,
+                lifts_hi,
+                bridge_sc,
+            });
+        }
+
+        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity.saturating_sub(1));
+        for _ in 0..params.leaf_arity.saturating_sub(1) {
+            leaf_chunk_nodes.push(Q32SisNode::read_from(r, params.leaf_kappa)?);
+        }
+        let mut leaf_chunk_zs = Vec::with_capacity(params.leaf_arity);
+        for _ in 0..params.leaf_arity {
+            let mut poly = [0u32; R64_D];
+            for c in &mut poly {
+                let v = r.read_u32()?;
+                if v >= Q32_P {
+                    return Err(WireError::NonCanonicalFieldElement.into());
+                }
+                *c = v;
+            }
+            leaf_chunk_zs.push(poly);
+        }
+        let leaf = r.read_golomb_rice_i64_fixed(params.leaf_polys * R64_D)?;
+
+        Ok(Self {
+            u_init,
+            y0_nonce,
+            y_0,
+            limb_dots,
+            limb_lifts_hi,
+            limb_sc,
+            stages,
+            leaf_chunk_nodes,
+            leaf_chunk_zs,
+            leaf,
+        })
+    }
+}
+

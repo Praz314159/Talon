@@ -5,7 +5,7 @@ use kestrel_pcs::{KestrelProof, Q64SisNode};
 use talon_math::error::WireError;
 use talon_math::field::f2_162::{F2_162, F2_162_WIRE_BYTES, R162_D};
 use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64};
-use talon_math::kn::flat::KN_OUT;
+use talon_math::projections::kane_nelson::KN_OUT;
 use talon_math::ring::s648::S648_D;
 use talon_math::wire::{ByteReader, ByteWriter};
 
