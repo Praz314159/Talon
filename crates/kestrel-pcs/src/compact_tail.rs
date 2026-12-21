@@ -497,15 +497,31 @@ impl Q36TreeAjtai {
 pub fn core_svp_bits_generic(n_sis: usize, log2_beta: f64, log2_q: f64) -> (f64, f64) {
     let target = (log2_beta * log2_beta) / (4.0 * (n_sis as f64) * log2_q);
     let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
-    for b in 50..=2500 {
+    let log2_delta = |b: usize| -> f64 {
         let bf = b as f64;
-        let delta = ((std::f64::consts::PI * bf).powf(1.0 / bf) * bf / two_pi_e)
-            .powf(1.0 / (2.0 * (bf - 1.0)));
-        if delta.log2() <= target {
-            return (0.265 * bf, 0.292 * bf);
+        (((std::f64::consts::PI * bf).powf(1.0 / bf) * bf / two_pi_e)
+            .powf(1.0 / (2.0 * (bf - 1.0))))
+        .log2()
+    };
+    if log2_delta(50) <= target {
+        return (0.265 * 50.0, 0.292 * 50.0);
+    }
+    if log2_delta(2500) > target {
+        return (662.5, 730.0);
+    }
+    // `log2_delta(b)` is strictly decreasing for `b >= 50` -> exact 12-step binary search!
+    let mut lo = 50usize;
+    let mut hi = 2500usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if log2_delta(mid) <= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
     }
-    (662.5, 730.0)
+    let bf = lo as f64;
+    (0.265 * bf, 0.292 * bf)
 }
 
 fn min_kappa_q36(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
