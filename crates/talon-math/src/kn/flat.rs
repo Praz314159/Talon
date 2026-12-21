@@ -3,6 +3,7 @@
 
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 use crate::field::q64::{build_eq_table_q64_lsb, q_reduce128, Q64Ext, Q64ExtAcc, Q64_P};
+use crate::ring::r64_q36::{build_eq_table_q36_lsb, q36_from_small_i64, Q36Ext4, Q36Ext4Acc};
 #[cfg(target_arch = "x86_64")]
 use crate::field::q64::q_neg;
 use crate::transcript::Transcript;
@@ -602,7 +603,17 @@ pub enum KnProjection {
 
 impl KnProjection {
     pub fn sample(tr: &mut Transcript, label: &[u8], active_len: usize, padded_len: usize) -> Self {
-        if active_len >= KN_2LEVEL_THRESHOLD {
+        Self::sample_with_threshold(tr, label, active_len, padded_len, KN_2LEVEL_THRESHOLD)
+    }
+
+    pub fn sample_with_threshold(
+        tr: &mut Transcript,
+        label: &[u8],
+        active_len: usize,
+        padded_len: usize,
+        threshold: usize,
+    ) -> Self {
+        if active_len >= threshold {
             Self::Composed2(Kn2Level::sample(tr, label, active_len, padded_len))
         } else {
             Self::Flat(Kn32x32::sample(tr, label, active_len))
@@ -611,14 +622,22 @@ impl KnProjection {
 
     #[inline]
     pub fn completeness_factor(active_len: usize) -> u128 {
-        if active_len >= KN_2LEVEL_THRESHOLD { 121 } else { 11 }
+        Self::completeness_factor_with_threshold(active_len, KN_2LEVEL_THRESHOLD)
+    }
+
+    #[inline]
+    pub fn completeness_factor_with_threshold(active_len: usize, threshold: usize) -> u128 {
+        if active_len >= threshold { 121 } else { 11 }
     }
 
     #[inline]
     pub fn extraction_factor(active_len: usize) -> u128 {
-        // Soundness gives `||W*||_2 < (completeness / soundness_c) * beta`:
-        // Flat: `11 / sqrt(5) < 5`; Composed2: `121 / 5 = 24.2 < 25`!
-        if active_len >= KN_2LEVEL_THRESHOLD { 25 } else { 5 }
+        Self::extraction_factor_with_threshold(active_len, KN_2LEVEL_THRESHOLD)
+    }
+
+    #[inline]
+    pub fn extraction_factor_with_threshold(active_len: usize, threshold: usize) -> u128 {
+        if active_len >= threshold { 25 } else { 5 }
     }
 
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
@@ -674,5 +693,146 @@ pub fn dot_eta_y(eta: &[Q64Ext], y: &[i64]) -> Q64Ext {
         acc.add_scaled_i64(eta[i], y[i]);
     }
     acc.finalize()
+}
+
+/// Dot product `<eta, y>` over `F_{q_{36}^4}`.
+#[inline]
+pub fn dot_eta_y_q36(eta: &[Q36Ext4], y: &[i64]) -> Q36Ext4 {
+    debug_assert_eq!(eta.len(), y.len());
+    let mut acc = Q36Ext4Acc::default();
+    for i in 0..eta.len() {
+        acc.add_scaled_i64(eta[i], y[i]);
+    }
+    acc.finish()
+}
+
+impl Kn32x32 {
+    #[inline(always)]
+    fn col_dot_eta_q36(k0: u64, k1: u64, x: u64, eta: &[[i64; 4]; KN_OUT]) -> Q36Ext4 {
+        let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x);
+        let mut s0 = 0i64;
+        let mut s1 = 0i64;
+        let mut s2 = 0i64;
+        let mut s3 = 0i64;
+        macro_rules! step {
+            ($idx:expr, $m:expr) => {{
+                let e = eta[$idx];
+                s0 += (e[0] ^ $m).wrapping_sub($m);
+                s1 += (e[1] ^ $m).wrapping_sub($m);
+                s2 += (e[2] ^ $m).wrapping_sub($m);
+                s3 += (e[3] ^ $m).wrapping_sub($m);
+            }};
+        }
+        for b in 0..10 {
+            let idx = (b << 5) | ((w0 & 31) as usize);
+            let m = -(((w0 >> 5) & 1) as i64);
+            step!(idx, m);
+            w0 >>= 6;
+        }
+        for b in 10..20 {
+            let idx = (b << 5) | ((w1 & 31) as usize);
+            let m = -(((w1 >> 5) & 1) as i64);
+            step!(idx, m);
+            w1 >>= 6;
+        }
+        for b in 20..30 {
+            let idx = (b << 5) | ((w2 & 31) as usize);
+            let m = -(((w2 >> 5) & 1) as i64);
+            step!(idx, m);
+            w2 >>= 6;
+        }
+        let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+        step!((30 << 5) | ((rem & 31) as usize), -(((rem >> 5) & 1) as i64));
+        let rem2 = rem >> 6;
+        step!((31 << 5) | ((rem2 & 31) as usize), -(((rem2 >> 5) & 1) as i64));
+        Q36Ext4 {
+            c: [
+                q36_from_small_i64(s0),
+                q36_from_small_i64(s1),
+                q36_from_small_i64(s2),
+                q36_from_small_i64(s3),
+            ],
+        }
+    }
+
+    /// Prover: add `gamma * (Pi^T eta)[x]` into `dst[0..active_len]` over $\F_{q_{36}^4}$.
+    pub fn add_scaled_transpose_into_q36(&self, dst: &mut [Q36Ext4], eta: &[Q36Ext4], gamma: Q36Ext4) {
+        debug_assert_eq!(eta.len(), KN_OUT);
+        let n = self.active_len;
+        debug_assert!(dst.len() >= n);
+        let (k0, k1) = self.keys();
+        let mut eta_t = [[0i64; 4]; KN_OUT];
+        for i in 0..KN_OUT {
+            let g = eta[i].mul(gamma);
+            eta_t[i] = [g.c[0] as i64, g.c[1] as i64, g.c[2] as i64, g.c[3] as i64];
+        }
+        if n >= 4096 && num_threads() > 1 {
+            let nt = num_threads();
+            let blk = (n + nt - 1) / nt;
+            par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
+                let base = cid * blk;
+                for (j, slot) in slice.iter_mut().enumerate() {
+                    let v = Self::col_dot_eta_q36(k0, k1, (base + j) as u64, &eta_t);
+                    *slot = slot.add(v);
+                }
+            });
+        } else {
+            for x in 0..n {
+                let v = Self::col_dot_eta_q36(k0, k1, x as u64, &eta_t);
+                dst[x] = dst[x].add(v);
+            }
+        }
+    }
+
+    /// Verifier: evaluate `(Pi^T eta)~(r)` over `[0..active_len)` in $\F_{q_{36}^4}$.
+    pub fn eval_transpose_at_q36(&self, eta: &[Q36Ext4], r: &[Q36Ext4]) -> Q36Ext4 {
+        debug_assert_eq!(eta.len(), KN_OUT);
+        let n = self.active_len;
+        let (k0, k1) = self.keys();
+        let mu = r.len();
+        let lo_bits = if n >= 4096 {
+            (mu.saturating_sub(4)).min(10)
+        } else {
+            (mu / 2).min(12)
+        };
+        let eq_lo = build_eq_table_q36_lsb(&r[..lo_bits]);
+        let eq_hi = build_eq_table_q36_lsb(&r[lo_bits..]);
+        let lo_len = 1usize << lo_bits;
+        let n_hi = (n + lo_len - 1) / lo_len;
+
+        let mut eta_t = [[0i64; 4]; KN_OUT];
+        for i in 0..KN_OUT {
+            eta_t[i] = [
+                eta[i].c[0] as i64,
+                eta[i].c[1] as i64,
+                eta[i].c[2] as i64,
+                eta[i].c[3] as i64,
+            ];
+        }
+        let eval_block = |hi: usize| -> Q36Ext4 {
+            let start = hi * lo_len;
+            let end = (start + lo_len).min(n);
+            let mut acc = Q36Ext4::ZERO;
+            for x in start..end {
+                let v = Self::col_dot_eta_q36(k0, k1, x as u64, &eta_t);
+                acc = acc.add(v.mul(eq_lo[x - start]));
+            }
+            acc.mul(eq_hi[hi])
+        };
+        if n >= 4096 && num_threads() > 1 {
+            let sums = par_map_range(n_hi, eval_block);
+            let mut tot = Q36Ext4::ZERO;
+            for s in sums {
+                tot = tot.add(s);
+            }
+            tot
+        } else {
+            let mut tot = Q36Ext4::ZERO;
+            for hi in 0..n_hi {
+                tot = tot.add(eval_block(hi));
+            }
+            tot
+        }
+    }
 }
 

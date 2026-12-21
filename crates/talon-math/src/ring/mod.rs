@@ -5,6 +5,8 @@
 
 pub mod ifma_ntt;
 pub mod ntt;
+pub mod r64_q32;
+pub mod r64_q36;
 pub mod s648;
 
 /// Exact dual-prime negacyclic $R_{128}$ convolution (`Goldilocks × Solinas-2 ≈ 2^{128}`).
