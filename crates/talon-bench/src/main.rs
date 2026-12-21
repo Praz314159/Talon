@@ -98,6 +98,90 @@ fn parse_cli() -> Cli {
     cli
 }
 
+fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
+    println!(
+        "\n=== Kestrel RoKoko/Akita Parity (32-bit signed witness, ell_w=6, threads={}, AVX-512={}) ===",
+        cfg.resolved_threads(),
+        talon_math::arch::avx512::has_avx512_q64(),
+    );
+    let seed = [0x42u8; 32];
+    for &(label, mu, profile) in &[
+        ("2^20 P160", 20usize, KestrelProfile::Profile160),
+        ("2^26 P160", 26, KestrelProfile::Profile160),
+        ("2^26 P192", 26, KestrelProfile::Profile192),
+        ("2^28 P160", 28, KestrelProfile::Profile160),
+        ("2^28 P192", 28, KestrelProfile::Profile192),
+    ] {
+        if mu > max_mu {
+            continue;
+        }
+        let m_len = 1usize << mu;
+        let mut prng = FastPrng::from_seed(&seed, 200 + mu as u64);
+        let w: Vec<i64> = (0..m_len)
+            .map(|_| (prng.next_u64() as i32) as i64)
+            .collect();
+        let r: Vec<Q64Ext> = (0..mu)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq = build_eq_table_q64_lsb(&r);
+        let mut claim = Q64Ext::ZERO;
+        for i in 0..m_len {
+            claim = claim.add(eq[i].scale_i64(w[i]));
+        }
+
+        for mode in [
+            TailMode::Q64,
+            TailMode::Compact36,
+            TailMode::Compact32,
+            TailMode::Ultra,
+        ] {
+            let tag = match mode {
+                TailMode::Q64 => "Q64      ",
+                TailMode::Compact36 => "Compact36",
+                TailMode::Compact32 => "Compact32",
+                TailMode::Ultra => "Ultra    ",
+            };
+            let t_su = Instant::now();
+            let params = KestrelParams::setup_with_tail_mode(&seed, m_len, profile, 6, None, mode);
+            let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
+
+            let t0 = Instant::now();
+            let st = pcs_commit(&params, &w, cfg);
+            let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let proof = pcs_open(&params, &st, &w, &r, claim, cfg);
+            let op_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let bytes = proof.to_bytes();
+            let t_dec = Instant::now();
+            let dec = kestrel_pcs::KestrelProof::from_bytes(&bytes, &params)
+                .expect("canonical decode failed");
+            let t2 = Instant::now();
+            pcs_verify(&params, &st.commitment, &r, claim, &dec, cfg).expect("verify failed");
+            let vf_ms = t2.elapsed().as_secs_f64() * 1e3;
+            let vf_dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+            let (pq_bits, cl_bits) = params.core_svp_bits();
+            println!(
+                "{label:10} {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms cm={:6.1}ms open={:6.1}ms tot={:6.1}ms ver={:5.2}ms ({:5.2}ms dec)",
+                cl_bits,
+                pq_bits,
+                (bytes.len() as f64) / 1024.0,
+                su_ms,
+                cm_ms,
+                op_ms,
+                cm_ms + op_ms,
+                vf_ms,
+                vf_dec_ms,
+            );
+        }
+    }
+}
+
 fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
     println!(
         "\n=== Kestrel A/B/C/D Benchmark: Q64 vs Compact36 (Pure-KN) vs Compact32 vs Ultra (threads={}) ===",
@@ -110,6 +194,8 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
         ("2^26 P160", 26, KestrelProfile::Profile160, 2),
         ("2^26 F32K", 26, KestrelProfile::Profile160, 3),
         ("2^26 P192", 26, KestrelProfile::Profile192, 2),
+        ("2^28 P160", 28, KestrelProfile::Profile160, 2),
+        ("2^28 P192", 28, KestrelProfile::Profile192, 2),
     ] {
         if mu > max_mu {
             continue;
@@ -162,16 +248,18 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
             let op_ms = t1.elapsed().as_secs_f64() * 1e3;
 
             let bytes = proof.to_bytes();
+            let t_dec = Instant::now();
             let dec = kestrel_pcs::KestrelProof::from_bytes(&bytes, &params)
                 .expect("canonical decode failed");
             let t2 = Instant::now();
             pcs_verify(&params, &st.commitment, &r, claim, &dec, cfg).expect("verify failed");
             let vf_ms = t2.elapsed().as_secs_f64() * 1e3;
+            let vf_dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
 
             let (pq_bits, cl_bits) = params.core_svp_bits();
             let bd = proof.wire_breakdown(&params);
             println!(
-                "{label:10} {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB (out={:4.1}K tail={:4.1}K) | su={:5.1}ms cm={:6.1}ms open={:6.1}ms ver={:6.2}ms",
+                "{label:10} {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB (out={:4.1}K tail={:4.1}K) | su={:5.1}ms cm={:6.1}ms open={:6.1}ms tot={:6.1}ms ver={:5.2}ms ({:5.2}ms dec)",
                 cl_bits,
                 pq_bits,
                 (bytes.len() as f64) / 1024.0,
@@ -180,7 +268,9 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
                 su_ms,
                 cm_ms,
                 op_ms,
+                cm_ms + op_ms,
                 vf_ms,
+                vf_dec_ms,
             );
         }
     }
@@ -485,6 +575,7 @@ fn main() {
     match cli.suite.as_str() {
         "pcs" => bench_pcs(&cfg, cli.max_mu),
         "pcs-ab" => bench_pcs_ab(&cfg, cli.max_mu),
+        "rokoko" => bench_rokoko(&cfg, cli.max_mu),
         "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "peregrine" => bench_peregrine(&cfg, cli.max_mu),
