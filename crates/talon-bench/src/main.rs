@@ -34,6 +34,7 @@ struct Cli {
     packed: bool,
     profile: bool,
     max_mu: usize,
+    tail: TailMode,
 }
 
 fn parse_cli() -> Cli {
@@ -43,6 +44,7 @@ fn parse_cli() -> Cli {
         packed: false,
         profile: false,
         max_mu: 26,
+        tail: TailMode::Q64,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -58,6 +60,19 @@ fn parse_cli() -> Cli {
             }
             "--max-mu" if i + 1 < args.len() => {
                 cli.max_mu = args[i + 1].parse().expect("--max-mu expects an integer");
+                i += 2;
+            }
+            "--tail" if i + 1 < args.len() => {
+                cli.tail = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "q64" => TailMode::Q64,
+                    "compact36" => TailMode::Compact36,
+                    "compact32" => TailMode::Compact32,
+                    "ultra" => TailMode::Ultra,
+                    other => {
+                        eprintln!("Unknown --tail '{other}' (expected q64|compact36|compact32|ultra)");
+                        std::process::exit(2);
+                    }
+                };
                 i += 2;
             }
             "--packed" => {
@@ -93,6 +108,7 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
         ("2^20 P160", 20usize, KestrelProfile::Profile160, 2usize),
         ("2^24 P160", 24, KestrelProfile::Profile160, 2),
         ("2^26 P160", 26, KestrelProfile::Profile160, 2),
+        ("2^26 F32K", 26, KestrelProfile::Profile160, 3),
         ("2^26 P192", 26, KestrelProfile::Profile192, 2),
     ] {
         if mu > max_mu {
@@ -100,9 +116,15 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
         }
         let m_len = 1usize << mu;
         let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
-        let w: Vec<i64> = (0..m_len)
-            .map(|_| ((prng.next_u64() % 256) as i64) - 128)
-            .collect();
+        let w: Vec<i64> = if label.contains("F32K") {
+            (0..m_len)
+                .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+                .collect()
+        } else {
+            (0..m_len)
+                .map(|_| ((prng.next_u64() % 256) as i64) - 128)
+                .collect()
+        };
         let r: Vec<Q64Ext> = (0..mu)
             .map(|_| Q64Ext {
                 c0: prng.next_u64() % Q64_P,
@@ -177,7 +199,7 @@ fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
         ("2^22 P160", 22, KestrelProfile::Profile160, 2),
         ("2^24 P160", 24, KestrelProfile::Profile160, 2),
         ("2^26 P160", 26, KestrelProfile::Profile160, 2),
-        ("2^26 F32K", 26, KestrelProfile::Profile160, 2),
+        ("2^26 F32K", 26, KestrelProfile::Profile160, 3),
     ] {
         if mu > max_mu {
             continue;
@@ -239,12 +261,13 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
     tag: &str,
     mu: usize,
     profile: KestrelProfile,
+    tail: TailMode,
     cfg: &ProverConfig,
     packed: bool,
     show_prof: bool,
 ) {
     let seed = [0x42u8; 32];
-    let params = KestrelBinParams::<KAPPA_S, NP>::setup(mu, profile, &seed);
+    let params = KestrelBinParams::<KAPPA_S, NP>::setup_with_tail_mode(mu, profile, &seed, tail);
     let mut prng = FastPrng::from_seed(&seed, 777 + mu as u64);
     let w1: Vec<F2_162> = (0..params.layout.n_elems)
         .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
@@ -311,46 +334,46 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
     }
 }
 
-fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
+fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool, tail: TailMode) {
     println!(
-        "\n=== Kestrel-Bin v2 (120b+ PQ Stage-1, kappa_S=2, NP=2, threads={}, AVX-512BW={}) ===",
+        "\n=== Kestrel-Bin v2 (120b+ PQ Stage-1, kappa_S=2, NP=2, tail={tail:?}, threads={}, AVX-512BW={}) ===",
         cfg.resolved_threads(),
         has_avx512bw()
     );
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<2, 2>("V2-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
+            run_bin_case::<2, 2>("V2-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<2, 2>("V2-P128", mu, KestrelProfile::Profile128, cfg, packed, prof);
+            run_bin_case::<2, 2>("V2-P128", mu, KestrelProfile::Profile128, tail, cfg, packed, prof);
         }
     }
 }
 
-fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool) {
+fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool, tail: TailMode) {
     println!(
-        "\n=== Kestrel-Bin Rank-1 (100b+ PQ Stage-1, kappa_S=1, threads={}, AVX-512BW={}) ===",
+        "\n=== Kestrel-Bin Rank-1 (100b+ PQ Stage-1, kappa_S=1, tail={tail:?}, threads={}, AVX-512BW={}) ===",
         cfg.resolved_threads(),
         has_avx512bw()
     );
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 3>("R1-3p-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
+            run_bin_case::<1, 3>("R1-3p-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 2>("R1-2p-P160", mu, KestrelProfile::Profile160, cfg, packed, prof);
+            run_bin_case::<1, 2>("R1-2p-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 2>("R1-2p-P128", mu, KestrelProfile::Profile128, cfg, packed, prof);
+            run_bin_case::<1, 2>("R1-2p-P128", mu, KestrelProfile::Profile128, tail, cfg, packed, prof);
         }
     }
 }
@@ -462,13 +485,13 @@ fn main() {
     match cli.suite.as_str() {
         "pcs" => bench_pcs(&cfg, cli.max_mu),
         "pcs-ab" => bench_pcs_ab(&cfg, cli.max_mu),
-        "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile),
-        "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile),
+        "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
+        "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "peregrine" => bench_peregrine(&cfg, cli.max_mu),
         "all" => {
             bench_pcs(&cfg, cli.max_mu);
-            bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile);
-            bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile);
+            bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
+            bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
             bench_peregrine(&cfg, cli.max_mu);
         }
         other => {

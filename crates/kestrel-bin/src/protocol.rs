@@ -165,13 +165,29 @@ pub struct KestrelBinParams<const KAPPA_S: usize, const NP: usize> {
 
 impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
     pub fn setup(mu_elems: usize, profile: KestrelProfile, seed: &[u8; 32]) -> Self {
+        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Q64)
+    }
+
+    /// Setup `KestrelBin` with the `~47 KiB` `TailMode::Ultra` Stage 2–4 backend (`~66–77 KiB` total proofs!).
+    pub fn setup_ultra(mu_elems: usize, profile: KestrelProfile, seed: &[u8; 32]) -> Self {
+        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Ultra)
+    }
+
+    /// Setup `KestrelBin` with an explicit Stage 2–4 [`kestrel_pcs::TailMode`].
+    pub fn setup_with_tail_mode(
+        mu_elems: usize,
+        profile: KestrelProfile,
+        seed: &[u8; 32],
+        tail_mode: kestrel_pcs::TailMode,
+    ) -> Self {
         let layout = KestrelBinLayout::new::<KAPPA_S, NP>(mu_elems);
         let rns = Arc::new(S648RnsNtt::new());
         let exact64 = Arc::new(ExactS648Mul64::new());
         let gl2048 = Arc::new(GlNtt2048::new());
         let domain = 0xB000 + ((KAPPA_S as u64) << 8) + (NP as u64);
         let a1 = S648Ajtai::<KAPPA_S, NP>::setup(rns.clone(), seed, domain, layout.r_s);
-        let stage2 = KestrelParams::setup(seed, layout.n2_scalars, profile, 2, None);
+        let stage2 =
+            KestrelParams::setup_with_tail_mode(seed, layout.n2_scalars, profile, 2, None, tail_mode);
         let beta_t = (128.0 * (layout.t_len as f64).sqrt()).ceil() as u128;
         let w_scale = (4.5 * (layout.m_s as f64).sqrt()).max(40.0);
         let beta_w = (w_scale * (layout.w_len as f64).sqrt()).ceil() as u128;

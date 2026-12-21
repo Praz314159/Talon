@@ -160,5 +160,31 @@ mod tests {
         run_full_preset_test::<2, 2>(); // V2 (120b PQ)
         run_full_preset_test::<1, 3>(); // R1Strict (101b PQ)
         run_full_preset_test::<1, 2>(); // R1Fast (100b PQ)
+
+        // Also verify KestrelBin with TailMode::Ultra Stage 2-4 end-to-end (wire + tamper)
+        let seed = [0x71u8; 32];
+        let p_q64 = KestrelBinParams::<2, 2>::setup(14, KestrelProfile::Profile160, &seed);
+        let p_ul = KestrelBinParams::<2, 2>::setup_ultra(14, KestrelProfile::Profile160, &seed);
+        let mut prng = FastPrng::from_seed(&seed, 314);
+        let w1: Vec<F2_162> = (0..p_ul.layout.n_elems)
+            .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+            .collect();
+        let r_query: Vec<F2_162> = (0..p_ul.layout.mu_elems)
+            .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+            .collect();
+        let claim = eval_mle_f2_162_lsb(&w1, &r_query);
+        let cfg = ProverConfig::with_threads(4);
+
+        let st_q = commit(&p_q64, BinaryWitness::F2Slice(&w1), &cfg);
+        let st_u = commit(&p_ul, BinaryWitness::F2Slice(&w1), &cfg);
+        assert_eq!(st_q.commitment, st_u.commitment);
+        let pr_q = open(&p_q64, &st_q, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
+        let pr_u = open(&p_ul, &st_u, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
+        let b_q = pr_q.to_bytes();
+        let b_u = pr_u.to_bytes();
+        assert!(b_u.len() < b_q.len());
+        let dec_u = KestrelBinProof::<2, 2>::from_bytes(&b_u, &p_ul).unwrap();
+        verify(&p_ul, &st_u.commitment, &r_query, claim, &dec_u, &cfg).unwrap();
+        assert!(verify(&p_ul, &st_u.commitment, &r_query, claim.add(F2_162::ONE), &dec_u, &cfg).is_err());
     }
 }
