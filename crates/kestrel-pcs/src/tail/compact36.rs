@@ -35,8 +35,10 @@ use talon_math::ring::r64_q36::{
 use talon_math::transcript::{FastPrng, Transcript};
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
-use crate::engine::{gadget_decompose_q64_b8, KestrelProfile};
 use crate::error::VerifyError;
+use crate::gadget::gadget_decompose_q64_b8;
+use crate::params::KestrelProfile;
+use crate::tail::core_svp_bits_generic;
 
 /// Base-$2^9$ digit count for 36-bit residues (`4 * 9 = 36` bits, digits in `[-256, 256]`).
 const CT_ELL_TH: usize = 4;
@@ -494,36 +496,6 @@ impl Q36TreeAjtai {
 // =============================================================================
 
 /// Exact BKZ Core-SVP `(pq_bits, classical_bits)` for MSIS dimension `n_sis`, `log2_beta`, `log2_q`.
-pub fn core_svp_bits_generic(n_sis: usize, log2_beta: f64, log2_q: f64) -> (f64, f64) {
-    let target = (log2_beta * log2_beta) / (4.0 * (n_sis as f64) * log2_q);
-    let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
-    let log2_delta = |b: usize| -> f64 {
-        let bf = b as f64;
-        (((std::f64::consts::PI * bf).powf(1.0 / bf) * bf / two_pi_e)
-            .powf(1.0 / (2.0 * (bf - 1.0))))
-        .log2()
-    };
-    if log2_delta(50) <= target {
-        return (0.265 * 50.0, 0.292 * 50.0);
-    }
-    if log2_delta(2500) > target {
-        return (662.5, 730.0);
-    }
-    // `log2_delta(b)` is strictly decreasing for `b >= 50` -> exact 12-step binary search!
-    let mut lo = 50usize;
-    let mut hi = 2500usize;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if log2_delta(mid) <= target {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let bf = lo as f64;
-    (0.265 * bf, 0.292 * bf)
-}
-
 fn min_kappa_q36(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
     for k in 4..=48 {
         let (pq, cl) = core_svp_bits_generic(k * R64_D, log2_beta, Q36_BITS as f64);

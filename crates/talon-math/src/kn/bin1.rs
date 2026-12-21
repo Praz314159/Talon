@@ -85,7 +85,14 @@ impl Bin1Proj256 {
         beta: u128,
     ) -> (Self, Vec<i64>) {
         let seed = tr.challenge_seed(label);
-        let max_sq = BIN1_NORM_SQ_NUM.saturating_mul(beta.saturating_mul(beta));
+        let w_norm_sq = l2_norm_sq_i64(&w[..active_len.min(w.len())]);
+        let max_w_sq = beta.saturating_mul(beta);
+        assert!(
+            w_norm_sq <= max_w_sq.saturating_mul(2),
+            "Bin1Proj256::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({}) — check beta / stage1_ell_w!",
+            max_w_sq.saturating_mul(2),
+        );
+        let max_sq = BIN1_NORM_SQ_NUM.saturating_mul(max_w_sq);
         for nonce in 0..=u16::MAX {
             let proj = Self {
                 seed,
@@ -932,7 +939,14 @@ impl Bin1Proj2Level {
     ) -> (Self, Vec<i64>) {
         let seed1 = tr.challenge_seed(label);
         let seed2 = tr.challenge_seed(label);
-        let max_sq = BIN1_2L_NORM_SQ_NUM.saturating_mul(beta.saturating_mul(beta));
+        let w_norm_sq = l2_norm_sq_i64(&w[..active_len.min(w.len())]);
+        let max_w_sq = beta.saturating_mul(beta);
+        assert!(
+            w_norm_sq <= max_w_sq.saturating_mul(2),
+            "Bin1Proj2Level::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({}) — check beta / stage1_ell_w!",
+            max_w_sq.saturating_mul(2),
+        );
+        let max_sq = BIN1_2L_NORM_SQ_NUM.saturating_mul(max_w_sq);
         for nonce in 0..=u16::MAX {
             let proj = Self::from_seed_and_nonce(seed1, seed2, nonce, active_len, padded_len);
             let y = proj.apply_i64(w);

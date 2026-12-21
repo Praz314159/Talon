@@ -19,8 +19,7 @@
 use std::sync::Arc;
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_join3, par_map_range};
-use talon_math::error::WireError;
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
+use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext};
 use talon_math::kn::bin1::{
     dot_eta_y_bin1_q32, Bin1Proj256, BIN1_EXTRACTION_FACTOR, BIN1_NORM_SQ_NUM, BIN1_OUT,
 };
@@ -28,121 +27,32 @@ use talon_math::kn::flat::{absorb_kn_y, l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
     build_eq_table_q32_lsb, challenge64_mac_q32, challenge64_mac_q32_ext4,
     challenge64_to_q32_poly, challenge_q32_ext4, challenge_q32_ext4_vec, eval_eq_q32_lsb,
-    gadget_decompose_q32_b8, gadget_decompose_q64_b4, gadget_decompose_q64_b5,
-    mul_poly_q32_ext4_by_coeff, negacyclic_adjoint_poly_q32, prove_deg2_q32_small, q32_add,
-    q32_from_i64, q32_mul, q32_reduce128, q32_sub, verify_deg2_q32, PartialNtt64Q32, Q32Ext4,
-    SlotAcc64Q32, SumcheckProofDeg2Q32, Q32_BITS, Q32_P, Q32_P64,
+    gadget_decompose_q32_b8, mul_poly_q32_ext4_by_coeff, negacyclic_adjoint_poly_q32,
+    prove_deg2_q32_small, q32_from_i64, q32_mul, q32_reduce128, verify_deg2_q32,
+    PartialNtt64Q32, Q32Ext4, SlotAcc64Q32, SumcheckProofDeg2Q32, Q32_BITS, Q32_P, Q32_P64,
 };
 use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND, R64_D, R64_LOG_D};
 use talon_math::transcript::{FastPrng, Transcript};
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
-use crate::compact_tail::{core_svp_bits_generic, CompactPolyBlock};
-use crate::engine::KestrelProfile;
 use crate::error::VerifyError;
+use crate::params::KestrelProfile;
+use crate::tail::compact36::CompactPolyBlock;
+use crate::tail::{
+    compute_limb_dots, core_svp_bits_generic, decompose_q64_limbs, verify_limb_recombination_q64,
+    Q32SisNode, MAX_TOTAL_LIMBS,
+};
 
-/// Base-$2^8$ digits for 32-bit residues (`4 * 8 = 32` bits, digits in `[-128, 128]`).
+/// Base-2^8 digits for 32-bit residues (`4 * 8 = 32` bits, digits in `[-128, 128]`).
 const C32_ELL_TH: usize = 4;
 const C32_LOG_ELL_TH: usize = 2;
-/// Base-$2^8$ digits for folded witnesses (`2 * 8 = 16` bits, digits in `[-128, 128]`).
+/// Base-2^8 digits for folded witnesses (`2 * 8 = 16` bits, digits in `[-128, 128]`).
 const C32_ELL_W: usize = 2;
 const C32_LOG_ELL_W: usize = 1;
-/// Maximum number of limbs per 64-bit coordinate (`16` for 4-bit limbs, `13` for 5-bit limbs).
-const MAX_TOTAL_LIMBS: usize = 32;
 
 // =============================================================================
-// 1. Q32SisNode & Q32TreeAjtai (Native u64, ZERO u128!)
+// 1. Q32TreeAjtai (Native u64, ZERO u128!)
 // =============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Q32SisNode {
-    pub polys: Vec<[u32; R64_D]>,
-}
-
-impl Q32SisNode {
-    pub fn zero(kappa: usize) -> Self {
-        Self {
-            polys: vec![[0u32; R64_D]; kappa],
-        }
-    }
-
-    #[inline]
-    pub fn kappa(&self) -> usize {
-        self.polys.len()
-    }
-
-    /// Exact canonical wire size: `kappa * 64 * 4 = kappa * 256` bytes.
-    #[inline]
-    pub fn wire_bytes(&self) -> usize {
-        self.polys.len() * R64_D * 4
-    }
-
-    pub fn add(&self, rhs: &Self) -> Self {
-        debug_assert_eq!(self.kappa(), rhs.kappa());
-        let polys = self
-            .polys
-            .iter()
-            .zip(rhs.polys.iter())
-            .map(|(a, b)| std::array::from_fn(|i| q32_add(a[i], b[i])))
-            .collect();
-        Self { polys }
-    }
-
-    pub fn sub(&self, rhs: &Self) -> Self {
-        debug_assert_eq!(self.kappa(), rhs.kappa());
-        let polys = self
-            .polys
-            .iter()
-            .zip(rhs.polys.iter())
-            .map(|(a, b)| std::array::from_fn(|i| q32_sub(a[i], b[i])))
-            .collect();
-        Self { polys }
-    }
-
-    pub fn absorb_into(&self, label: &[u8], tr: &mut Transcript) {
-        let mut buf = Vec::with_capacity(self.wire_bytes());
-        for p in &self.polys {
-            for &c in p {
-                buf.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-        tr.absorb_bytes(label, &buf);
-    }
-
-    pub fn dot_q32_ext4(&self, alpha: &[Q32Ext4]) -> Q32Ext4 {
-        debug_assert_eq!(alpha.len(), self.kappa() * R64_D);
-        let mut acc = Q32Ext4::ZERO;
-        for (row, poly) in self.polys.iter().enumerate() {
-            let base = row * R64_D;
-            for k in 0..R64_D {
-                acc = acc.add(alpha[base + k].scale(poly[k]));
-            }
-        }
-        acc
-    }
-
-    pub fn write_to(&self, w: &mut ByteWriter) {
-        for p in &self.polys {
-            for &c in p {
-                w.write_u32(c);
-            }
-        }
-    }
-
-    pub fn read_from(r: &mut ByteReader<'_>, kappa: usize) -> Result<Self, WireError> {
-        let mut polys = vec![[0u32; R64_D]; kappa];
-        for p in &mut polys {
-            for c in p.iter_mut() {
-                let v = r.read_u32()?;
-                if v >= Q32_P {
-                    return Err(WireError::NonCanonicalFieldElement);
-                }
-                *c = v;
-            }
-        }
-        Ok(Self { polys })
-    }
-}
 
 #[derive(Clone)]
 pub struct Q32TreeAjtai {
@@ -1914,65 +1824,6 @@ fn write_decomposed_zs_q32_into(
     }
 }
 
-#[inline(always)]
-fn decompose_q64_limbs(v: u64, limb_bits: u32, out: &mut [i64; 16]) {
-    if limb_bits == 4 {
-        *out = gadget_decompose_q64_b4(v, Q64_P);
-    } else {
-        let d = gadget_decompose_q64_b5(v, Q64_P);
-        out[..13].copy_from_slice(&d);
-    }
-}
-
-fn compute_limb_dots(
-    r_q64: &[Q64Ext],
-    w: &[i64],
-    limb_bits: u32,
-    limbs_per_coord: usize,
-) -> (Vec<Q64Ext>, Vec<i64>) {
-    let eq_q64 = build_eq_table_q64_lsb(r_q64);
-    debug_assert_eq!(eq_q64.len(), w.len());
-    let n = w.len();
-    let total_limbs = 2 * limbs_per_coord;
-    let run_range = |lo: usize, hi: usize| -> [i64; MAX_TOTAL_LIMBS] {
-        let mut acc = [0i64; MAX_TOTAL_LIMBS];
-        let mut d0 = [0i64; 16];
-        let mut d1 = [0i64; 16];
-        for i in lo..hi {
-            let wi = w[i];
-            if wi == 0 {
-                continue;
-            }
-            decompose_q64_limbs(eq_q64[i].c0, limb_bits, &mut d0);
-            decompose_q64_limbs(eq_q64[i].c1, limb_bits, &mut d1);
-            for a in 0..limbs_per_coord {
-                acc[a] += d0[a] * wi;
-                acc[limbs_per_coord + a] += d1[a] * wi;
-            }
-        }
-        acc
-    };
-    let dots_arr = if n >= 8192 && num_threads() > 1 {
-        let nt = num_threads();
-        let blk = (n + nt - 1) / nt;
-        let parts = par_map_range(nt, |tid| {
-            let lo = tid * blk;
-            let hi = (lo + blk).min(n);
-            if lo < hi { run_range(lo, hi) } else { [0i64; MAX_TOTAL_LIMBS] }
-        });
-        let mut tot = [0i64; MAX_TOTAL_LIMBS];
-        for p in parts {
-            for k in 0..total_limbs {
-                tot[k] += p[k];
-            }
-        }
-        tot
-    } else {
-        run_range(0, n)
-    };
-    (eq_q64, dots_arr[..total_limbs].to_vec())
-}
-
 fn build_limb_linear_vec(
     eq_q64: &[Q64Ext],
     rhos: &[Q32Ext4],
@@ -2122,28 +1973,6 @@ fn eval_limb_linear_at(
         }
         tot
     }
-}
-
-fn verify_limb_recombination_q64(
-    limb_dots: &[i64],
-    claim_q64: Q64Ext,
-    limb_bits: u32,
-    limbs_per_coord: usize,
-) -> bool {
-    let base: i128 = 1i128 << limb_bits;
-    let recombine = |slice: &[i64]| -> u64 {
-        let mut acc: i128 = 0;
-        let mut pw: i128 = 1;
-        let q = Q64_P as i128;
-        for &s in slice {
-            let term = ((s as i128).rem_euclid(q) * pw).rem_euclid(q);
-            acc = (acc + term).rem_euclid(q);
-            pw = (pw * base).rem_euclid(q);
-        }
-        acc as u64
-    };
-    recombine(&limb_dots[..limbs_per_coord]) == claim_q64.c0
-        && recombine(&limb_dots[limbs_per_coord..2 * limbs_per_coord]) == claim_q64.c1
 }
 
 fn absorb_z_polys_q32(label: &[u8], zs: &[[Q32Ext4; R64_D]], tr: &mut Transcript) {
@@ -2588,6 +2417,7 @@ pub fn verify_compact32_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use talon_math::field::q64::Q64_P;
 
     #[test]
     fn test_compact32_tail_full_e2e_wire_and_tamper() {

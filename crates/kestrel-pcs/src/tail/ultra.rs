@@ -7,7 +7,7 @@
 //!    Exploits the explicit ring isomorphism $\Psi: R_{64} \xrightarrow{\sim} \K_0^8$ so every row
 //!    evaluation $Z_j$ collapses from 4 extension-field polynomials down to **1 single base-ring
 //!    polynomial** (`4×` smaller `z_hat` and `leaf_chunk_zs` = `~1.0 KiB`).
-//! 2. **Arbitrary-Integer Tail Geometry + Flat Ajtai (`Q32FlatAjtai`):**
+//! 2. **Arbitrary-Integer Tail Geometry + Flat Ajtai (`Q32TruncatedTreeAjtai`):**
 //!    Eliminates power-of-2 padding waste on the constant-size tail (`r_i`, `n_i`, `ar_leaf` are
 //!    unconstrained integers; hypercube row stride `n_i.next_power_of_two()` preserves exact
 //!    `eq_row * eq_col` factorization with zero witness bloat).
@@ -30,25 +30,25 @@ use talon_math::kn::flat::{absorb_kn_y, l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
     build_eq_table_q32_ext8_lsb, challenge64_mac_q32, challenge64_to_q32_poly,
     challenge_q32_ext8, challenge_q32_ext8_vec, gadget_decompose_i64_2, gadget_decompose_q32_base,
-    gadget_decompose_q64_b4, gadget_decompose_q64_b5, negacyclic_adjoint_poly_q32, prove_deg2_k0,
-    q32_add, q32_from_i128, q32_from_i64, q32_mul, verify_deg2_k0, PartialNtt64Q32,
-    Q32Ext8, SlotAcc64Q32, SumcheckProofDeg2K0, Q32_BITS, Q32_P,
+    negacyclic_adjoint_poly_q32, prove_deg2_k0, q32_add, q32_from_i128, q32_from_i64, q32_mul,
+    verify_deg2_k0, PartialNtt64Q32, Q32Ext8, SlotAcc64Q32, SumcheckProofDeg2K0, Q32_BITS, Q32_P,
 };
 use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND, R64_D, R64_SLOTS};
 use talon_math::transcript::{FastPrng, Transcript};
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
-use crate::compact32_tail::Q32SisNode;
-use crate::compact_tail::core_svp_bits_generic;
-use crate::engine::KestrelProfile;
 use crate::error::VerifyError;
+use crate::params::KestrelProfile;
+use crate::tail::{
+    compute_limb_dots, core_svp_bits_generic, decompose_q64_limbs, verify_limb_recombination_q64,
+    Q32SisNode, MAX_TOTAL_LIMBS,
+};
 
 /// Balanced base-41 digits (`[-20, 20]`, `41^6 = 4_750_104_241 > Q32_P`).
 const ULTRA_BASE_T: i64 = 41;
 const ULTRA_ELL_T: usize = 6;
 /// Number of independent base-field lifts for 128-bit soundness (`4 * 32 = 128` bits).
 const ULTRA_LIFTS: usize = 4;
-const MAX_TOTAL_LIMBS: usize = 32;
 
 // =============================================================================
 // 1. Arbitrary-Width Truncated Q32TreeAjtai & ar-ary Root Combiner
@@ -63,7 +63,7 @@ const MAX_TOTAL_LIMBS: usize = 32;
 /// - **All-NTT internal commit:** leaves and internal merges stay in 8-slot NTT domain, running
 ///   `ntt.inverse` only once at the root.
 #[derive(Clone)]
-pub struct Q32FlatAjtai {
+pub struct Q32TruncatedTreeAjtai {
     pub ntt: Arc<PartialNtt64Q32>,
     pub kappa: usize,
     pub n_polys: usize,
@@ -79,7 +79,7 @@ pub struct Q32FlatAjtai {
     pub m0_k0: Vec<Vec<[Q32Ext8; R64_SLOTS]>>,
 }
 
-impl Q32FlatAjtai {
+impl Q32TruncatedTreeAjtai {
     pub fn setup(
         ntt: Arc<PartialNtt64Q32>,
         seed: &[u8; 32],
@@ -574,8 +574,8 @@ pub struct UltraStageParams {
     pub next_r_stride: usize,
     pub beta_in: u128,
     pub beta_next: u128,
-    pub a_mat: Q32FlatAjtai,
-    pub b_mat: Q32FlatAjtai,
+    pub a_mat: Q32TruncatedTreeAjtai,
+    pub b_mat: Q32TruncatedTreeAjtai,
 }
 
 #[derive(Clone)]
@@ -594,7 +594,7 @@ pub struct UltraTailParams {
     pub leaf_r_stride: usize,
     pub leaf_kappa: usize,
     pub leaf_beta: u128,
-    pub leaf_a: Q32FlatAjtai,
+    pub leaf_a: Q32TruncatedTreeAjtai,
     pub leaf_root: Q32ArityRoot,
 }
 
@@ -822,14 +822,14 @@ impl UltraTailParams {
             let beta_next =
                 (((ps.active_next * R64_D) as f64).sqrt() * ps.rms_next * 1.15).ceil() as u128;
 
-            let a_mat = Q32FlatAjtai::setup(
+            let a_mat = Q32TruncatedTreeAjtai::setup(
                 Arc::clone(&ntt),
                 seed,
                 0xC28A_0000 + (idx as u64) * 2,
                 ps.k1,
                 ps.n_i,
             );
-            let b_mat = Q32FlatAjtai::setup(
+            let b_mat = Q32TruncatedTreeAjtai::setup(
                 Arc::clone(&ntt),
                 seed,
                 0xC28A_0000 + (idx as u64) * 2 + 1,
@@ -862,7 +862,7 @@ impl UltraTailParams {
             });
         }
 
-        let leaf_a = Q32FlatAjtai::setup(Arc::clone(&ntt), seed, 0xC28F_0000, leaf_kappa, leaf_polys);
+        let leaf_a = Q32TruncatedTreeAjtai::setup(Arc::clone(&ntt), seed, 0xC28F_0000, leaf_kappa, leaf_polys);
         let leaf_root =
             Q32ArityRoot::setup(Arc::clone(&ntt), seed, 0xC28F_0001, leaf_kappa, leaf_arity);
 
@@ -1170,86 +1170,6 @@ fn absorb_r64_polys(label: &[u8], polys: &[[u32; R64_D]], tr: &mut Transcript) {
         }
     }
     tr.absorb_bytes(label, &buf);
-}
-
-#[inline(always)]
-fn decompose_q64_limbs(v: u64, limb_bits: u32, out: &mut [i64; 16]) {
-    if limb_bits == 4 {
-        *out = gadget_decompose_q64_b4(v, Q64_P);
-    } else {
-        let d = gadget_decompose_q64_b5(v, Q64_P);
-        out[..13].copy_from_slice(&d);
-    }
-}
-
-fn compute_limb_dots(
-    r_q64: &[Q64Ext],
-    w: &[i64],
-    limb_bits: u32,
-    limbs_per_coord: usize,
-) -> (Vec<Q64Ext>, Vec<i64>) {
-    let eq_q64 = build_eq_table_q64_lsb(r_q64);
-    let n = w.len();
-    let total_limbs = 2 * limbs_per_coord;
-    let run_range = |lo: usize, hi: usize| -> [i64; MAX_TOTAL_LIMBS] {
-        let mut acc = [0i64; MAX_TOTAL_LIMBS];
-        let mut d0 = [0i64; 16];
-        let mut d1 = [0i64; 16];
-        for i in lo..hi {
-            let wi = w[i];
-            if wi == 0 {
-                continue;
-            }
-            decompose_q64_limbs(eq_q64[i].c0, limb_bits, &mut d0);
-            decompose_q64_limbs(eq_q64[i].c1, limb_bits, &mut d1);
-            for a in 0..limbs_per_coord {
-                acc[a] += d0[a] * wi;
-                acc[limbs_per_coord + a] += d1[a] * wi;
-            }
-        }
-        acc
-    };
-    let dots_arr = if n >= 8192 && num_threads() > 1 {
-        let nt = num_threads();
-        let blk = (n + nt - 1) / nt;
-        let parts = par_map_range(nt, |tid| {
-            let lo = tid * blk;
-            let hi = (lo + blk).min(n);
-            if lo < hi { run_range(lo, hi) } else { [0i64; MAX_TOTAL_LIMBS] }
-        });
-        let mut tot = [0i64; MAX_TOTAL_LIMBS];
-        for p in parts {
-            for k in 0..total_limbs {
-                tot[k] += p[k];
-            }
-        }
-        tot
-    } else {
-        run_range(0, n)
-    };
-    (eq_q64, dots_arr[..total_limbs].to_vec())
-}
-
-fn verify_limb_recombination_q64(
-    limb_dots: &[i64],
-    claim_q64: Q64Ext,
-    limb_bits: u32,
-    limbs_per_coord: usize,
-) -> bool {
-    let base: i128 = 1i128 << limb_bits;
-    let recombine = |slice: &[i64]| -> u64 {
-        let mut acc: i128 = 0;
-        let mut pw: i128 = 1;
-        let q = Q64_P as i128;
-        for &s in slice {
-            let term = ((s as i128).rem_euclid(q) * pw).rem_euclid(q);
-            acc = (acc + term).rem_euclid(q);
-            pw = (pw * base).rem_euclid(q);
-        }
-        acc as u64
-    };
-    recombine(&limb_dots[..limbs_per_coord]) == claim_q64.c0
-        && recombine(&limb_dots[limbs_per_coord..2 * limbs_per_coord]) == claim_q64.c1
 }
 
 /// Convert a flat signed witness `w` (`active_polys * 64` scalars) into the `(r_stride * n_stride) * 8`

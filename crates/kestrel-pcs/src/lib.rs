@@ -11,26 +11,36 @@
 //! - **Canonical wire codecs:** [`KestrelCommitment::to_bytes`] and [`KestrelProof::to_bytes`]
 //!   serialize tightly packed, strictly validated proofs.
 
-pub mod compact32_tail;
-pub mod compact_tail;
+pub(crate) mod bridge;
 mod engine;
 pub mod error;
-pub mod ultra_tail;
+pub(crate) mod gadget;
+pub(crate) mod params;
+pub(crate) mod tail;
+pub(crate) mod tree_ajtai;
 pub mod wire;
 
-pub use compact32_tail::{Compact32TailParams, Compact32TailProof, Compact32WireBreakdown};
-pub use compact_tail::{CompactTailParams, CompactTailProof, CompactTailWireBreakdown};
-pub use ultra_tail::{UltraTailParams, UltraTailProof, UltraWireBreakdown};
+pub use bridge::SparseOneHotWitness;
 pub use engine::{
-    decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8, gadget_b8_point_ext2,
-    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, plan_fused_aux_slots,
-    FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, KestrelCommitState, KestrelCommitment,
-    KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, KestrelStageLayout,
-    KestrelStageParams, KestrelStageProof, KestrelTailKnReset, KestrelTailParams,
-    KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, Q64SisNode, Q64TreeAjtai,
-    SparseOneHotWitness, TailMode, KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF,
+    plan_fused_aux_slots, FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, KestrelHalfState,
 };
 pub use error::VerifyError;
+pub use gadget::{
+    decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8, gadget_b8_point_ext2,
+    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, KR_ELL_G, KR_GADGET_BASE,
+    KR_GADGET_BITS, KR_GADGET_HALF,
+};
+pub use params::{
+    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,
+    KestrelStageLayout, KestrelStageParams, KestrelStageProof, KestrelTailKnReset,
+    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, TailMode,
+};
+pub use tail::{
+    Compact32TailParams, Compact32TailProof, Compact32WireBreakdown, CompactTailParams,
+    CompactTailProof, CompactTailWireBreakdown, UltraTailParams, UltraTailProof,
+    UltraWireBreakdown,
+};
+pub use tree_ajtai::{Q64SisNode, Q64TreeAjtai};
 
 use talon_math::config::{with_threads, ProverConfig};
 use talon_math::field::q64::Q64Ext;

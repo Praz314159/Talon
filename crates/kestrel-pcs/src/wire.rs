@@ -9,14 +9,13 @@ use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64, Q64_P, R128_D};
 use talon_math::kn::flat::KN_OUT;
 use talon_math::wire::{ByteReader, ByteWriter};
 
-use crate::compact32_tail::Compact32TailProof;
-use crate::compact_tail::CompactTailProof;
-use crate::engine::{
-    KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailRoundProof, Q64SisNode, TailMode,
-};
 use crate::error::VerifyError;
-use crate::ultra_tail::UltraTailProof;
+use crate::params::{
+    KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, KestrelTailKnReset,
+    KestrelTailRoundProof, TailMode,
+};
+use crate::tail::{Compact32TailProof, CompactTailProof, UltraTailProof};
+use crate::tree_ajtai::Q64SisNode;
 use talon_math::kn::bin1::BIN1_OUT;
 
 const WIRE_MAGIC_COMMIT: u8 = 0x4B; // 'K'
