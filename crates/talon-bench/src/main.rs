@@ -85,7 +85,7 @@ fn parse_cli() -> Cli {
 
 fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
     println!(
-        "\n=== Kestrel A/B/C Benchmark: Q64 vs Compact36 (Pure-KN) vs Compact32 (Hybrid KN/Bin1) (threads={}) ===",
+        "\n=== Kestrel A/B/C/D Benchmark: Q64 vs Compact36 (Pure-KN) vs Compact32 vs Ultra (threads={}) ===",
         cfg.resolved_threads(),
     );
     let seed = [0x42u8; 32];
@@ -115,11 +115,17 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
             claim = claim.add(eq[i].scale_i64(w[i]));
         }
 
-        for mode in [TailMode::Q64, TailMode::Compact36, TailMode::Compact32] {
+        for mode in [
+            TailMode::Q64,
+            TailMode::Compact36,
+            TailMode::Compact32,
+            TailMode::Ultra,
+        ] {
             let tag = match mode {
                 TailMode::Q64 => "Q64      ",
                 TailMode::Compact36 => "Compact36",
                 TailMode::Compact32 => "Compact32",
+                TailMode::Ultra => "Ultra    ",
             };
             let t_su = Instant::now();
             let params = KestrelParams::setup_with_tail_mode(&seed, m_len, profile, ell_w, None, mode);

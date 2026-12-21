@@ -16,6 +16,8 @@ use crate::engine::{
     KestrelTailRoundProof, Q64SisNode, TailMode,
 };
 use crate::error::VerifyError;
+use crate::ultra_tail::UltraTailProof;
+use talon_math::kn::bin1::BIN1_OUT;
 
 const WIRE_MAGIC_COMMIT: u8 = 0x4B; // 'K'
 const WIRE_MAGIC_PROOF: u8 = 0x50; // 'P'
@@ -113,7 +115,9 @@ impl KestrelCommitment {
 impl KestrelProof {
     /// Write canonical proof body (without outer magic/version header, for embedding in composed proofs).
     pub fn write_body(&self, w: &mut ByteWriter) {
-        let is_compact = self.compact_tail.is_some() || self.compact32_tail.is_some();
+        let is_compact = self.compact_tail.is_some()
+            || self.compact32_tail.is_some()
+            || self.ultra_tail.is_some();
         match (&self.stage1_y, &self.stage1_sc) {
             (Some(y1), Some(sc1)) => {
                 w.write_u8(1);
@@ -147,6 +151,19 @@ impl KestrelProof {
                 st.bridge_sc.write_to(w);
             }
             ct32.write_to(w);
+            return;
+        }
+        if let Some(ut) = &self.ultra_tail {
+            for (idx, st) in self.stages.iter().enumerate() {
+                if idx + 1 < self.stages.len() {
+                    st.u_next.write_to(w);
+                    w.write_u8((st.y_nonce & 0xFF) as u8);
+                    w.write_u8((st.y_nonce >> 8) as u8);
+                    w.write_golomb_rice_i64_fixed(&st.y_next);
+                }
+                st.bridge_sc.write_to(w);
+            }
+            ut.write_to(w);
             return;
         }
 
@@ -214,6 +231,7 @@ impl KestrelProof {
                 stages.push(KestrelStageProof {
                     u_next,
                     y_next,
+                    y_nonce: 0,
                     bridge_sc,
                 });
             }
@@ -226,6 +244,7 @@ impl KestrelProof {
                 leaf: Vec::new(),
                 compact_tail: Some(ct_proof),
                 compact32_tail: None,
+                ultra_tail: None,
             });
         }
         if let Some(ct32_p) = &params.compact32_tail {
@@ -244,6 +263,7 @@ impl KestrelProof {
                 stages.push(KestrelStageProof {
                     u_next,
                     y_next,
+                    y_nonce: 0,
                     bridge_sc,
                 });
             }
@@ -256,6 +276,42 @@ impl KestrelProof {
                 leaf: Vec::new(),
                 compact_tail: None,
                 compact32_tail: Some(ct32_proof),
+                ultra_tail: None,
+            });
+        }
+        if let Some(ut_p) = &params.ultra_tail {
+            let mut stages = Vec::with_capacity(params.stages.len());
+            for (idx, st_p) in params.stages.iter().enumerate() {
+                let (u_next, y_nonce, y_next) = if idx + 1 < params.stages.len() {
+                    let next_k = params.stages[idx + 1].layout.kappa;
+                    let u = Q64SisNode::read_from(r, next_k)?;
+                    let lo = r.read_u8()?;
+                    let hi = r.read_u8()?;
+                    let nonce = u16::from_le_bytes([lo, hi]);
+                    let y = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+                    (u, nonce, y)
+                } else {
+                    (Q64SisNode::zero(0), 0u16, Vec::new())
+                };
+                let expected_rounds = (st_p.layout.out_polys * R128_D).trailing_zeros() as usize;
+                let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
+                stages.push(KestrelStageProof {
+                    u_next,
+                    y_next,
+                    y_nonce,
+                    bridge_sc,
+                });
+            }
+            let ut_proof = UltraTailProof::read_from(r, ut_p)?;
+            return Ok(Self {
+                stage1_y,
+                stage1_sc,
+                stages,
+                tail_rounds: Vec::new(),
+                leaf: Vec::new(),
+                compact_tail: None,
+                compact32_tail: None,
+                ultra_tail: Some(ut_proof),
             });
         }
 
@@ -268,6 +324,7 @@ impl KestrelProof {
             stages.push(KestrelStageProof {
                 u_next,
                 y_next,
+                y_nonce: 0,
                 bridge_sc,
             });
         }
@@ -320,6 +377,7 @@ impl KestrelProof {
             leaf,
             compact_tail: None,
             compact32_tail: None,
+            ultra_tail: None,
         })
     }
 
@@ -481,6 +539,25 @@ mod tests {
                 assert!(b_c32.len() < b_c36.len());
                 assert!(verify(&p_c32, &st_c32.commitment, &r, claim.add(Q64Ext::ONE), &dec_c32, &cfg).is_err());
                 assert!(KestrelProof::from_bytes(&b_c32[..b_c32.len() - 1], &p_c32).is_err());
+
+                // Also verify Ultra end-to-end!
+                let p_ul = KestrelParams::setup_ultra(&seed, m_len, KestrelProfile::Profile160, 2, None);
+                let st_ul = commit(&p_ul, &w, &cfg);
+                assert_eq!(st_q64.commitment, st_ul.commitment);
+                let pr_ul = open(&p_ul, &st_ul, &w, &r, claim, &cfg);
+                let b_ul = pr_ul.to_bytes();
+                let dec_ul = KestrelProof::from_bytes(&b_ul, &p_ul).unwrap();
+                verify(&p_ul, &st_ul.commitment, &r, claim, &dec_ul, &cfg).unwrap();
+                let (pq_u, cl_u) = p_ul.core_svp_bits();
+                eprintln!(
+                    "M=2^{mu} (P160): Ultra={:.2} KiB (Core-SVP {:.1}b cl / {:.1}b PQ)",
+                    b_ul.len() as f64 / 1024.0,
+                    cl_u,
+                    pq_u
+                );
+                assert!(b_ul.len() < b_c32.len());
+                assert!(verify(&p_ul, &st_ul.commitment, &r, claim.add(Q64Ext::ONE), &dec_ul, &cfg).is_err());
+                assert!(KestrelProof::from_bytes(&b_ul[..b_ul.len() - 1], &p_ul).is_err());
             }
         }
     }
