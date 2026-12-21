@@ -4,6 +4,8 @@
 //! - `s648`: 8-wide 31-bit Montgomery `S648` NTT.
 //! - `ifma`: 50-bit AVX-512IFMA (`vpmadd52`) 128-pt negacyclic NTT & deferred MAC.
 
+#![allow(unused_unsafe)]
+
 /// Runtime check for full AVX-512F/DQ/BW/VL support (AMD Zen 4/5, Intel Ice Lake / Sapphire Rapids+).
 #[inline]
 pub fn has_avx512_q64() -> bool {

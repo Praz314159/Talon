@@ -1,6 +1,7 @@
 //! AVX-512BW 4-way fused LUT-NTT and Ajtai MAC kernels for `S648PrimeNtt`.
 
 #![cfg(target_arch = "x86_64")]
+#![allow(unused_unsafe)]
 
 use super::ntt::S648PrimeNtt;
 use super::simd::I16x8;
@@ -49,7 +50,7 @@ impl S648PrimeNtt {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     #[inline]
-    unsafe fn barrett_hrsw2_avx512(a: __m512i, p_vec: __m512i, c2: __m512i) -> __m512i {
+    pub(super) unsafe fn barrett_hrsw2_avx512(a: __m512i, p_vec: __m512i, c2: __m512i) -> __m512i {
         unsafe {
             let q = _mm512_mulhrs_epi16(a, c2);
             _mm512_sub_epi16(a, _mm512_mullo_epi16(q, p_vec))
@@ -1074,5 +1075,3 @@ impl S648PrimeNtt {
         }
     }
 }
-
-/// Complete 3-prime 14/15-bit RNS NTT engine for $S = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$.}

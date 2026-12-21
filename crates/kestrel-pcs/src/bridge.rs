@@ -15,7 +15,11 @@ use crate::gadget::{
     gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext, B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G,
 };
 use crate::params::KestrelStageParams;
+#[cfg(target_arch = "x86_64")]
+use crate::tree_ajtai::shared_ifma_ntt;
 use crate::tree_ajtai::{Q64SisNode, Q64TreeAjtai};
+#[cfg(target_arch = "x86_64")]
+use talon_math::ring::ifma_ntt::{ifma_p_to_centered_i64, reduce_ifma_acc};
 
 // =============================================================================
 // 6. Core Helpers for 2-Tier Stage Commit, Fold, Bridge Sumcheck, and Tail

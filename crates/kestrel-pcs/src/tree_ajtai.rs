@@ -12,15 +12,13 @@ use talon_math::field::q64::{
 };
 use talon_math::ring::ifma_ntt::{centered_q64_to_ifma_p, IfmaCrtNtt128};
 #[cfg(target_arch = "x86_64")]
-use talon_math::ring::ifma_ntt::{
-    crt_ifma2_to_q, crt_ifma3_to_q, ifma_p_to_centered_i64, reduce_ifma_acc,
-};
+use talon_math::ring::ifma_ntt::{crt_ifma2_to_q, crt_ifma3_to_q, reduce_ifma_acc};
 use talon_math::transcript::{FastPrng, Transcript};
 
 /// Number of degree-128 polynomials per Tree-Ajtai leaf.
 pub const KR_TREE_LEAF_POLYS: usize = 16;
 
-fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
+pub(crate) fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
     static CELL: OnceLock<Arc<IfmaCrtNtt128>> = OnceLock::new();
     Arc::clone(CELL.get_or_init(|| Arc::new(IfmaCrtNtt128::new())))
 }

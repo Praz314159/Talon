@@ -1,5 +1,12 @@
 //! $\F_{2^{162}} \hookrightarrow S_{648}$ bit-packing, `Challenge162Signed`, and schoolbook checks.
 
+#![allow(unused_unsafe)]
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+#[cfg(target_arch = "x86_64")]
+use super::has_avx512bw;
 use super::{S648_CHALLENGE_WEIGHT, S648_D, S648_N81};
 use crate::field::f2_162::{F2_162, R162_D};
 use crate::transcript::Transcript;

@@ -52,8 +52,11 @@ pub const S648_CHALLENGE_WEIGHT: usize = 40;
 
 
 #[cfg(test)]
+#[allow(unused_unsafe)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
     use crate::field::f2_162::{F2_162, R162_D};
     use crate::transcript::Transcript;
     use crate::transcript::FastPrng;
