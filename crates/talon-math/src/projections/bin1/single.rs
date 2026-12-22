@@ -21,7 +21,7 @@ pub struct Bin1Proj256 {
 
 impl Bin1Proj256 {
     #[inline(always)]
-    fn keys(&self) -> (u64, u64) {
+    pub(crate) fn keys(&self) -> (u64, u64) {
         let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap())
             ^ ((self.nonce as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
@@ -31,7 +31,7 @@ impl Bin1Proj256 {
     }
 
     #[inline(always)]
-    fn mix64(mut z: u64) -> u64 {
+    pub(crate) fn mix64(mut z: u64) -> u64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
@@ -197,6 +197,15 @@ impl Bin1Proj256 {
         luts: &[[[i64; 4]; 16]],
         acc: &mut [[i64; 4]],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() && len <= 1024 {
+            unsafe {
+                crate::arch::avx512::x86::avx512_bin1_eval_block_dots_nibble_l1(
+                    k0, k1, start, len, luts, acc,
+                );
+            }
+            return;
+        }
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
@@ -275,8 +284,8 @@ impl Bin1Proj256 {
         Self::eval_block_dots_l1(k0, k1, start, len, luts, acc);
     }
 
-    /// Word-outer L1-resident block evaluation of `(J^T eta)[start..end]` using `8` byte-LUTs (`64 KiB`)
-    /// per word, cutting 256 multiply-adds per column down to 64 L1-cached `[i64; 4]` vector adds!
+    /// Word-outer L1-resident block evaluation of `(J^T eta)[start..end]` using `4` byte-LUTs (`32 KiB`)
+    /// per half-pass (100% L1D-resident on Zen 5 & Apple Silicon!), with AVX-512 8-wide `mix64` + 256-bit SIMD!
     #[inline]
     fn eval_block_dots_l1(
         k0: u64,
@@ -286,37 +295,60 @@ impl Bin1Proj256 {
         luts: &[[[i64; 4]; 256]],
         acc: &mut [[i64; 4]],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() && len <= 1024 {
+            unsafe {
+                crate::arch::avx512::x86::avx512_bin1_eval_block_dots_l1(
+                    k0, k1, start, len, luts, acc,
+                );
+            }
+            return;
+        }
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
         let step = k1 | 1;
+        let mut wds = [0u64; 1024];
         for wi in 0..8 {
             let w_off = (wi as u64).wrapping_mul(step);
+            for j in 0..len {
+                let x = (start + j) as u64;
+                let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
+                wds[j] = Self::mix64(cur);
+            }
+            // Half-pass A (32 KiB L1D)
             let l0 = &luts[wi * 8];
             let l1 = &luts[wi * 8 + 1];
             let l2 = &luts[wi * 8 + 2];
             let l3 = &luts[wi * 8 + 3];
+            for j in 0..len {
+                let wd = wds[j];
+                let a0 = l0[(wd & 0xFF) as usize];
+                let a1 = l1[((wd >> 8) & 0xFF) as usize];
+                let a2 = l2[((wd >> 16) & 0xFF) as usize];
+                let a3 = l3[((wd >> 24) & 0xFF) as usize];
+                let dst = &mut acc[j];
+                dst[0] += a0[0] + a1[0] + a2[0] + a3[0];
+                dst[1] += a0[1] + a1[1] + a2[1] + a3[1];
+                dst[2] += a0[2] + a1[2] + a2[2] + a3[2];
+                dst[3] += a0[3] + a1[3] + a2[3] + a3[3];
+            }
+            // Half-pass B (32 KiB L1D)
             let l4 = &luts[wi * 8 + 4];
             let l5 = &luts[wi * 8 + 5];
             let l6 = &luts[wi * 8 + 6];
             let l7 = &luts[wi * 8 + 7];
             for j in 0..len {
-                let x = (start + j) as u64;
-                let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-                let wd = Self::mix64(cur);
-                let a0 = l0[(wd & 0xFF) as usize];
-                let a1 = l1[((wd >> 8) & 0xFF) as usize];
-                let a2 = l2[((wd >> 16) & 0xFF) as usize];
-                let a3 = l3[((wd >> 24) & 0xFF) as usize];
+                let wd = wds[j];
                 let a4 = l4[((wd >> 32) & 0xFF) as usize];
                 let a5 = l5[((wd >> 40) & 0xFF) as usize];
                 let a6 = l6[((wd >> 48) & 0xFF) as usize];
                 let a7 = l7[(wd >> 56) as usize];
                 let dst = &mut acc[j];
-                dst[0] += a0[0] + a1[0] + a2[0] + a3[0] + a4[0] + a5[0] + a6[0] + a7[0];
-                dst[1] += a0[1] + a1[1] + a2[1] + a3[1] + a4[1] + a5[1] + a6[1] + a7[1];
-                dst[2] += a0[2] + a1[2] + a2[2] + a3[2] + a4[2] + a5[2] + a6[2] + a7[2];
-                dst[3] += a0[3] + a1[3] + a2[3] + a3[3] + a4[3] + a5[3] + a6[3] + a7[3];
+                dst[0] += a4[0] + a5[0] + a6[0] + a7[0];
+                dst[1] += a4[1] + a5[1] + a6[1] + a7[1];
+                dst[2] += a4[2] + a5[2] + a6[2] + a7[2];
+                dst[3] += a4[3] + a5[3] + a6[3] + a7[3];
             }
         }
     }
@@ -470,89 +502,28 @@ impl Bin1Proj256 {
         loc
     }
 
-    fn build_eta_nibble_luts_q64(eta: &[Q64Ext], gamma: Q64Ext) -> Vec<[[i128; 2]; 16]> {
-        let mut luts = vec![[[0i128; 2]; 16]; 128];
-        let sgn = [0i128, 1, -1, 0];
-        let mut e = [[0i128; 2]; BIN1_OUT];
+    #[inline(always)]
+    fn split_q64_eta_limbs(eta: &[Q64Ext], gamma: Q64Ext) -> [[i64; 4]; BIN1_OUT] {
+        let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
             let g = eta[i].mul(gamma);
-            e[i] = [g.c0 as i128, g.c1 as i128];
+            eta_t[i] = [
+                (g.c0 & 0xFFFF_FFFF) as i64,
+                (g.c0 >> 32) as i64,
+                (g.c1 & 0xFFFF_FFFF) as i64,
+                (g.c1 >> 32) as i64,
+            ];
         }
-        for g in 0..128 {
-            let e0 = e[g * 2];
-            let e1 = e[g * 2 + 1];
-            let tbl = &mut luts[g];
-            for code in 0..16 {
-                let s0 = sgn[code & 3];
-                let s1 = sgn[(code >> 2) & 3];
-                tbl[code] = [e0[0] * s0 + e1[0] * s1, e0[1] * s0 + e1[1] * s1];
-            }
-        }
-        luts
+        eta_t
     }
 
-    #[inline]
-    fn eval_block_dots_nibble_l1_q64(
-        k0: u64,
-        k1: u64,
-        start: usize,
-        len: usize,
-        luts: &[[[i128; 2]; 16]],
-        acc: &mut [[i128; 2]],
-    ) {
-        for slot in &mut acc[..len] {
-            *slot = [0; 2];
-        }
-        let step = k1 | 1;
-        for wi in 0..8 {
-            let w_off = (wi as u64).wrapping_mul(step);
-            let b = wi * 16;
-            let l0 = &luts[b];
-            let l1 = &luts[b + 1];
-            let l2 = &luts[b + 2];
-            let l3 = &luts[b + 3];
-            let l4 = &luts[b + 4];
-            let l5 = &luts[b + 5];
-            let l6 = &luts[b + 6];
-            let l7 = &luts[b + 7];
-            let l8 = &luts[b + 8];
-            let l9 = &luts[b + 9];
-            let l10 = &luts[b + 10];
-            let l11 = &luts[b + 11];
-            let l12 = &luts[b + 12];
-            let l13 = &luts[b + 13];
-            let l14 = &luts[b + 14];
-            let l15 = &luts[b + 15];
-            for j in 0..len {
-                let x = (start + j) as u64;
-                let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-                let wd = Self::mix64(cur);
-                let a0 = l0[(wd & 0xF) as usize];
-                let a1 = l1[((wd >> 4) & 0xF) as usize];
-                let a2 = l2[((wd >> 8) & 0xF) as usize];
-                let a3 = l3[((wd >> 12) & 0xF) as usize];
-                let a4 = l4[((wd >> 16) & 0xF) as usize];
-                let a5 = l5[((wd >> 20) & 0xF) as usize];
-                let a6 = l6[((wd >> 24) & 0xF) as usize];
-                let a7 = l7[((wd >> 28) & 0xF) as usize];
-                let a8 = l8[((wd >> 32) & 0xF) as usize];
-                let a9 = l9[((wd >> 36) & 0xF) as usize];
-                let a10 = l10[((wd >> 40) & 0xF) as usize];
-                let a11 = l11[((wd >> 44) & 0xF) as usize];
-                let a12 = l12[((wd >> 48) & 0xF) as usize];
-                let a13 = l13[((wd >> 52) & 0xF) as usize];
-                let a14 = l14[((wd >> 56) & 0xF) as usize];
-                let a15 = l15[(wd >> 60) as usize];
-                let dst = &mut acc[j];
-                dst[0] += (a0[0] + a1[0] + a2[0] + a3[0])
-                    + (a4[0] + a5[0] + a6[0] + a7[0])
-                    + (a8[0] + a9[0] + a10[0] + a11[0])
-                    + (a12[0] + a13[0] + a14[0] + a15[0]);
-                dst[1] += (a0[1] + a1[1] + a2[1] + a3[1])
-                    + (a4[1] + a5[1] + a6[1] + a7[1])
-                    + (a8[1] + a9[1] + a10[1] + a11[1])
-                    + (a12[1] + a13[1] + a14[1] + a15[1]);
-            }
+    #[inline(always)]
+    fn recombine_q64_from_limbs(s: [i64; 4]) -> Q64Ext {
+        let c0_sum = (s[0] as i128) + ((s[1] as i128) << 32);
+        let c1_sum = (s[2] as i128) + ((s[3] as i128) << 32);
+        Q64Ext {
+            c0: q_from_i128(c0_sum),
+            c1: q_from_i128(c1_sum),
         }
     }
 
@@ -564,21 +535,31 @@ impl Bin1Proj256 {
     ) {
         let n = self.active_len.min(dst.len());
         let (k0, k1) = self.keys();
-        let luts = Self::build_eta_nibble_luts_q64(eta, gamma);
-        const TILE: usize = 512;
-        let mut acc = [[0i128; 2]; TILE];
-        let mut off = 0usize;
-        while off < n {
-            let len = TILE.min(n - off);
-            Self::eval_block_dots_nibble_l1_q64(k0, k1, off, len, &luts, &mut acc);
-            for j in 0..len {
-                let v = Q64Ext {
-                    c0: q_from_i128(acc[j][0]),
-                    c1: q_from_i128(acc[j][1]),
-                };
-                dst[off + j] = dst[off + j].add(v);
+        let eta_t = Self::split_q64_eta_limbs(eta, gamma);
+        const TILE: usize = 256;
+        let mut acc = [[0i64; 4]; TILE];
+        if n >= 2048 {
+            let luts = Self::build_eta_byte_luts(&eta_t);
+            let mut off = 0usize;
+            while off < n {
+                let len = TILE.min(n - off);
+                Self::eval_block_dots_l1(k0, k1, off, len, &luts, &mut acc);
+                for j in 0..len {
+                    dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
+                }
+                off += len;
             }
-            off += len;
+        } else {
+            let luts = Self::build_eta_nibble_luts(&eta_t);
+            let mut off = 0usize;
+            while off < n {
+                let len = TILE.min(n - off);
+                Self::eval_block_dots_nibble_l1(k0, k1, off, len, &luts, &mut acc);
+                for j in 0..len {
+                    dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
+                }
+                off += len;
+            }
         }
     }
 
@@ -590,30 +571,113 @@ impl Bin1Proj256 {
     ) {
         let n = self.active_len.min(dst.len());
         let (k0, k1) = self.keys();
-        let luts = Self::build_eta_nibble_luts_q64(eta, gamma);
-        const TILE: usize = 512;
-        let run_slice = |base: usize, slice: &mut [Q64Ext]| {
-            let mut acc = [[0i128; 2]; TILE];
+        let eta_t = Self::split_q64_eta_limbs(eta, gamma);
+        const TILE: usize = 256;
+        if n >= 2048 {
+            let luts = Self::build_eta_byte_luts(&eta_t);
+            let run_slice = |base: usize, slice: &mut [Q64Ext]| {
+                let mut acc = [[0i64; 4]; TILE];
+                let mut off = 0usize;
+                while off < slice.len() {
+                    let len = TILE.min(slice.len() - off);
+                    Self::eval_block_dots_l1(k0, k1, base + off, len, &luts, &mut acc);
+                    for j in 0..len {
+                        slice[off + j] =
+                            slice[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
+                    }
+                    off += len;
+                }
+            };
+            if n >= 4096 && num_threads() > 1 {
+                let nt = num_threads();
+                let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
+                par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
+                    run_slice(cid * blk, slice)
+                });
+            } else {
+                run_slice(0, &mut dst[..n]);
+            }
+        } else {
+            let luts = Self::build_eta_nibble_luts(&eta_t);
+            let mut acc = [[0i64; 4]; TILE];
             let mut off = 0usize;
-            while off < slice.len() {
-                let len = TILE.min(slice.len() - off);
-                Self::eval_block_dots_nibble_l1_q64(k0, k1, base + off, len, &luts, &mut acc);
+            while off < n {
+                let len = TILE.min(n - off);
+                Self::eval_block_dots_nibble_l1(k0, k1, off, len, &luts, &mut acc);
                 for j in 0..len {
-                    let v = Q64Ext {
-                        c0: q_from_i128(acc[j][0]),
-                        c1: q_from_i128(acc[j][1]),
-                    };
-                    slice[off + j] = slice[off + j].add(v);
+                    dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                 }
                 off += len;
             }
-        };
-        if n >= 4096 && num_threads() > 1 {
-            let nt = num_threads();
-            let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
-            par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| run_slice(cid * blk, slice));
+        }
+    }
+
+    /// Fused L1-resident block fold: compute `alpha_folded[row] = sum_{j=0..eq_blk.len()-1} eq_blk[j] * (J^T eta)[j * 256 + row]`
+    /// without materializing the full `m_blks * 256` transpose vector.
+    pub fn fold_blocks_transpose_q64(
+        &self,
+        eta: &[Q64Ext],
+        eq_blk: &[Q64Ext],
+    ) -> [Q64Ext; BIN1_OUT] {
+        let m_blks = eq_blk.len();
+        let n = self.active_len.min(m_blks * BIN1_OUT);
+        let (k0, k1) = self.keys();
+        let eta_t = Self::split_q64_eta_limbs(eta, Q64Ext::ONE);
+        let use_byte = n >= 2048;
+        let byte_luts = if use_byte {
+            Self::build_eta_byte_luts(&eta_t)
         } else {
-            run_slice(0, &mut dst[..n]);
+            Vec::new()
+        };
+        let nibble_luts = if !use_byte {
+            Self::build_eta_nibble_luts(&eta_t)
+        } else {
+            Vec::new()
+        };
+
+        let run_range = |j_lo: usize, j_hi: usize| -> [Q64Ext; BIN1_OUT] {
+            let mut acc_buf = [[0i64; 4]; BIN1_OUT];
+            let mut loc = [Q64ExtAcc::ZERO; BIN1_OUT];
+            for j in j_lo..j_hi {
+                let start = j * BIN1_OUT;
+                if start >= n {
+                    break;
+                }
+                let len = BIN1_OUT.min(n - start);
+                if use_byte {
+                    Self::eval_block_dots_l1(k0, k1, start, len, &byte_luts, &mut acc_buf);
+                } else {
+                    Self::eval_block_dots_nibble_l1(k0, k1, start, len, &nibble_luts, &mut acc_buf);
+                }
+                let ej = eq_blk[j];
+                for row in 0..len {
+                    loc[row].add_mul(ej, Self::recombine_q64_from_limbs(acc_buf[row]));
+                }
+            }
+            let mut out = [Q64Ext::ZERO; BIN1_OUT];
+            for row in 0..BIN1_OUT {
+                out[row] = loc[row].finalize();
+            }
+            out
+        };
+
+        if m_blks >= 16 && num_threads() > 1 {
+            let nt = num_threads().min(m_blks);
+            let blk = m_blks.div_ceil(nt);
+            let parts = par_map_range(nt, |tid| {
+                let j_lo = tid * blk;
+                let j_hi = (j_lo + blk).min(m_blks);
+                run_range(j_lo, j_hi)
+            });
+            let mut out = [Q64Ext::ZERO; BIN1_OUT];
+            for part in parts {
+                for row in 0..BIN1_OUT {
+                    out[row] = out[row].add(part[row]);
+                }
+            }
+            out
+        } else {
+            run_range(0, m_blks)
         }
     }
 
@@ -630,19 +694,30 @@ impl Bin1Proj256 {
         let eq_hi = build_eq_table_q64_lsb(&r[lo_bits..]);
         let lo_len = 1usize << lo_bits;
         let n_hi = n.div_ceil(lo_len);
-        let luts = Self::build_eta_nibble_luts_q64(eta, Q64Ext::ONE);
+        let eta_t = Self::split_q64_eta_limbs(eta, Q64Ext::ONE);
+        let use_byte = n >= 2048;
+        let byte_luts = if use_byte {
+            Self::build_eta_byte_luts(&eta_t)
+        } else {
+            Vec::new()
+        };
+        let nibble_luts = if !use_byte {
+            Self::build_eta_nibble_luts(&eta_t)
+        } else {
+            Vec::new()
+        };
         let eval_block = |hi: usize| -> Q64Ext {
             let start = hi * lo_len;
             let len = lo_len.min(n - start);
-            let mut acc_buf = [[0i128; 2]; 256];
-            Self::eval_block_dots_nibble_l1_q64(k0, k1, start, len, &luts, &mut acc_buf);
+            let mut acc_buf = [[0i64; 4]; 256];
+            if use_byte {
+                Self::eval_block_dots_l1(k0, k1, start, len, &byte_luts, &mut acc_buf);
+            } else {
+                Self::eval_block_dots_nibble_l1(k0, k1, start, len, &nibble_luts, &mut acc_buf);
+            }
             let mut acc = Q64ExtAcc::ZERO;
             for j in 0..len {
-                let v = Q64Ext {
-                    c0: q_from_i128(acc_buf[j][0]),
-                    c1: q_from_i128(acc_buf[j][1]),
-                };
-                acc.add_mul(v, eq_lo[j]);
+                acc.add_mul(Self::recombine_q64_from_limbs(acc_buf[j]), eq_lo[j]);
             }
             acc.finalize().mul(eq_hi[hi])
         };
@@ -771,6 +846,49 @@ impl Bin1Proj256 {
         };
 
         let eval_poly_range = |p_lo: usize, p_hi: usize| -> Q32Ext8 {
+            #[cfg(target_arch = "x86_64")]
+            if crate::arch::avx512::has_avx512_q64() {
+                let mut poly_acc_u64 = [[[0u64; 8]; 4]; R64_D];
+                let mut dot_buf = [[0i64; 4]; 1024];
+                let mut p = p_lo;
+                while p < p_hi {
+                    let batch_p = 16usize.min(p_hi - p);
+                    let start_sc = p * R64_D;
+                    let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
+                    if use_nibble {
+                        Self::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                    } else {
+                        Self::eval_block_dots_l1(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                    }
+                    for bp in 0..batch_p {
+                        let off = bp * R64_D;
+                        let lim = R64_D.min(len_sc.saturating_sub(off));
+                        unsafe {
+                            crate::arch::avx512::x86::avx512_acc_q32_ext8_poly(
+                                &dot_buf[off..off + lim],
+                                lim,
+                                eq_poly[p + bp].c,
+                                &mut poly_acc_u64,
+                            );
+                        }
+                    }
+                    p += batch_p;
+                }
+                let mut tot = Q32Ext8::ZERO;
+                for t in 0..R64_D {
+                    for b in 0..4 {
+                        let src = &poly_acc_u64[t][b];
+                        let elem = Q32Ext8 {
+                            c: std::array::from_fn(|l| {
+                                (src[l] % crate::ring::r64_q32::Q32_P64) as u32
+                            }),
+                        };
+                        tot = tot.add(t_tbl[b][t].mul(elem));
+                    }
+                }
+                return tot;
+            }
+
             // Cache-friendly `[t][b][lane]` signed `i128` accumulation: ZERO `q32_from_i64` inside loop!
             let mut poly_acc = [[[0i128; 8]; 4]; R64_D];
             let mut dot_buf = [[0i64; 4]; 1024];

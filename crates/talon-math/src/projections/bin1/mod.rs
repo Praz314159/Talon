@@ -147,6 +147,22 @@ mod tests {
         let fast = gamma.mul(p2l.eval_transpose_at_q64(&eta, &r));
         assert_eq!(fast, direct);
 
+        // 1b. Test fused 4-quadrant weighted eval matches 4 separate calls bit-for-bit
+        let r_lsb = &r[..12];
+        let w4: [Q64Ext; 4] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let mut ref_4q = Q64Ext::ZERO;
+        for q in 0..4 {
+            let mut rf = r_lsb.to_vec();
+            rf.push(if (q & 1) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            rf.push(if (q & 2) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            ref_4q = ref_4q.add(w4[q].mul(p2l.eval_transpose_at_q64(&eta, &rf)));
+        }
+        let fast_4q = p2l.eval_transpose_weighted_4quads_q64(&eta, r_lsb, &w4);
+        assert_eq!(fast_4q, ref_4q);
+
         // 2. Test Bin1Proj256 4-base lifts & K_0 verifier evaluation
         let ntt = PartialNtt64Q32::new();
         let n_sc = 1024usize;

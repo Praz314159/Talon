@@ -39,7 +39,7 @@ pub fn has_avx512_ifma() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-
+pub mod bin1;
 #[cfg(target_arch = "x86_64")]
 pub mod goldilocks;
 #[cfg(target_arch = "x86_64")]
@@ -51,6 +51,7 @@ pub mod s648;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
+    pub use super::bin1::*;
     pub use super::goldilocks::*;
     pub use super::ifma::*;
     pub use super::q64::*;
@@ -450,6 +451,43 @@ mod tests {
                 ax_ref[i] = ax_ref[i].add(s.mul(ax_x[i]));
             }
             assert_eq!(ax_acc, ax_ref, "q64ext_axpy_slice_avx512 mismatch");
+        }
+    }
+
+    #[test]
+    fn test_avx512_bin1_falcon_dot_and_shake256x8_bit_exact() {
+        if !has_avx512_q64() {
+            return;
+        }
+        let mut prng = FastPrng::from_seed(&[0xB7u8; 32], 99);
+        // 1. Shake256 x8 vs scalar Shake256 across non-multiple-of-rate length (400 B)
+        let bufs: [Vec<u8>; 8] = std::array::from_fn(|k| {
+            (0..400).map(|i| ((prng.next_u64() as usize + k + i) & 0xFF) as u8).collect()
+        });
+        let refs: [&[u8]; 8] = std::array::from_fn(|k| bufs[k].as_slice());
+        let d8 = unsafe { shake256_x8_32(refs) };
+        for k in 0..8 {
+            let mut sh = crate::transcript::Shake256::new();
+            sh.absorb(&bufs[k]);
+            let mut exp = [0u8; 32];
+            sh.squeeze(&mut exp);
+            assert_eq!(d8[k], exp, "shake256_x8 lane {k} mismatch");
+        }
+
+        // 2. Avx512FalconDotPlan vs exact scalar dot
+        if super::has_avx512_ifma() {
+            let u: [Q64Ext; 512] = std::array::from_fn(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            });
+            let row: [i16; 512] = std::array::from_fn(|_| ((prng.next_u64() % 12289) as i16) - 6144);
+            let plan = Avx512FalconDotPlan::new(&u);
+            let got = unsafe { plan.dot_i16_avx512_ifma(&row) };
+            let mut acc = crate::field::q64::Q64ExtAcc::ZERO;
+            for b in 0..512 {
+                acc.add_scaled_i64(u[b], row[b] as i64);
+            }
+            assert_eq!(got, acc.finalize(), "Avx512FalconDotPlan mismatch");
         }
     }
 }

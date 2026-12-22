@@ -1,7 +1,7 @@
 //! 2-level composed $\mathrm{Bin}_1^{(2)} = J_2 (I_m \otimes J_1)$ projection (`Bin1Proj2Level`).
 
 use crate::config::{par_for_chunks_mut, par_map_range};
-use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64ExtAcc};
+use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext};
 use crate::projections::bin1::{Bin1Proj256, BIN1_2L_NORM_SQ_NUM, BIN1_OUT};
 use crate::projections::kane_nelson::l2_norm_sq_i64;
 use crate::transcript::Transcript;
@@ -59,6 +59,22 @@ impl Bin1Proj2Level {
         padded_len: usize,
         beta: u128,
     ) -> (Self, Vec<i64>) {
+        let (proj, y, _) =
+            Self::sample_and_apply_resampled_with_z(tr, label, w, active_len, padded_len, beta);
+        (proj, y)
+    }
+
+    /// Same as [`Self::sample_and_apply_resampled`], also returning the exact level-1 block
+    /// projections `z_blocks[j] = J_1 * w_block_j` (`m_blks` vectors of length `256`) so callers
+    /// using deferred sumcheck never recompute `J_1 * w`!
+    pub fn sample_and_apply_resampled_with_z(
+        tr: &mut Transcript,
+        label: &[u8],
+        w: &[i64],
+        active_len: usize,
+        padded_len: usize,
+        beta: u128,
+    ) -> (Self, Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         let seed1 = tr.challenge_seed(label);
         let seed2 = tr.challenge_seed(label);
         let w_norm_sq = l2_norm_sq_i64(&w[..active_len.min(w.len())]);
@@ -71,29 +87,91 @@ impl Bin1Proj2Level {
         let max_sq = BIN1_2L_NORM_SQ_NUM.saturating_mul(max_w_sq);
         for nonce in 0..=u16::MAX {
             let proj = Self::from_seed_and_nonce(seed1, seed2, nonce, active_len, padded_len);
-            let y = proj.apply_i64(w);
+            let (y, z_blocks) = proj.apply_i64_with_z(w);
             if l2_norm_sq_i64(&y) <= max_sq {
-                return (proj, y);
+                return (proj, y, z_blocks);
             }
         }
         panic!("Bin1Proj2Level resampling failed within u16::MAX");
     }
 
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
-        let z_blocks: Vec<[i64; BIN1_OUT]> = par_map_range(self.m_blks, |j| {
-            let lo = j * self.n_in;
-            let hi = (lo + self.n_in).min(w.len());
-            if lo >= w.len() {
-                [0i64; BIN1_OUT]
+        self.apply_i64_with_z(w).0
+    }
+
+    /// Compute `y = J_2 (I_m \otimes J_1) w` and return `(y, z_blocks)` where `z_blocks[j] = J_1 w_j`.
+    /// Batches `B = 8` blocks per shared `mix64` hash for 8× fewer PRNG calls and SIMD vectorization!
+    pub fn apply_i64_with_z(&self, w: &[i64]) -> (Vec<i64>, Vec<[i64; BIN1_OUT]>) {
+        const B: usize = 8;
+        let (k0, k1) = self.p1.keys();
+        let step = k1 | 1;
+        let n_in = self.n_in;
+        let n_groups = self.m_blks.div_ceil(B);
+
+        let group_results: Vec<Vec<[i64; BIN1_OUT]>> = par_map_range(n_groups, |gid| {
+            let b_start = gid * B;
+            let b_cnt = (self.m_blks - b_start).min(B);
+            if b_cnt == B && (b_start + B) * n_in <= w.len() {
+                let ptrs: [&[i64]; B] = std::array::from_fn(|k| {
+                    let lo = (b_start + k) * n_in;
+                    &w[lo..lo + n_in]
+                });
+                let mut acc = [[0i64; B]; BIN1_OUT];
+                let zero = [0i64; B];
+                for x in 0..n_in {
+                    let vs: [i64; B] = std::array::from_fn(|k| ptrs[k][x]);
+                    if vs == zero {
+                        continue;
+                    }
+                    let neg_vs: [i64; B] = std::array::from_fn(|k| -vs[k]);
+                    let lut: [[i64; B]; 4] = [zero, vs, neg_vs, zero];
+                    let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
+                    for wi in 0..8 {
+                        let mut wd = Bin1Proj256::mix64(cur);
+                        cur = cur.wrapping_add(step);
+                        let base = wi * 32;
+                        for r in base..base + 32 {
+                            let add = &lut[(wd & 3) as usize];
+                            let dst = &mut acc[r];
+                            for k in 0..B {
+                                dst[k] += add[k];
+                            }
+                            wd >>= 2;
+                        }
+                    }
+                }
+                let mut out = vec![[0i64; BIN1_OUT]; B];
+                for r in 0..BIN1_OUT {
+                    for k in 0..B {
+                        out[k][r] = acc[r][k];
+                    }
+                }
+                out
             } else {
-                self.p1.apply_i64_serial(&w[lo..hi])
+                (0..b_cnt)
+                    .map(|k| {
+                        let lo = (b_start + k) * n_in;
+                        let hi = (lo + n_in).min(w.len());
+                        if lo >= w.len() {
+                            [0i64; BIN1_OUT]
+                        } else {
+                            self.p1.apply_i64_serial(&w[lo..hi])
+                        }
+                    })
+                    .collect()
             }
         });
+
+        let mut z_blocks = Vec::with_capacity(self.m_blks);
         let mut z = Vec::with_capacity(self.m_blks * BIN1_OUT);
-        for zb in z_blocks {
-            z.extend_from_slice(&zb);
+        for grp in group_results {
+            for zb in grp {
+                z.extend_from_slice(&zb);
+                z_blocks.push(zb);
+            }
         }
-        self.p2.apply_i64(&z)
+        let y = self.p2.apply_i64(&z);
+        (y, z_blocks)
     }
 
     pub fn add_scaled_transpose_into_q64(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
@@ -111,22 +189,46 @@ impl Bin1Proj2Level {
         let r_in = &r[..self.log_n_in];
         let r_blk = &r[self.log_n_in..];
         let eq_blk = build_eq_table_q64_lsb(r_blk);
-        let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * BIN1_OUT];
-        self.p2
-            .add_scaled_transpose_into_q64(&mut alpha_all, eta, Q64Ext::ONE);
-        let mut alpha_folded = [Q64Ext::ZERO; BIN1_OUT];
-        let mut acc = [Q64ExtAcc::ZERO; BIN1_OUT];
-        for j in 0..self.m_blks {
-            let ej = eq_blk[j];
-            let row_sl = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
-            for row in 0..BIN1_OUT {
-                acc[row].add_mul(ej, row_sl[row]);
+        let alpha_folded = self.p2.fold_blocks_transpose_q64(eta, &eq_blk[..self.m_blks]);
+        self.p1.eval_transpose_at_q64(&alpha_folded, r_in)
+    }
+
+    /// Evaluate the 4-quadrant weighted combination
+    /// `sum_{q=0..3} weights[q] * (Pi^(2)^T eta)~(r_lsb || bits(q))`
+    /// in a SINGLE pass over `p2` and `p1` (4× faster than 4 separate calls!).
+    pub fn eval_transpose_weighted_4quads_q64(
+        &self,
+        eta: &[Q64Ext],
+        r_lsb: &[Q64Ext],
+        weights: &[Q64Ext; 4],
+    ) -> Q64Ext {
+        if self.log_n_in <= r_lsb.len() {
+            let q_blks = 1usize << (r_lsb.len() - self.log_n_in);
+            if self.m_blks == 4 * q_blks {
+                let r_in = &r_lsb[..self.log_n_in];
+                let eq_sub = build_eq_table_q64_lsb(&r_lsb[self.log_n_in..]);
+                let mut eq_weighted = vec![Q64Ext::ZERO; self.m_blks];
+                for q in 0..4 {
+                    let wq = weights[q];
+                    let base = q * q_blks;
+                    for j_sub in 0..q_blks {
+                        eq_weighted[base + j_sub] = wq.mul(eq_sub[j_sub]);
+                    }
+                }
+                let alpha_folded = self.p2.fold_blocks_transpose_q64(eta, &eq_weighted);
+                return self.p1.eval_transpose_at_q64(&alpha_folded, r_in);
             }
         }
-        for row in 0..BIN1_OUT {
-            alpha_folded[row] = acc[row].finalize();
+        // Fallback for tiny sizes where `m_blks < 4` (e.g. `N = 1, 2`).
+        let mut tot = Q64Ext::ZERO;
+        for q in 0..4 {
+            let mut r_full = Vec::with_capacity(r_lsb.len() + 2);
+            r_full.extend_from_slice(r_lsb);
+            r_full.push(if (q & 1) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            r_full.push(if (q & 2) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            tot = tot.add(weights[q].mul(self.eval_transpose_at_q64(eta, &r_full)));
         }
-        self.p1.eval_transpose_at_q64(&alpha_folded, r_in)
+        tot
     }
 }
 
