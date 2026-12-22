@@ -1,6 +1,8 @@
 //! Fused Stage-0 opening and verification packing auxiliary dense commitments into
 //! the unused power-of-2 padding of a primary `SparseOneHotWitness` (used by Lattice Jolt).
 
+use std::borrow::Cow;
+
 use talon_math::config::par_join;
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb,
@@ -13,10 +15,9 @@ use talon_math::projections::kane_nelson::{absorb_kn_y, dot_eta_y, l2_norm_sq_i6
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{
-    build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l, build_bridge_linear_vec_core,
-    commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot, decompose_zs,
-    eval_bridge_linear_at, eval_bridge_linear_at_bin1_2l, eval_bridge_linear_at_core,
-    fold_and_decompose_w, fold_and_decompose_w_one_hot, SparseOneHotWitness,
+    build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
+    decompose_zs, eval_bridge_linear_at_core, fold_and_decompose_w, fold_and_decompose_w_one_hot,
+    SparseOneHotWitness,
 };
 use crate::engine::{open_remaining_stages_and_tail, verify_remaining_stages_and_tail};
 use crate::error::VerifyError;
@@ -59,25 +60,35 @@ pub struct FusedAuxVerifyItem<'a> {
     pub claim: Q64Ext,
 }
 
-/// Deterministically plan aligned non-overlapping slots for auxiliary commitments inside the
-/// unused power-of-2 tail `[active_polys .. out_polys)` of `main_params.stages[0]`.
+/// Complete Stage-0 fused layout packing auxiliary commitments alongside `main_params.stages[0]`.
 ///
-/// Returns `None` if fusion is inapplicable (e.g., no aux items, mismatched profile, or
-/// insufficient padding), in which case callers fall back cleanly to independent proofs.
-pub fn plan_fused_aux_slots(
+/// When `joint_out_polys == main_params.stages[0].layout.out_polys`, auxiliaries fit inside
+/// Stage 0's existing power-of-2 padding with zero overhead (`overflow_next = None`).
+/// When `joint_out_polys > main_params.stages[0].layout.out_polys`, Stage 0 widens `W_1^{joint}`
+/// to `joint_out_polys` polynomials and continues with `overflow_next` (a standard
+/// [`KestrelParams`] for `joint_out_polys * 128` scalars with `stage1_ell_w = 2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedStage0Plan {
+    pub joint_out_polys: usize,
+    pub slots: Vec<FusedAuxSlot>,
+}
+
+/// Deterministically plan aligned non-overlapping slots for auxiliary commitments alongside
+/// `main_params.stages[0]`, widening `joint_out_polys` by powers of two if Stage 0's free
+/// zero-padding is insufficient.
+pub fn plan_fused_stage0(
     main_params: &KestrelParams,
     aux_params: &[&KestrelParams],
-) -> Option<Vec<FusedAuxSlot>> {
+) -> Option<FusedStage0Plan> {
     if aux_params.is_empty() || main_params.stages.is_empty() || main_params.stage1_kn_beta.is_some()
     {
         return None;
     }
     let st0 = &main_params.stages[0].layout;
     let floor = st0.active_polys;
-    let mut free_end = st0.out_polys;
-    let mut slots = Vec::with_capacity(aux_params.len());
 
-    for &ap in aux_params {
+    let mut specs = Vec::with_capacity(aux_params.len());
+    for (idx, &ap) in aux_params.iter().enumerate() {
         if ap.profile != main_params.profile || ap.stage1_kn_beta.is_some() {
             return None;
         }
@@ -89,28 +100,126 @@ pub fn plan_fused_aux_slots(
         if !size_polys.is_power_of_two() || size_polys == 0 {
             return None;
         }
-        let units = free_end / size_polys;
-        if units == 0 {
-            return None;
-        }
-        let off = (units - 1) * size_polys;
-        if off < floor {
-            return None;
-        }
-        free_end = off;
-        slots.push(FusedAuxSlot {
-            offset_polys: off,
-            size_polys,
-            log_size: size_polys.trailing_zeros() as usize,
-            is_two_tier,
-        });
+        specs.push((idx, size_polys, is_two_tier));
     }
-    Some(slots)
+
+    // Place largest aligned power-of-2 blocks first from the top downward to eliminate gaps.
+    specs.sort_by_key(|&(idx, sz, _)| (std::cmp::Reverse(sz), idx));
+
+    let mut joint_out_polys = st0.out_polys;
+    loop {
+        let mut free_end = joint_out_polys;
+        let mut slots = vec![
+            FusedAuxSlot {
+                offset_polys: 0,
+                size_polys: 0,
+                log_size: 0,
+                is_two_tier: false,
+            };
+            aux_params.len()
+        ];
+        let mut fits = true;
+        for &(idx, size_polys, is_two_tier) in &specs {
+            let units = free_end / size_polys;
+            if units == 0 {
+                fits = false;
+                break;
+            }
+            let off = (units - 1) * size_polys;
+            if off < floor {
+                fits = false;
+                break;
+            }
+            free_end = off;
+            slots[idx] = FusedAuxSlot {
+                offset_polys: off,
+                size_polys,
+                log_size: size_polys.trailing_zeros() as usize,
+                is_two_tier,
+            };
+        }
+        if fits {
+            if joint_out_polys > st0.out_polys
+                && main_params.tail_mode != TailMode::Fanned
+                && joint_out_polys < 2048
+            {
+                joint_out_polys = 2048;
+                continue;
+            }
+            return Some(FusedStage0Plan {
+                joint_out_polys,
+                slots,
+            });
+        }
+        joint_out_polys = joint_out_polys.checked_mul(2)?;
+    }
+}
+
+/// Build the effective [`KestrelParams`] describing proof serialization and Stage-1..Tail opening
+/// for a [`FusedStage0Plan`].
+///
+/// Borrows `main_params` with zero overhead when `plan.joint_out_polys == main_params.stages[0].layout.out_polys`.
+pub fn fused_effective_params<'a>(
+    main_params: &'a KestrelParams,
+    plan: &FusedStage0Plan,
+    overflow_next: Option<&KestrelParams>,
+) -> Option<Cow<'a, KestrelParams>> {
+    let orig_out = main_params.stages.first()?.layout.out_polys;
+    if plan.joint_out_polys == orig_out {
+        return Some(Cow::Borrowed(main_params));
+    }
+    let next = overflow_next?;
+    if next.m_len != plan.joint_out_polys * R128_D
+        || next.profile != main_params.profile
+        || next.tail_mode != main_params.tail_mode
+        || next.stage1_kn_beta.is_some()
+    {
+        return None;
+    }
+    if main_params.tail_mode != TailMode::Fanned && next.stages.is_empty() {
+        return None;
+    }
+    let mut st0 = main_params.stages[0].clone();
+    st0.layout.out_polys = plan.joint_out_polys;
+    let mut stages = Vec::with_capacity(1 + next.stages.len());
+    stages.push(st0);
+    stages.extend(next.stages.iter().cloned());
+    Some(Cow::Owned(KestrelParams {
+        profile: main_params.profile,
+        tail_mode: main_params.tail_mode,
+        kn2_threshold: main_params.kn2_threshold,
+        m_len: main_params.m_len,
+        mu: main_params.mu,
+        ntt: main_params.ntt.clone(),
+        stages,
+        tail: next.tail.clone(),
+        compact_tail: next.compact_tail.clone(),
+        compact32_tail: next.compact32_tail.clone(),
+        ultra_tail: next.ultra_tail.clone(),
+        stage1_kn_beta: None,
+    }))
+}
+
+/// Deterministically plan aligned non-overlapping slots for auxiliary commitments inside the
+/// unused power-of-2 tail `[active_polys .. out_polys)` of `main_params.stages[0]`.
+///
+/// Returns `None` if auxiliaries do not fit without widening Stage 0; use [`plan_fused_stage0`]
+/// to also allow widening Stage 0 via `overflow_next`.
+pub fn plan_fused_aux_slots(
+    main_params: &KestrelParams,
+    aux_params: &[&KestrelParams],
+) -> Option<Vec<FusedAuxSlot>> {
+    let plan = plan_fused_stage0(main_params, aux_params)?;
+    if plan.joint_out_polys == main_params.stages[0].layout.out_polys {
+        Some(plan.slots)
+    } else {
+        None
+    }
 }
 
 /// Open a primary `SparseOneHotWitness` together with one or more auxiliary dense commitments
 /// in **one single shared Kestrel opening proof** (`FusedStage0` packing all auxiliary witnesses
-/// into the free zero-padding of `W_1^{main}`, sharing Stage 1..Tail and KN reset).
+/// into `W_1^{joint}`, sharing Stage 1..Tail and norm reset).
 #[allow(clippy::too_many_arguments)]
 pub fn open_fused_one_hot_with_seed_inner(
     main_params: &KestrelParams,
@@ -121,9 +230,63 @@ pub fn open_fused_one_hot_with_seed_inner(
     aux_items: &[FusedAuxOpenItem<'_>],
     extra_seed: &[u8; 32],
 ) -> KestrelProof {
+    open_fused_one_hot_with_seed_ext_inner(
+        main_params,
+        None,
+        main_state,
+        main_witness,
+        main_r,
+        main_claim,
+        aux_items,
+        extra_seed,
+    )
+}
+
+/// Validate and resolve `(cont_params, cont_start_stage)` for a [`FusedStage0Plan`] with zero
+/// matrix cloning.
+fn resolve_fused_continuation<'a>(
+    main_params: &'a KestrelParams,
+    plan: &FusedStage0Plan,
+    overflow_next: Option<&'a KestrelParams>,
+) -> Option<(&'a KestrelParams, usize)> {
+    let orig_out = main_params.stages.first()?.layout.out_polys;
+    if plan.joint_out_polys == orig_out {
+        return Some((main_params, 1));
+    }
+    let next = overflow_next?;
+    if next.m_len != plan.joint_out_polys * R128_D
+        || next.profile != main_params.profile
+        || next.tail_mode != main_params.tail_mode
+        || next.stage1_kn_beta.is_some()
+    {
+        return None;
+    }
+    if main_params.tail_mode != TailMode::Fanned && next.stages.is_empty() {
+        return None;
+    }
+    Some((next, 0))
+}
+
+/// Open a primary `SparseOneHotWitness` together with auxiliary dense commitments in one shared
+/// Kestrel opening proof, optionally widening Stage 0 via `overflow_next` when auxiliaries exceed
+/// Stage 0's free zero-padding.
+#[allow(clippy::too_many_arguments)]
+pub fn open_fused_one_hot_with_seed_ext_inner(
+    main_params: &KestrelParams,
+    overflow_next: Option<&KestrelParams>,
+    main_state: &KestrelCommitState,
+    main_witness: &SparseOneHotWitness,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxOpenItem<'_>],
+    extra_seed: &[u8; 32],
+) -> KestrelProof {
     let aux_param_refs: Vec<&KestrelParams> = aux_items.iter().map(|a| a.params).collect();
-    let slots = plan_fused_aux_slots(main_params, &aux_param_refs)
-        .expect("plan_fused_aux_slots must succeed before calling open_fused_one_hot_with_seed");
+    let plan = plan_fused_stage0(main_params, &aux_param_refs)
+        .expect("plan_fused_stage0 must succeed before calling open_fused_one_hot_with_seed");
+    let (cont_params, cont_start) = resolve_fused_continuation(main_params, &plan, overflow_next)
+        .expect("overflow_next params required when Stage 0 widens for fused auxiliaries");
+    let slots = &plan.slots;
     assert_eq!(main_r.len(), main_params.mu);
 
     let mut tr = Transcript::new(b"kestrel_fused_q64_v1");
@@ -161,7 +324,7 @@ pub fn open_fused_one_hot_with_seed_inner(
     );
     let z_hat_main = decompose_zs(&zs_main);
 
-    let mut w_next = vec![0i64; lay0.out_polys * R128_D];
+    let mut w_next = vec![0i64; plan.joint_out_polys * R128_D];
     let w_off = lay0.w_block.offset * R128_D;
     let t_off = lay0.t_block.offset * R128_D;
     let z_off = lay0.z_block.offset * R128_D;
@@ -217,31 +380,31 @@ pub fn open_fused_one_hot_with_seed_inner(
         }
     }
 
-    // 3. One shared Stage-1 commitment `u_next` (or compact tail precommit when stages.len() == 1)
-    let kn_n = lay0.out_polys * R128_D;
+    // 3. One shared Stage-1 commitment `u_next` (or compact tail precommit when no further stages)
+    let kn_n = plan.joint_out_polys * R128_D;
     let beta_joint = ((kn_n as f64).sqrt() * 128.0).ceil() as u128;
-    let is_compact_last = main_params.stages.len() == 1
-        && (main_params.compact_tail.is_some()
-            || main_params.compact32_tail.is_some()
-            || main_params.ultra_tail.is_some());
+    let is_compact_last = cont_start == cont_params.stages.len()
+        && (cont_params.compact_tail.is_some()
+            || cont_params.compact32_tail.is_some()
+            || cont_params.ultra_tail.is_some());
 
     let mut stage0_ct_pre: Option<(CompactPreCommit, Kn32x32)> = None;
     let mut stage0_ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)> = None;
     let mut stage0_ul_pre: Option<(UltraPreCommit, Bin1Proj256)> = None;
 
     let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, mut l_vec) = if is_compact_last {
-        if let Some(ct_p) = &main_params.compact_tail {
+        if let Some(ct_p) = &cont_params.compact_tail {
             stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
-        } else if let Some(ct32_p) = &main_params.compact32_tail {
+        } else if let Some(ct32_p) = &cont_params.compact32_tail {
             stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
-        } else if let Some(ul_p) = &main_params.ultra_tail {
+        } else if let Some(ul_p) = &cont_params.ultra_tail {
             stage0_ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
         }
         let alpha_b_m = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay0.kappa * R128_D);
         let alpha_a_m = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay0.kappa * R128_D);
         let alpha_z_m = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
         let gamma_m = challenge_q64_ext(&mut tr, b"bridge_gamma");
-        let l_vec = build_bridge_linear_vec_core(
+        let mut l_vec = build_bridge_linear_vec_core(
             st0,
             &cs_main,
             main_r,
@@ -251,16 +414,19 @@ pub fn open_fused_one_hot_with_seed_inner(
             &alpha_z_m,
             gamma_m,
         );
+        if l_vec.len() < kn_n {
+            l_vec.resize(kn_n, Q64Ext::ZERO);
+        }
         (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
     } else {
-        let (u_next, next_t_hat_a, next_t_hat_b) = if main_params.stages.len() > 1 {
-            commit_2tier_stage(&main_params.stages[1], &w_next)
+        let (u_next, next_t_hat_a, next_t_hat_b) = if cont_start < cont_params.stages.len() {
+            commit_2tier_stage(&cont_params.stages[cont_start], &w_next)
         } else {
-            (main_params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            (cont_params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
         };
         u_next.absorb_into(b"u_next", &mut tr);
 
-        if main_params.tail_mode == TailMode::Ultra {
+        if cont_params.tail_mode == TailMode::Tucked {
             let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                 &mut tr,
                 b"bin1_2l_pi",
@@ -278,7 +444,7 @@ pub fn open_fused_one_hot_with_seed_inner(
             let alpha_z_m = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
             let gamma_m = challenge_q64_ext(&mut tr, b"bridge_gamma");
 
-            let l_vec = build_bridge_linear_vec_bin1_2l(
+            let mut l_vec = build_bridge_linear_vec_core(
                 st0,
                 &cs_main,
                 main_r,
@@ -286,13 +452,17 @@ pub fn open_fused_one_hot_with_seed_inner(
                 None,
                 &alpha_a_m,
                 &alpha_z_m,
-                &b2,
-                &eta_next,
                 gamma_m,
             );
+            if l_vec.len() < kn_n {
+                l_vec.resize(kn_n, Q64Ext::ZERO);
+            }
+            let gm2 = gamma_m.mul(gamma_m);
+            let gm4 = gm2.mul(gm2);
+            b2.add_scaled_transpose_into_q64(&mut l_vec, &eta_next, gm4);
             (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
         } else {
-            // 4. One shared KN denominator reset over the full `out_polys * 128` joint vector
+            // 4. One shared KN denominator reset over the full `joint_out_polys * 128` joint vector
             let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
             let y_next = kn_next.apply_i64(&w_next);
             absorb_kn_y(b"kn_y", &y_next, &mut tr);
@@ -304,7 +474,7 @@ pub fn open_fused_one_hot_with_seed_inner(
             let alpha_z_m = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
             let gamma_m = challenge_q64_ext(&mut tr, b"bridge_gamma");
 
-            let l_vec = build_bridge_linear_vec(
+            let mut l_vec = build_bridge_linear_vec_core(
                 st0,
                 &cs_main,
                 main_r,
@@ -312,10 +482,14 @@ pub fn open_fused_one_hot_with_seed_inner(
                 None,
                 &alpha_a_m,
                 &alpha_z_m,
-                &kn_next,
-                &eta_next,
                 gamma_m,
             );
+            if l_vec.len() < kn_n {
+                l_vec.resize(kn_n, Q64Ext::ZERO);
+            }
+            let gm2 = gamma_m.mul(gamma_m);
+            let gm4 = gm2.mul(gm2);
+            kn_next.add_scaled_transpose_into(&mut l_vec, &eta_next, gm4);
             (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
         }
     };
@@ -361,7 +535,8 @@ pub fn open_fused_one_hot_with_seed_inner(
 
     let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
     let cur_claim = bridge_sc.final_a;
-    let mut stage_proofs = Vec::with_capacity(main_params.stages.len());
+    let total_stages = 1 + (cont_params.stages.len() - cont_start);
+    let mut stage_proofs = Vec::with_capacity(total_stages);
     stage_proofs.push(KestrelStageProof {
         u_next,
         y_next,
@@ -370,8 +545,8 @@ pub fn open_fused_one_hot_with_seed_inner(
     });
 
     open_remaining_stages_and_tail(
-        main_params,
-        1,
+        cont_params,
+        cont_start,
         w_next,
         next_t_hat_a,
         next_t_hat_b,
@@ -398,22 +573,50 @@ pub fn verify_fused_with_seed_inner(
     proof: &KestrelProof,
     extra_seed: &[u8; 32],
 ) -> Result<(), VerifyError> {
+    verify_fused_with_seed_ext_inner(
+        main_params,
+        None,
+        main_comm,
+        main_r,
+        main_claim,
+        aux_items,
+        proof,
+        extra_seed,
+    )
+}
+
+/// Verify a fused Stage-0 Kestrel proof with optional Stage-0 widening via `overflow_next`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fused_with_seed_ext_inner(
+    main_params: &KestrelParams,
+    overflow_next: Option<&KestrelParams>,
+    main_comm: &KestrelCommitment,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxVerifyItem<'_>],
+    proof: &KestrelProof,
+    extra_seed: &[u8; 32],
+) -> Result<(), VerifyError> {
     let aux_param_refs: Vec<&KestrelParams> = aux_items.iter().map(|a| a.params).collect();
-    let slots = plan_fused_aux_slots(main_params, &aux_param_refs)
+    let plan = plan_fused_stage0(main_params, &aux_param_refs)
         .ok_or(VerifyError::InvalidDimension("fused aux slots invalid"))?;
+    let (cont_params, cont_start) = resolve_fused_continuation(main_params, &plan, overflow_next)
+        .ok_or(VerifyError::InvalidDimension("fused overflow continuation params invalid"))?;
+    let slots = &plan.slots;
     if main_r.len() != main_params.mu || main_comm.root.kappa() != main_params.profile.kappa() {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_fused: main dimension or rank mismatch",
         ));
     }
-    if proof.stages.len() != main_params.stages.len() {
+    let expected_stages = 1 + (cont_params.stages.len() - cont_start);
+    if proof.stages.len() != expected_stages {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_fused: proof stage count mismatch",
         ));
     }
-    match main_params.tail_mode {
-        TailMode::Q64 => {
-            if proof.tail_rounds.len() != main_params.tail.arities.len()
+    match cont_params.tail_mode {
+        TailMode::Fanned => {
+            if proof.tail_rounds.len() != cont_params.tail.arities.len()
                 || proof.compact_tail.is_some()
                 || proof.compact32_tail.is_some()
                 || proof.ultra_tail.is_some()
@@ -445,7 +648,7 @@ pub fn verify_fused_with_seed_inner(
                 ));
             }
         }
-        TailMode::Ultra => {
+        TailMode::Tucked => {
             if !proof.tail_rounds.is_empty()
                 || proof.compact_tail.is_some()
                 || proof.compact32_tail.is_some()
@@ -483,10 +686,10 @@ pub fn verify_fused_with_seed_inner(
     let st0 = &main_params.stages[0];
     let lay0 = &st0.layout;
     let st0_proof = &proof.stages[0];
-    let is_compact_last = main_params.stages.len() == 1
-        && (main_params.compact_tail.is_some()
-            || main_params.compact32_tail.is_some()
-            || main_params.ultra_tail.is_some());
+    let is_compact_last = cont_start == cont_params.stages.len()
+        && (cont_params.compact_tail.is_some()
+            || cont_params.compact32_tail.is_some()
+            || cont_params.ultra_tail.is_some());
 
     let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.m_i);
     let mut aux_cs: Vec<Option<Vec<Challenge128>>> = Vec::with_capacity(aux_items.len());
@@ -499,7 +702,7 @@ pub fn verify_fused_with_seed_inner(
         }
     }
 
-    let kn_n = lay0.out_polys * R128_D;
+    let kn_n = plan.joint_out_polys * R128_D;
     let beta_joint = ((kn_n as f64).sqrt() * 128.0).ceil() as u128;
 
     enum FusedStage0Proj {
@@ -513,19 +716,19 @@ pub fn verify_fused_with_seed_inner(
     let mut stage0_ul_b0: Option<Bin1Proj256> = None;
 
     let (proj0, alpha_b_m, alpha_a_m, alpha_z_m, gamma_m, mut rhs) = if is_compact_last {
-        if let Some(ct_p) = &main_params.compact_tail {
+        if let Some(ct_p) = &cont_params.compact_tail {
             let ct_proof = proof
                 .compact_tail
                 .as_ref()
                 .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
             stage0_ct_kn0 = Some(verify_precommit_compact_tail(ct_p, ct_proof, &mut tr)?);
-        } else if let Some(ct32_p) = &main_params.compact32_tail {
+        } else if let Some(ct32_p) = &cont_params.compact32_tail {
             let ct32_proof = proof
                 .compact32_tail
                 .as_ref()
                 .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
             stage0_ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
-        } else if let Some(ul_p) = &main_params.ultra_tail {
+        } else if let Some(ul_p) = &cont_params.ultra_tail {
             let ul_proof = proof
                 .ultra_tail
                 .as_ref()
@@ -540,10 +743,10 @@ pub fn verify_fused_with_seed_inner(
         let rhs = main_comm.root.dot_q64_ext(&alpha_b_m).add(gm3.mul(main_claim));
         (FusedStage0Proj::None, alpha_b_m, alpha_a_m, alpha_z_m, gamma_m, rhs)
     } else {
-        let expected_next_kappa = if main_params.stages.len() > 1 {
-            main_params.stages[1].layout.kappa
+        let expected_next_kappa = if cont_start < cont_params.stages.len() {
+            cont_params.stages[cont_start].layout.kappa
         } else {
-            main_params.profile.kappa()
+            cont_params.profile.kappa()
         };
         if st0_proof.u_next.kappa() != expected_next_kappa {
             return Err(VerifyError::CommitmentMismatch(
@@ -552,7 +755,7 @@ pub fn verify_fused_with_seed_inner(
         }
         st0_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-        if main_params.tail_mode == TailMode::Ultra {
+        if cont_params.tail_mode == TailMode::Tucked {
             if st0_proof.y_next.len() != BIN1_OUT {
                 return Err(VerifyError::CommitmentMismatch(
                     "kestrel_fused: stage0 Bin1_2L y_next length mismatch",
@@ -674,45 +877,65 @@ pub fn verify_fused_with_seed_inner(
 
     let r_next_coeff = &r_next[..R128_LOG_D];
     let r_next_poly = &r_next[R128_LOG_D..];
+    let log_main_out = lay0.out_polys.trailing_zeros() as usize;
+    let main_blk_eq = eval_eq_bits_q64(&r_next_poly[log_main_out..], 0);
+    let mut r_main = Vec::with_capacity(R128_LOG_D + log_main_out);
+    r_main.extend_from_slice(r_next_coeff);
+    r_main.extend_from_slice(&r_next_poly[..log_main_out]);
+    let gm2 = gamma_m.mul(gamma_m);
+    let gm4 = gm2.mul(gm2);
+
     let (main_b, aux_b) = par_join(
         || match &proj0 {
-            FusedStage0Proj::None => eval_bridge_linear_at_core(
+            FusedStage0Proj::None => main_blk_eq.mul(eval_bridge_linear_at_core(
                 st0,
                 &cs_main,
                 main_r,
-                &r_next,
+                &r_main,
                 &alpha_b_m,
                 None,
                 &alpha_a_m,
                 &alpha_z_m,
                 gamma_m,
-            ),
-            FusedStage0Proj::Kn(kn_next, eta_next) => eval_bridge_linear_at(
-                st0,
-                &cs_main,
-                main_r,
-                &r_next,
-                &alpha_b_m,
-                None,
-                &alpha_a_m,
-                &alpha_z_m,
-                kn_next,
-                eta_next,
-                gamma_m,
-            ),
-            FusedStage0Proj::Bin1_2L(b2, eta_next) => eval_bridge_linear_at_bin1_2l(
-                st0,
-                &cs_main,
-                main_r,
-                &r_next,
-                &alpha_b_m,
-                None,
-                &alpha_a_m,
-                &alpha_z_m,
-                b2,
-                eta_next,
-                gamma_m,
-            ),
+            )),
+            FusedStage0Proj::Kn(kn_next, eta_next) => {
+                let (core, kn_eval) = par_join(
+                    || {
+                        main_blk_eq.mul(eval_bridge_linear_at_core(
+                            st0,
+                            &cs_main,
+                            main_r,
+                            &r_main,
+                            &alpha_b_m,
+                            None,
+                            &alpha_a_m,
+                            &alpha_z_m,
+                            gamma_m,
+                        ))
+                    },
+                    || kn_next.eval_transpose_at_q64(eta_next, &r_next),
+                );
+                core.add(gm4.mul(kn_eval))
+            }
+            FusedStage0Proj::Bin1_2L(b2, eta_next) => {
+                let (core, b_eval) = par_join(
+                    || {
+                        main_blk_eq.mul(eval_bridge_linear_at_core(
+                            st0,
+                            &cs_main,
+                            main_r,
+                            &r_main,
+                            &alpha_b_m,
+                            None,
+                            &alpha_a_m,
+                            &alpha_z_m,
+                            gamma_m,
+                        ))
+                    },
+                    || b2.eval_transpose_at_q64(eta_next, &r_next),
+                );
+                core.add(gm4.mul(b_eval))
+            }
         },
         || {
             let mut acc = Q64Ext::ZERO;
@@ -774,8 +997,8 @@ pub fn verify_fused_with_seed_inner(
     }
 
     verify_remaining_stages_and_tail(
-        main_params,
-        1,
+        cont_params,
+        cont_start,
         st0_proof.u_next.clone(),
         r_next,
         final_a,

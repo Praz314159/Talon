@@ -1,4 +1,4 @@
-//! Wire structs, byte breakdown, and canonical serialization for `TailMode::Ultra`.
+//! Wire structs, byte breakdown, and canonical serialization for `TailMode::Tucked`.
 
 use super::params::*;
 use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};

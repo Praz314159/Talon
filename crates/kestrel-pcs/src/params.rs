@@ -231,18 +231,26 @@ pub struct KestrelTailParams {
     pub leaf_bits: u32,
 }
 
-/// Tail compression backend for $\Kestrel$.
+/// Opening tail mode for $\Kestrel$ (all modes share byte-identical [`KestrelCommitment`]s!).
+///
+/// Named after real kestrel (*Falco tinnunculus*) flight mechanics:
+/// - [`TailMode::Fanned`]: direct single-modulus $q_{64}$ tail — wider proof (`95–107 KiB`),
+///   fastest verification (`2.8–3.2 ms` 16t / `7–9 ms` 1t) and proving.
+/// - [`TailMode::Tucked`]: tucked 32-bit `Bin1` + short-inverse + Golomb–Rice tail —
+///   minimum linear Module-SIS proof footprint (`42–49 KiB`, right against the double AM–GM floor).
+/// - [`TailMode::Compact36`] and [`TailMode::Compact32`]: intermediate ablation tails along the
+///   `Fanned -> Compact36 -> Compact32 -> Tucked` compression ladder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailMode {
-    /// Original single-modulus $q_{64} = 2^{64} - 59$ 1-tier Tree-Ajtai tail (`~96 KiB`).
-    Q64,
-    /// Pure-$\KN(32, 32)$ 1-shot strict 36-bit limb-bridge tail (`~75–81 KiB`, zero resampling).
+    /// Fanned tail: direct single-modulus $q_{64} = 2^{64} - 59$ 1-tier Tree-Ajtai tail (`95–107 KiB`).
+    Fanned,
+    /// Ablation tail: pure-$\KN(32, 32)$ 1-shot strict 36-bit limb-bridge tail (`~75–81 KiB`).
     Compact36,
-    /// Hybrid $\KN$-outer / `Theorem A.7` `Bin_1`-tail 32-bit limb-bridge tail (`~57–60 KiB`, native `u64`).
+    /// Ablation tail: hybrid $\KN$-outer / `Theorem A.7` `Bin_1`-tail 32-bit limb-bridge tail (`~57–65 KiB`).
     Compact32,
-    /// Ultra-compact pure-Module-SIS 32-bit tail: 8-slot Ring-CRT sumcheck, arbitrary-integer
-    /// flat Ajtai geometry, balanced base-41 digits, and 2-level outer $\mathrm{Bin}_1^{(2)}$ (`~46–47 KiB`).
-    Ultra,
+    /// Tucked tail: pure-Module-SIS 32-bit tail with 8-slot Ring-CRT sumcheck, arbitrary-integer
+    /// flat Ajtai geometry, balanced base-41 digits, and 2-level outer $\mathrm{Bin}_1^{(2)}$ (`42–49 KiB`).
+    Tucked,
 }
 
 /// Public parameters of Multi-Stage KN-Reset $\Kestrel$ PCS.
@@ -260,7 +268,7 @@ pub struct KestrelParams {
     pub compact_tail: Option<CompactTailParams>,
     /// Present when `tail_mode == TailMode::Compact32` and `!stages.is_empty()`.
     pub compact32_tail: Option<Compact32TailParams>,
-    /// Present when `tail_mode == TailMode::Ultra` and `!stages.is_empty()`.
+    /// Present when `tail_mode == TailMode::Tucked` and `!stages.is_empty()`.
     pub ultra_tail: Option<UltraTailParams>,
     /// Optional Stage-1 Deferred KN bound (`Some(beta_1)` enables $\Pi_{\mathrm{reset}}^{(1)}$).
     pub stage1_kn_beta: Option<u128>,
@@ -275,7 +283,7 @@ impl KestrelParams {
         stage1_ell_w: usize,
         stage1_kn_beta: Option<u128>,
     ) -> Self {
-        Self::setup_with_tail_mode(seed, m_len, profile, stage1_ell_w, stage1_kn_beta, TailMode::Q64)
+        Self::setup_with_tail_mode(seed, m_len, profile, stage1_ell_w, stage1_kn_beta, TailMode::Fanned)
     }
 
     /// Setup multi-stage KN-reset $\Kestrel$ with the 1-shot strict pure-$\KN(32, 32)$ 36-bit tail.
@@ -314,8 +322,8 @@ impl KestrelParams {
         )
     }
 
-    /// Setup multi-stage $\Kestrel$ with the `~47 KiB` ultra-compact pure-Module-SIS tail (`TailMode::Ultra`).
-    pub fn setup_ultra(
+    /// Setup multi-stage $\Kestrel$ with the tucked pure-Module-SIS tail (`TailMode::Tucked`, `42–49 KiB`).
+    pub fn setup_tucked(
         seed: &[u8; 32],
         m_len: usize,
         profile: KestrelProfile,
@@ -328,7 +336,7 @@ impl KestrelParams {
             profile,
             stage1_ell_w,
             stage1_kn_beta,
-            TailMode::Ultra,
+            TailMode::Tucked,
         )
     }
 
@@ -346,7 +354,7 @@ impl KestrelParams {
         let mu = m_len.trailing_zeros() as usize;
         let ntt = Arc::new(DualNegacyclicNtt128::new());
         let kn2_threshold = KN_2LEVEL_THRESHOLD;
-        let stop_polys = if matches!(requested_tail_mode, TailMode::Compact32 | TailMode::Ultra) {
+        let stop_polys = if matches!(requested_tail_mode, TailMode::Compact32 | TailMode::Tucked) {
             if m_len / R128_D <= 4096 {
                 1024usize
             } else {
@@ -368,7 +376,7 @@ impl KestrelParams {
         while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
             // In Compact32 / Ultra mode, pick per-stage minimal kappa_i for st_idx > 0 while maintaining full profile security!
-            let stage_profile = if matches!(requested_tail_mode, TailMode::Compact32 | TailMode::Ultra) && st_idx > 0 {
+            let stage_profile = if matches!(requested_tail_mode, TailMode::Compact32 | TailMode::Tucked) && st_idx > 0 {
                 let mut chosen = profile;
                 for cand in [
                     KestrelProfile::Profile128,
@@ -381,7 +389,7 @@ impl KestrelParams {
                     let lay_c = KestrelStageLayout::choose(cur_polys, cand, ell_w);
                     let ef = if lay_c.out_polys <= stop_polys {
                         4u128 // Handoff directly to Bin1Proj256 (3.35x extraction!)
-                    } else if requested_tail_mode == TailMode::Ultra {
+                    } else if requested_tail_mode == TailMode::Tucked {
                         BIN1_2L_EXTRACTION_FACTOR
                     } else {
                         KnProjection::extraction_factor_with_threshold(
@@ -501,7 +509,7 @@ impl KestrelParams {
         let leaf_bits = (64 - max_abs_est.leading_zeros()) + 1;
 
         let tail_mode = if stages.is_empty() {
-            TailMode::Q64
+            TailMode::Fanned
         } else {
             requested_tail_mode
         };
@@ -526,7 +534,7 @@ impl KestrelParams {
         } else {
             None
         };
-        let ultra_tail = if tail_mode == TailMode::Ultra {
+        let ultra_tail = if tail_mode == TailMode::Tucked {
             Some(UltraTailParams::setup(
                 seed,
                 cur_polys * R128_D,
@@ -564,17 +572,17 @@ impl KestrelParams {
 
     /// Formally extracted MSIS norm bound over $q_{64}$ (`beta_ext = max(8*T*ext_fac*beta_i, ...)`).
     pub fn extracted_msis_norm(&self) -> u128 {
-        let mut mx = if self.tail_mode == TailMode::Q64 {
+        let mut mx = if self.tail_mode == TailMode::Fanned {
             8u128 * 12 * self.tail.leaf_beta
         } else {
             0u128
         };
         for (idx, st) in self.stages.iter().enumerate() {
-            let ext_fac = if matches!(self.tail_mode, TailMode::Compact32 | TailMode::Ultra)
+            let ext_fac = if matches!(self.tail_mode, TailMode::Compact32 | TailMode::Tucked)
                 && idx + 1 == self.stages.len()
             {
                 4u128
-            } else if self.tail_mode == TailMode::Ultra {
+            } else if self.tail_mode == TailMode::Tucked {
                 BIN1_2L_EXTRACTION_FACTOR
             } else {
                 KnProjection::extraction_factor_with_threshold(
@@ -587,7 +595,7 @@ impl KestrelParams {
                 mx = v;
             }
         }
-        if self.tail_mode == TailMode::Q64 {
+        if self.tail_mode == TailMode::Fanned {
             for &rb in &self.tail.round_betas {
                 let v = 40u128 * 12 * rb;
                 if v > mx {
@@ -611,11 +619,11 @@ impl KestrelParams {
         let mut min_pq = f64::INFINITY;
         let mut min_cl = f64::INFINITY;
         for (idx, st) in self.stages.iter().enumerate() {
-            let ef = if matches!(self.tail_mode, TailMode::Compact32 | TailMode::Ultra)
+            let ef = if matches!(self.tail_mode, TailMode::Compact32 | TailMode::Tucked)
                 && idx + 1 == self.stages.len()
             {
                 4u128
-            } else if self.tail_mode == TailMode::Ultra {
+            } else if self.tail_mode == TailMode::Tucked {
                 BIN1_2L_EXTRACTION_FACTOR
             } else {
                 KnProjection::extraction_factor_with_threshold(
@@ -629,7 +637,7 @@ impl KestrelParams {
             min_pq = min_pq.min(pq);
             min_cl = min_cl.min(cl);
         }
-        if self.tail_mode == TailMode::Q64 {
+        if self.tail_mode == TailMode::Fanned {
             let mut mx = 8u128 * 12 * self.tail.leaf_beta;
             for &rb in &self.tail.round_betas {
                 mx = mx.max(40u128 * 12 * rb);
@@ -756,15 +764,15 @@ pub struct KestrelProof {
     pub stage1_sc: Option<SumcheckProofDeg2Q64>,
     /// Proofs for each 2-tier Kestrel stage.
     pub stages: Vec<KestrelStageProof>,
-    /// Proofs for each 4-way / 2-way fold round in the 1-tier Tree-Ajtai tail (`TailMode::Q64`).
+    /// Proofs for each 4-way / 2-way fold round in the 1-tier Tree-Ajtai tail (`TailMode::Fanned`).
     pub tail_rounds: Vec<KestrelTailRoundProof>,
-    /// Final leaf vector `W_leaf` (`TailMode::Q64`).
+    /// Final leaf vector `W_leaf` (`TailMode::Fanned`).
     pub leaf: Vec<i64>,
     /// Compact 36-bit pure-$\KN(32, 32)$ tail proof (`TailMode::Compact36`).
     pub compact_tail: Option<CompactTailProof>,
     /// Compact 32-bit hybrid $\KN$/$\mathrm{Bin}_1$ tail proof (`TailMode::Compact32`).
     pub compact32_tail: Option<Compact32TailProof>,
-    /// Ultra-compact pure-Module-SIS 32-bit tail proof (`TailMode::Ultra`).
+    /// Ultra-compact pure-Module-SIS 32-bit tail proof (`TailMode::Tucked`).
     pub ultra_tail: Option<UltraTailProof>,
 }
 

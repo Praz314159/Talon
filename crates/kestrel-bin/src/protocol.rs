@@ -163,12 +163,12 @@ pub struct KestrelBinParams<const KAPPA_S: usize, const NP: usize> {
 
 impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
     pub fn setup(mu_elems: usize, profile: KestrelProfile, seed: &[u8; 32]) -> Self {
-        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Q64)
+        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Fanned)
     }
 
-    /// Setup `KestrelBin` with the `~47 KiB` `TailMode::Ultra` Stage 2–4 backend (`~66–77 KiB` total proofs!).
-    pub fn setup_ultra(mu_elems: usize, profile: KestrelProfile, seed: &[u8; 32]) -> Self {
-        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Ultra)
+    /// Setup `KestrelBin` with the tucked `TailMode::Tucked` Stage 2–4 backend (`68–79 KiB` total proofs!).
+    pub fn setup_tucked(mu_elems: usize, profile: KestrelProfile, seed: &[u8; 32]) -> Self {
+        Self::setup_with_tail_mode(mu_elems, profile, seed, kestrel_pcs::TailMode::Tucked)
     }
 
     /// Setup `KestrelBin` with an explicit Stage 2–4 [`kestrel_pcs::TailMode`].

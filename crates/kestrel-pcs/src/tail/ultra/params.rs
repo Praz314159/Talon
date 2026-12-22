@@ -20,7 +20,7 @@ use crate::tail::core_svp_bits_generic;
 
 
 // =============================================================================
-// 2. Schedule Optimizer & Parameters for TailMode::Ultra
+// 2. Schedule Optimizer & Parameters for TailMode::Tucked
 // =============================================================================
 
 /// Exact O(1) closed-form inverse of `core_svp_bits_generic(k * 64, log2_beta, 32.0)`:

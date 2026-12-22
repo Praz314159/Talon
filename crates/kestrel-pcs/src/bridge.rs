@@ -349,6 +349,9 @@ pub(crate) fn commit_2tier_stage(st: &KestrelStageParams, w: &[i64]) -> (Q64SisN
 
     let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(lay.m_i, |j| {
         let col = &w[j * col_scalars..(j + 1) * col_scalars];
+        if col.iter().all(|&x| x == 0) {
+            return (vec![0i64; col_ta_scalars], vec![0i64; col_tb_scalars]);
+        }
         let node = st.a_tree.commit_i64_serial(col);
         let mut da = vec![0i64; col_ta_scalars];
         for k in 0..lay.kappa_a {

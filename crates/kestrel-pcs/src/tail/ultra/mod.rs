@@ -1,4 +1,4 @@
-//! Ultra-compact 100% Kestrel-native tail (`TailMode::Ultra`):
+//! Ultra-compact 100% Kestrel-native tail (`TailMode::Tucked`):
 //! Pulls all four pure-engineering Module-SIS levers on top of our single 32-bit Crandall prime
 //! $q_{32} = 2^{32} - 527 \equiv 17 \pmod{32}$ (`Q32_P`, zero second small prime, 100% deterministic
 //! Lyubashevsky–Seiler invertibility $5.66 > 4$, exact CLT-free Theorem A.7 $\mathrm{Bin}_1$):

@@ -45,6 +45,29 @@ pub fn commit_half_inner(params: &KestrelParams, w_half: &[i64]) -> KestrelHalfS
     }
 }
 
+/// Merge two independently computed half-commitments (`left` for `w[..m_len/2]`, `right` for
+/// `w[m_len/2..]`) into the exact single [`KestrelCommitState`] identical to `commit(params, w)`.
+pub fn combine_half_states_inner(
+    params: &KestrelParams,
+    left: KestrelHalfState,
+    right: KestrelHalfState,
+) -> KestrelCommitState {
+    let st0 = params.stages.first().expect("combine_half_states requires at least 1 2-tier stage");
+    let mut stage0_t_hat_a = left.stage0_t_hat_a;
+    stage0_t_hat_a.extend_from_slice(&right.stage0_t_hat_a);
+    let mut stage0_t_hat_b = left.stage0_t_hat_b;
+    stage0_t_hat_b.extend_from_slice(&right.stage0_t_hat_b);
+    let mut root = st0.b_tree.commit_i64(&stage0_t_hat_a);
+    if let Some(bb) = &st0.b_tree_b {
+        root = root.add(&bb.commit_i64(&stage0_t_hat_b));
+    }
+    KestrelCommitState {
+        commitment: KestrelCommitment { root },
+        stage0_t_hat_a,
+        stage0_t_hat_b,
+    }
+}
+
 /// Commit to a streaming `SparseOneHotWitness` under `params` without materializing a dense `i64` vector.
 pub fn commit_one_hot_inner(
     params: &KestrelParams,

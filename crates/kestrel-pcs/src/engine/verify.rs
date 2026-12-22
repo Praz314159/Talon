@@ -45,13 +45,25 @@ pub fn verify_split_inner(
     claim: Q64Ext,
     proof: &KestrelProof,
 ) -> Result<(), VerifyError> {
+    verify_split_with_seed_inner(params, u_left, u_right, r_query, claim, proof, None)
+}
+
+pub fn verify_split_with_seed_inner(
+    params: &KestrelParams,
+    u_left: &Q64SisNode,
+    u_right: &Q64SisNode,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    extra_seed: Option<&[u8; 32]>,
+) -> Result<(), VerifyError> {
     if u_right.kappa() != params.profile.kappa() {
         return Err(VerifyError::CommitmentMismatch("kestrel_reset: right root commitment rank mismatch"));
     }
     let comm = KestrelCommitment {
         root: u_left.clone(),
     };
-    verify_inner_impl(params, &comm, Some(u_right), r_query, claim, proof, None)
+    verify_inner_impl(params, &comm, Some(u_right), r_query, claim, proof, extra_seed)
 }
 
 pub fn verify_inner(
@@ -93,7 +105,7 @@ fn verify_inner_impl(
     if proof.stages.len() != params.stages.len() {
         return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage proof count mismatch"));
     }
-    if params.tail_mode == TailMode::Q64 {
+    if params.tail_mode == TailMode::Fanned {
         if proof.tail_rounds.len() != params.tail.arities.len()
             || proof.compact_tail.is_some()
             || proof.compact32_tail.is_some()
@@ -253,7 +265,7 @@ fn verify_inner_impl(
             }
             st0_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-            if params.tail_mode == TailMode::Ultra {
+            if params.tail_mode == TailMode::Tucked {
                 if st0_proof.y_next.len() != BIN1_OUT {
                     return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage Bin1_2L y_next length mismatch"));
                 }
@@ -418,8 +430,8 @@ pub(crate) fn verify_remaining_stages_and_tail(
     for (offset, (st, st_proof)) in params
         .stages
         .iter()
-        .zip(proof.stages.iter())
         .skip(start_stage)
+        .zip(proof.stages.iter().skip(1))
         .enumerate()
     {
         let st_idx = start_stage + offset;
@@ -485,7 +497,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             }
             st_proof.u_next.absorb_into(b"u_next", &mut tr);
 
-            if params.tail_mode == TailMode::Ultra {
+            if params.tail_mode == TailMode::Tucked {
                 if st_proof.y_next.len() != BIN1_OUT {
                     return Err(VerifyError::CommitmentMismatch("kestrel_reset: stage Bin1_2L y_next length mismatch"));
                 }

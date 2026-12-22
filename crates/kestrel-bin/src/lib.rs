@@ -161,10 +161,10 @@ mod tests {
         run_full_preset_test::<1, 3>(); // R1Strict (101b PQ)
         run_full_preset_test::<1, 2>(); // R1Fast (100b PQ)
 
-        // Also verify KestrelBin with TailMode::Ultra Stage 2-4 end-to-end (wire + tamper)
+        // Also verify KestrelBin with TailMode::Tucked Stage 2-4 end-to-end (wire + tamper)
         let seed = [0x71u8; 32];
         let p_q64 = KestrelBinParams::<2, 2>::setup(14, KestrelProfile::Profile160, &seed);
-        let p_ul = KestrelBinParams::<2, 2>::setup_ultra(14, KestrelProfile::Profile160, &seed);
+        let p_ul = KestrelBinParams::<2, 2>::setup_tucked(14, KestrelProfile::Profile160, &seed);
         let mut prng = FastPrng::from_seed(&seed, 314);
         let w1: Vec<F2_162> = (0..p_ul.layout.n_elems)
             .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))

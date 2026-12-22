@@ -1,4 +1,4 @@
-//! Top-level `TailMode::Ultra` precommit, prove, and verify protocol entry points.
+//! Top-level `TailMode::Tucked` precommit, prove, and verify protocol entry points.
 
 use super::params::*;
 use super::stage::*;

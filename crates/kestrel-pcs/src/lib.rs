@@ -22,7 +22,8 @@ pub mod wire;
 
 pub use bridge::SparseOneHotWitness;
 pub use engine::{
-    plan_fused_aux_slots, FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, KestrelHalfState,
+    fused_effective_params, plan_fused_aux_slots, plan_fused_stage0, FusedAuxOpenItem,
+    FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, KestrelHalfState,
 };
 pub use error::VerifyError;
 pub use gadget::{
@@ -48,6 +49,19 @@ use talon_math::field::q64::Q64Ext;
 /// Commit to a signed integer witness `w` of length `params.m_len`.
 pub fn commit(params: &KestrelParams, w: &[i64], cfg: &ProverConfig) -> KestrelCommitState {
     with_threads(cfg.threads, || engine::commit_inner(params, w))
+}
+
+/// Merge two independently computed half-commitments into the exact single [`KestrelCommitState`]
+/// identical to [`commit`] on `[w_left || w_right]`.
+pub fn combine_half_states(
+    params: &KestrelParams,
+    left: KestrelHalfState,
+    right: KestrelHalfState,
+    cfg: &ProverConfig,
+) -> KestrelCommitState {
+    with_threads(cfg.threads, || {
+        engine::combine_half_states_inner(params, left, right)
+    })
 }
 
 /// Commit to a streaming [`SparseOneHotWitness`] without materializing a dense `i64` buffer.
@@ -154,6 +168,31 @@ pub fn open_split(
     })
 }
 
+/// Open a Split-Root witness `w = [left || right]` with an external 32-byte Fiat-Shamir bridge seed.
+#[allow(clippy::too_many_arguments)]
+pub fn open_split_with_seed(
+    params: &KestrelParams,
+    left_state: &KestrelHalfState,
+    right_state: &KestrelHalfState,
+    w_full: &[i64],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_split_with_seed_inner(
+            params,
+            left_state,
+            right_state,
+            w_full,
+            r,
+            claim,
+            Some(seed),
+        )
+    })
+}
+
 /// Verify a Split-Root opening proof against independent roots `(u_left, u_right)`.
 pub fn verify_split(
     params: &KestrelParams,
@@ -166,6 +205,23 @@ pub fn verify_split(
 ) -> Result<(), VerifyError> {
     with_threads(cfg.threads, || {
         engine::verify_split_inner(params, u_left, u_right, r, claim, proof)
+    })
+}
+
+/// Verify a Split-Root opening proof bound to an external 32-byte Fiat-Shamir bridge seed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_split_with_seed(
+    params: &KestrelParams,
+    u_left: &Q64SisNode,
+    u_right: &Q64SisNode,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        engine::verify_split_with_seed_inner(params, u_left, u_right, r, claim, proof, Some(seed))
     })
 }
 
@@ -185,6 +241,35 @@ pub fn open_fused_one_hot_with_seed(
     with_threads(cfg.threads, || {
         engine::open_fused_one_hot_with_seed_inner(
             main_params,
+            main_state,
+            main_witness,
+            main_r,
+            main_claim,
+            aux_items,
+            seed,
+        )
+    })
+}
+
+/// Open a primary [`SparseOneHotWitness`] together with auxiliary dense commitments in one shared
+/// Kestrel opening proof, optionally widening Stage 0 via `overflow_next` when auxiliaries exceed
+/// Stage 0's free zero-padding.
+#[allow(clippy::too_many_arguments)]
+pub fn open_fused_one_hot_with_seed_ext(
+    main_params: &KestrelParams,
+    overflow_next: Option<&KestrelParams>,
+    main_state: &KestrelCommitState,
+    main_witness: &SparseOneHotWitness,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxOpenItem<'_>],
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_fused_one_hot_with_seed_ext_inner(
+            main_params,
+            overflow_next,
             main_state,
             main_witness,
             main_r,
@@ -220,6 +305,33 @@ pub fn verify_fused_with_seed(
     })
 }
 
+/// Verify a fused Stage-0 Kestrel proof with optional Stage-0 widening via `overflow_next`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fused_with_seed_ext(
+    main_params: &KestrelParams,
+    overflow_next: Option<&KestrelParams>,
+    main_comm: &KestrelCommitment,
+    main_r: &[Q64Ext],
+    main_claim: Q64Ext,
+    aux_items: &[FusedAuxVerifyItem<'_>],
+    proof: &KestrelProof,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        engine::verify_fused_with_seed_ext_inner(
+            main_params,
+            overflow_next,
+            main_comm,
+            main_r,
+            main_claim,
+            aux_items,
+            proof,
+            seed,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,10 +356,10 @@ mod tests {
         let cfg = ProverConfig::default();
 
         let modes = [
-            TailMode::Q64,
+            TailMode::Fanned,
             TailMode::Compact36,
             TailMode::Compact32,
-            TailMode::Ultra,
+            TailMode::Tucked,
         ];
         let mut expected_comm_bytes: Option<Vec<u8>> = None;
         for mode in modes {
@@ -296,5 +408,188 @@ mod tests {
             Q32SisNode::read_from(&mut short_r, 1),
             Err(WireError::UnexpectedEof)
         ));
+    }
+
+    #[test]
+    fn fused_stage0_overflow_roundtrip_and_forgeries() {
+        let seed = [0x77u8; 32];
+        let ext_seed = [0x33u8; 32];
+        let cfg = ProverConfig::default();
+
+        // Main one-hot witness: 2 columns x 1024 cycles x K=16 -> 2^15 scalars -> m_len = 2^18
+        // (padded to exercise Stage-0 overflow when paired with two 2^18 dense aux witnesses).
+        let t_len = 1024usize;
+        let k_len = 16usize;
+        let num_cols = 8usize;
+        let main_m_len = 1usize << 18;
+        let aux_m_len = 1usize << 18;
+
+        let hot_indices: Vec<Vec<u8>> = (0..num_cols)
+            .map(|c| (0..t_len).map(|t| ((c * 5 + t * 3) % k_len) as u8).collect())
+            .collect();
+        let main_witness = SparseOneHotWitness {
+            num_cols,
+            t_len,
+            k_len,
+            hot_indices,
+        };
+        let main_dense = main_witness.to_dense_i64(main_m_len);
+        let aux1_w: Vec<i64> = (0..aux_m_len).map(|i| ((i * 7 + 3) % 19) as i64 - 9).collect();
+        let aux2_w: Vec<i64> = (0..aux_m_len).map(|i| ((i * 11 + 5) % 23) as i64 - 11).collect();
+
+        let r_main: Vec<Q64Ext> = (0..18)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 13) * 1_000_003,
+                c1: (i as u64 + 29) * 999_983,
+            })
+            .collect();
+        let r_aux1: Vec<Q64Ext> = (0..18)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 37) * 777_773,
+                c1: (i as u64 + 41) * 555_557,
+            })
+            .collect();
+        let r_aux2: Vec<Q64Ext> = (0..18)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 53) * 333_331,
+                c1: (i as u64 + 61) * 111_119,
+            })
+            .collect();
+
+        let claim_main = eval_mle_i64_q64_lsb(&main_dense, &r_main);
+        let claim_aux1 = eval_mle_i64_q64_lsb(&aux1_w, &r_aux1);
+        let claim_aux2 = eval_mle_i64_q64_lsb(&aux2_w, &r_aux2);
+
+        for mode in [TailMode::Fanned, TailMode::Tucked] {
+            let main_params = KestrelParams::setup_with_tail_mode(
+                &seed,
+                main_m_len,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                mode,
+            );
+            let aux_params = KestrelParams::setup_with_tail_mode(
+                &seed,
+                aux_m_len,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                mode,
+            );
+            let plan = plan_fused_stage0(&main_params, &[&aux_params, &aux_params])
+                .expect("plan_fused_stage0 must succeed");
+            assert!(
+                plan.joint_out_polys > main_params.stages[0].layout.out_polys,
+                "test must exercise Stage-0 overflow widening (got joint={} vs orig={})",
+                plan.joint_out_polys,
+                main_params.stages[0].layout.out_polys
+            );
+
+            let overflow_next = KestrelParams::setup_with_tail_mode(
+                &seed,
+                plan.joint_out_polys * 128,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                mode,
+            );
+            let eff_params = fused_effective_params(&main_params, &plan, Some(&overflow_next))
+                .expect("fused_effective_params");
+
+            let main_state = commit_one_hot(&main_params, &main_witness, &cfg);
+            let aux1_state = commit(&aux_params, &aux1_w, &cfg);
+            let aux2_state = commit(&aux_params, &aux2_w, &cfg);
+
+            let proof = open_fused_one_hot_with_seed_ext(
+                &main_params,
+                Some(&overflow_next),
+                &main_state,
+                &main_witness,
+                &r_main,
+                claim_main,
+                &[
+                    FusedAuxOpenItem {
+                        params: &aux_params,
+                        state: &aux1_state,
+                        witness: &aux1_w,
+                        r_query: &r_aux1,
+                        claim: claim_aux1,
+                    },
+                    FusedAuxOpenItem {
+                        params: &aux_params,
+                        state: &aux2_state,
+                        witness: &aux2_w,
+                        r_query: &r_aux2,
+                        claim: claim_aux2,
+                    },
+                ],
+                &ext_seed,
+                &cfg,
+            );
+
+            let wire = proof.to_bytes();
+            let decoded =
+                KestrelProof::from_bytes_fused(&wire, &main_params, &plan, Some(&overflow_next))
+                    .unwrap_or_else(|e| panic!("from_bytes_fused failed for {mode:?}: {e:?}"));
+            let _ = &eff_params;
+
+            let aux_v = [
+                FusedAuxVerifyItem {
+                    params: &aux_params,
+                    commitment: &aux1_state.commitment,
+                    r_query: &r_aux1,
+                    claim: claim_aux1,
+                },
+                FusedAuxVerifyItem {
+                    params: &aux_params,
+                    commitment: &aux2_state.commitment,
+                    r_query: &r_aux2,
+                    claim: claim_aux2,
+                },
+            ];
+            verify_fused_with_seed_ext(
+                &main_params,
+                Some(&overflow_next),
+                &main_state.commitment,
+                &r_main,
+                claim_main,
+                &aux_v,
+                &decoded,
+                &ext_seed,
+                &cfg,
+            )
+            .unwrap_or_else(|e| panic!("overflow fused verify failed for {mode:?}: {e:?}"));
+
+            // Forgery 1: tampered main claim
+            assert!(verify_fused_with_seed_ext(
+                &main_params,
+                Some(&overflow_next),
+                &main_state.commitment,
+                &r_main,
+                claim_main.add(Q64Ext::ONE),
+                &aux_v,
+                &decoded,
+                &ext_seed,
+                &cfg,
+            )
+            .is_err());
+
+            // Forgery 2: tampered aux claim
+            let mut bad_aux = aux_v;
+            bad_aux[1].claim = claim_aux2.add(Q64Ext::ONE);
+            assert!(verify_fused_with_seed_ext(
+                &main_params,
+                Some(&overflow_next),
+                &main_state.commitment,
+                &r_main,
+                claim_main,
+                &bad_aux,
+                &decoded,
+                &ext_seed,
+                &cfg,
+            )
+            .is_err());
+        }
     }
 }

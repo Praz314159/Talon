@@ -9,15 +9,25 @@ mod fused;
 mod open;
 mod verify;
 
-pub use commit::{commit_half_inner, commit_inner, commit_one_hot_inner, KestrelHalfState};
+pub use commit::{
+    combine_half_states_inner, commit_half_inner, commit_inner, commit_one_hot_inner,
+    KestrelHalfState,
+};
 pub use fused::{
-    open_fused_one_hot_with_seed_inner, plan_fused_aux_slots, verify_fused_with_seed_inner,
-    FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem,
+    fused_effective_params, open_fused_one_hot_with_seed_ext_inner,
+    open_fused_one_hot_with_seed_inner, plan_fused_aux_slots, plan_fused_stage0,
+    verify_fused_with_seed_ext_inner, verify_fused_with_seed_inner, FusedAuxOpenItem,
+    FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan,
 };
 pub(crate) use open::open_remaining_stages_and_tail;
-pub use open::{open_inner, open_one_hot_with_seed_inner, open_split_inner, open_with_seed_inner};
+pub use open::{
+    open_inner, open_one_hot_with_seed_inner, open_split_inner, open_split_with_seed_inner,
+    open_with_seed_inner,
+};
 pub(crate) use verify::verify_remaining_stages_and_tail;
-pub use verify::{verify_inner, verify_split_inner, verify_with_seed_inner};
+pub use verify::{
+    verify_inner, verify_split_inner, verify_split_with_seed_inner, verify_with_seed_inner,
+};
 
 // =============================================================================
 // 8. Comprehensive Unit & Forgery Tests
@@ -346,8 +356,8 @@ mod tests {
         let mut prng = FastPrng::from_seed(&seed, 777);
 
         // Test BOTH DirectTailTree (aux m_len = 2^14 -> 128p) AND TwoTierStage0 (Jolt 40-col ratio: main 2^24, aux 2^19)
-        // across BOTH TailMode::Q64 and TailMode::Ultra!
-        for &tail_mode in &[TailMode::Q64, TailMode::Ultra] {
+        // across BOTH TailMode::Fanned and TailMode::Tucked!
+        for &tail_mode in &[TailMode::Fanned, TailMode::Tucked] {
             for &(t_len, num_cols, aux_m_len) in &[
                 (1usize << 11, 10usize, 1usize << 14),
                 (1usize << 14, 40usize, 1usize << 19),

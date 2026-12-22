@@ -69,6 +69,18 @@ pub fn open_split_inner(
     r_query: &[Q64Ext],
     claim: Q64Ext,
 ) -> KestrelProof {
+    open_split_with_seed_inner(params, left, right, w, r_query, claim, None)
+}
+
+pub fn open_split_with_seed_inner(
+    params: &KestrelParams,
+    left: &KestrelHalfState,
+    right: &KestrelHalfState,
+    w: &[i64],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
     let mut t_a = Vec::with_capacity(left.stage0_t_hat_a.len() + right.stage0_t_hat_a.len());
     t_a.extend_from_slice(&left.stage0_t_hat_a);
     t_a.extend_from_slice(&right.stage0_t_hat_a);
@@ -89,7 +101,7 @@ pub fn open_split_inner(
         Stage0Source::Dense(w),
         r_query,
         claim,
-        None,
+        extra_seed,
     )
 }
 
@@ -263,7 +275,7 @@ fn open_inner_impl(
             };
             u_next.absorb_into(b"u_next", &mut tr);
 
-            if params.tail_mode == TailMode::Ultra {
+            if params.tail_mode == TailMode::Tucked {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                     &mut tr,
                     b"bin1_2l_pi",
@@ -453,7 +465,7 @@ pub(crate) fn open_remaining_stages_and_tail(
             };
             u_next.absorb_into(b"u_next", &mut tr);
 
-            if params.tail_mode == TailMode::Ultra {
+            if params.tail_mode == TailMode::Tucked {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                     &mut tr,
                     b"bin1_2l_pi",

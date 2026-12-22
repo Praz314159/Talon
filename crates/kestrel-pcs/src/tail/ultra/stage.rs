@@ -1,4 +1,4 @@
-//! Per-stage $\K_0$ ring-CRT sumcheck prover & verifier helpers for `TailMode::Ultra`.
+//! Per-stage $\K_0$ ring-CRT sumcheck prover & verifier helpers for `TailMode::Tucked`.
 
 use super::params::*;
 use super::{ULTRA_BASE_T, ULTRA_ELL_T, ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
@@ -446,6 +446,82 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     }
 
     let eval_range = |p_lo: usize, p_hi: usize| -> Q32Ext8 {
+        #[cfg(target_arch = "x86_64")]
+        if talon_math::arch::avx512::has_avx512_q64() {
+            let mut poly_acc_u64 = [[[0u64; 8]; ULTRA_LIFTS]; R64_D];
+            let mut dot_buf = [[0i64; 4]; 1024];
+            let mut tot_buf = [[0i64; 4]; R64_D];
+            let mut d0 = [0i64; 16];
+            let mut d1 = [0i64; 16];
+            let mut p = p_lo;
+            while p < p_hi {
+                let batch_p = 16usize.min(p_hi - p);
+                let start_sc = p * R64_D;
+                let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
+                if use_nibble {
+                    Bin1Proj256::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                } else {
+                    Bin1Proj256::eval_block_dots_l1_pub(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                }
+                for bp in 0..batch_p {
+                    let q64_h = eq64_hi[p + bp];
+                    let eqp = eq_active[p + bp];
+                    let off = bp * R64_D;
+                    for t in 0..R64_D {
+                        let phi = q64_h.mul(eq64_lo[t]);
+                        let b_dot = dot_buf[off + t];
+                        tot_buf[t] = if limb_bits == 4 {
+                            let l0 = eval_b4_lut(phi.c0, &limb_lut_c0, &carry_out);
+                            let l1 = eval_b4_lut(phi.c1, &limb_lut_c1, &carry_out);
+                            [
+                                b_dot[0] + l0[0] + l1[0],
+                                b_dot[1] + l0[1] + l1[1],
+                                b_dot[2] + l0[2] + l1[2],
+                                b_dot[3] + l0[3] + l1[3],
+                            ]
+                        } else {
+                            decompose_q64_limbs(phi.c0, limb_bits, &mut d0);
+                            decompose_q64_limbs(phi.c1, limb_bits, &mut d1);
+                            let mut acc_l = b_dot;
+                            for a in 0..limbs_per_coord {
+                                let v0 = d0[a];
+                                let v1 = d1[a];
+                                let r0 = rho_t[a];
+                                let r1 = rho_t[limbs_per_coord + a];
+                                acc_l[0] += r0[0] * v0 + r1[0] * v1;
+                                acc_l[1] += r0[1] * v0 + r1[1] * v1;
+                                acc_l[2] += r0[2] * v0 + r1[2] * v1;
+                                acc_l[3] += r0[3] * v0 + r1[3] * v1;
+                            }
+                            acc_l
+                        };
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::avx512_acc_q32_ext8_poly(
+                            &tot_buf,
+                            R64_D,
+                            eqp.c,
+                            &mut poly_acc_u64,
+                        );
+                    }
+                }
+                p += batch_p;
+            }
+            let mut tot = Q32Ext8::ZERO;
+            for t in 0..R64_D {
+                for b in 0..ULTRA_LIFTS {
+                    let src = &poly_acc_u64[t][b];
+                    let elem = Q32Ext8 {
+                        c: std::array::from_fn(|l| {
+                            (src[l] % talon_math::ring::r64_q32::Q32_P64) as u32
+                        }),
+                    };
+                    tot = tot.add(t_tbl[b][t].mul(elem));
+                }
+            }
+            return tot;
+        }
+
         let mut poly_acc = [[[0i128; 8]; ULTRA_LIFTS]; R64_D];
         let mut dot_buf = [[0i64; 4]; 1024];
         let mut d0 = [0i64; 16];
