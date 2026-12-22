@@ -23,6 +23,13 @@ jobs:
         run: cargo check --workspace --all-targets
         env:
           RUSTFLAGS: "-D warnings"
+      - name: Check x86_64 AVX-512 kernels (zero warnings)
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: "-C target-feature=+avx512f,+avx512dq,+avx512ifma,+avx512vl,+avx512bw -D warnings"
       - name: Clippy lints (zero warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Rustdoc check (zero warnings)
@@ -33,6 +40,7 @@ jobs:
         run: cargo test --workspace --release
       - name: Smoke test talon-bench CLI
         run: |
-          cargo run --release -p talon-bench -- --suite all --max-mu 20 --packed
+          cargo run --release -p talon-bench -- --suite rokoko --max-mu 20
           cargo run --release -p talon-bench -- --suite pcs-ab --max-mu 20
-          cargo run --release -p talon-bench -- --suite bin --tail ultra --max-mu 20
+          cargo run --release -p talon-bench -- --suite bin --tail tucked --max-mu 20 --packed
+          cargo run --release -p talon-bench -- --suite peregrine --max-mu 20
