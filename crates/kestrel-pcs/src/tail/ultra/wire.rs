@@ -12,6 +12,7 @@ use talon_math::ring::r64_q36::R64_D;
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
 use crate::error::VerifyError;
+use crate::params::MatrixMode;
 use crate::tail::Q32SisNode;
 
 
@@ -31,6 +32,8 @@ pub struct UltraPreCommit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UltraStageProof {
     pub u_next: Q32SisNode,
+    /// Optional 32-byte SHAKE256 digest binding the `ar` flat leaf chunk nodes on the final stage (`FlatMsIs`).
+    pub u_next_hash: Option<[u8; 32]>,
     pub y_nonce: u16,
     pub y_next: Vec<i64>,
     /// 4 $\K_0$ constant-term lift elements (`7` non-constant coeffs = `28 B` each; constant term from `y_next`!).
@@ -80,7 +83,11 @@ impl UltraTailProof {
             ..Default::default()
         };
         for st in &self.stages {
-            b.stage_nodes_bytes += st.u_next.wire_bytes();
+            b.stage_nodes_bytes += if st.u_next_hash.is_some() {
+                32
+            } else {
+                st.u_next.wire_bytes()
+            };
             b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
             b.stage_lifts_bytes += ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4;
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
@@ -115,7 +122,11 @@ impl UltraTailProof {
         }
         self.limb_sc.write_to(w);
         for st in &self.stages {
-            st.u_next.write_to(w);
+            if let Some(h) = &st.u_next_hash {
+                w.write_bytes(h);
+            } else {
+                st.u_next.write_to(w);
+            }
             w.write_bytes(&st.y_nonce.to_le_bytes());
             w.write_golomb_rice_i64_fixed(&st.y_next);
             for poly in &st.lifts_hi {
@@ -159,12 +170,20 @@ impl UltraTailProof {
 
         let mut stages = Vec::with_capacity(params.stages.len());
         for (idx, st_p) in params.stages.iter().enumerate() {
-            let next_kappa = if idx + 1 < params.stages.len() {
-                params.stages[idx + 1].k2
+            let is_last = idx + 1 == params.stages.len();
+            let (u_next, u_next_hash) = if is_last && params.matrix_mode == MatrixMode::FlatMsIs {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                (Q32SisNode::zero(0), Some(h))
             } else {
-                params.leaf_kappa
+                let next_kappa = if !is_last {
+                    params.stages[idx + 1].k2
+                } else {
+                    params.leaf_kappa
+                };
+                (Q32SisNode::read_from(r, next_kappa)?, None)
             };
-            let u_next = Q32SisNode::read_from(r, next_kappa)?;
             let nb = r.read_bytes(2)?;
             let y_nonce = u16::from_le_bytes([nb[0], nb[1]]);
             let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
@@ -182,6 +201,7 @@ impl UltraTailProof {
             let bridge_sc = SumcheckProofDeg2K0::read_from(r, mu_next)?;
             stages.push(UltraStageProof {
                 u_next,
+                u_next_hash,
                 y_nonce,
                 y_next,
                 lifts_hi,
@@ -189,8 +209,13 @@ impl UltraTailProof {
             });
         }
 
-        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity.saturating_sub(1));
-        for _ in 0..params.leaf_arity.saturating_sub(1) {
+        let n_leaf_nodes = if params.matrix_mode == MatrixMode::FlatMsIs {
+            params.leaf_arity
+        } else {
+            params.leaf_arity.saturating_sub(1)
+        };
+        let mut leaf_chunk_nodes = Vec::with_capacity(n_leaf_nodes);
+        for _ in 0..n_leaf_nodes {
             leaf_chunk_nodes.push(Q32SisNode::read_from(r, params.leaf_kappa)?);
         }
         let mut leaf_chunk_zs = Vec::with_capacity(params.leaf_arity);

@@ -451,6 +451,63 @@ mod tests {
                 ax_ref[i] = ax_ref[i].add(s.mul(ax_x[i]));
             }
             assert_eq!(ax_acc, ax_ref, "q64ext_axpy_slice_avx512 mismatch");
+
+            // 8. q64_flat_stream_comb_avx512 bit-exactness vs scalar (including crafted rejection hit!)
+            let inv_sm64 = |mut z: u64| -> u64 {
+                z ^= z >> 31;
+                z ^= z >> 62;
+                z = z.wrapping_mul(0x319642b2d24d8ec3);
+                z ^= z >> 27;
+                z ^= z >> 54;
+                z = z.wrapping_mul(0x96de1b173f119089);
+                z ^= z >> 30;
+                z ^= z >> 60;
+                z
+            };
+            let eq_stream: Vec<Q64Ext> = (0..64)
+                .map(|j| {
+                    if j == 7 {
+                        Q64Ext::ZERO
+                    } else {
+                        Q64Ext {
+                            c0: prng.next_u64() % Q64_P,
+                            c1: prng.next_u64() % Q64_P,
+                        }
+                    }
+                })
+                .collect();
+            let k1_s = prng.next_u64() | 1;
+            let row_k = 3usize;
+            let j_start = 17usize;
+            let base_idx = ((row_k as u64) << 40) | ((j_start as u64) << 7);
+            // Force lane 0 of j_start to hit `u64::MAX >= Q64_P` so rejection fallback is tested!
+            let k0_reject = inv_sm64(u64::MAX).wrapping_sub(base_idx.wrapping_mul(0x9e3779b97f4a7c15));
+            for &k0_s in &[prng.next_u64(), k0_reject] {
+                let mut got_comb = [Q64Ext::ZERO; R128_D];
+                q64_flat_stream_comb_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_comb);
+                let mut ref_acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
+                for (dj, &ej) in eq_stream.iter().enumerate() {
+                    let j = j_start + dj;
+                    for i in 0..R128_D {
+                        let idx = ((row_k as u64) << 40) | ((j as u64) << 7) | (i as u64);
+                        let mut st = k0_s.wrapping_add(idx.wrapping_mul(0x9e3779b97f4a7c15));
+                        let r = loop {
+                            let mut z = st;
+                            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                            let cand = z ^ (z >> 31);
+                            if cand < Q64_P {
+                                break cand;
+                            }
+                            st = st.wrapping_add(k1_s);
+                        };
+                        ref_acc[i].add_scaled_u64(ej, r);
+                    }
+                }
+                for i in 0..R128_D {
+                    assert_eq!(got_comb[i], ref_acc[i].finalize(), "q64_flat_stream_comb mismatch at {i}");
+                }
+            }
         }
     }
 

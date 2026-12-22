@@ -3,6 +3,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::flat_ajtai::{
+    flat_commit_many_cols_i64, flat_commit_single_i64, flat_eval_transpose_parts,
+    flat_eval_transpose_split_parts, flat_expand_transpose_q64, flat_expand_transpose_split_q64,
+    FlatStreamKey,
+};
 use talon_math::config::par_map_range;
 use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
@@ -149,9 +154,72 @@ pub struct Q64TreeAjtai {
     /// and `m0_ifma_adj[lvl][r * kappa + c][prime]` (populated when AVX-512IFMA is available).
     m0_ifma_fwd: Option<Vec<Vec<[[u64; R128_D]; 3]>>>,
     m0_ifma_adj: Option<Vec<Vec<[[u64; R128_D]; 3]>>>,
+    /// When `Some`, this matrix is a 0-byte seed-streamed flat uniform Module-SIS matrix
+    /// (`depth == 0`, `leaf_polys == n_polys`, all `leaf_a*` and `m0*` vectors empty).
+    flat_stream: Option<FlatStreamKey>,
 }
 
 impl Q64TreeAjtai {
+    /// Zero-byte, zero-setup flat uniform Module-SIS matrix (`MatrixMode::FlatMsIs`).
+    pub fn setup_flat_stream(
+        ntt: Arc<DualNegacyclicNtt128>,
+        seed: &[u8; 32],
+        domain: u64,
+        kappa: usize,
+        n_polys: usize,
+    ) -> Self {
+        assert!(n_polys.is_power_of_two() && n_polys >= 1);
+        Self {
+            kappa,
+            n_polys,
+            depth: 0,
+            leaf_polys: n_polys,
+            ntt,
+            ifma_ntt: shared_ifma_ntt(),
+            leaf_a: Vec::new(),
+            leaf_a_ifma: None,
+            leaf_a_ext: Vec::new(),
+            m0: Vec::new(),
+            m0_ifma_fwd: None,
+            m0_ifma_adj: None,
+            flat_stream: Some(FlatStreamKey::from_seed(seed, domain)),
+        }
+    }
+
+    #[inline]
+    pub fn is_flat_stream(&self) -> bool {
+        self.flat_stream.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn flat_stream_key(&self) -> Option<FlatStreamKey> {
+        self.flat_stream
+    }
+
+    /// L2-hot `rho`-tiled batch commit of `n_cols` columns (fast path for `FlatStream` `a_tree`).
+    pub fn commit_many_cols_i64(&self, w: &[i64], n_cols: usize) -> Vec<Q64SisNode> {
+        if let Some(key) = self.flat_stream {
+            return flat_commit_many_cols_i64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                self.n_polys,
+                w,
+                n_cols,
+            );
+        }
+        let col_scalars = self.n_polys * R128_D;
+        par_map_range(n_cols, |j| {
+            let col = &w[j * col_scalars..(j + 1) * col_scalars];
+            if col.iter().all(|&x| x == 0) {
+                Q64SisNode::zero(self.kappa)
+            } else {
+                self.commit_i64_serial(col)
+            }
+        })
+    }
+
     pub fn setup(
         ntt: Arc<DualNegacyclicNtt128>,
         seed: &[u8; 32],
@@ -305,12 +373,14 @@ impl Q64TreeAjtai {
             m0,
             m0_ifma_fwd,
             m0_ifma_adj,
+            flat_stream: None,
         }
     }
 
     /// Return a sub-tree handle sharing the exact bottom `sub_depth` levels of `self`!
     /// Used in the 1-tier Tree-Ajtai tail where every chunk at level `sub_depth` uses the same sub-matrix.
     pub fn subtree(&self, sub_n_polys: usize) -> Self {
+        assert!(self.flat_stream.is_none(), "subtree() is only valid for TreeVsis");
         assert!(sub_n_polys.is_power_of_two() && sub_n_polys <= self.n_polys && sub_n_polys >= self.leaf_polys);
         let sub_depth = (sub_n_polys / self.leaf_polys).trailing_zeros() as usize;
         Self {
@@ -326,6 +396,7 @@ impl Q64TreeAjtai {
             m0: self.m0[..sub_depth].to_vec(),
             m0_ifma_fwd: self.m0_ifma_fwd.as_ref().map(|v| v[..sub_depth].to_vec()),
             m0_ifma_adj: self.m0_ifma_adj.as_ref().map(|v| v[..sub_depth].to_vec()),
+            flat_stream: None,
         }
     }
 
@@ -700,6 +771,17 @@ impl Q64TreeAjtai {
     /// Serial commit of `n_polys * 128` small `i64` scalars (used inside parallel column loops to avoid thread oversubscription!).
     pub fn commit_i64_serial(&self, w: &[i64]) -> Q64SisNode {
         debug_assert_eq!(w.len(), self.n_polys * R128_D);
+        if let Some(key) = self.flat_stream {
+            return flat_commit_single_i64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                self.n_polys,
+                w,
+                false,
+            );
+        }
         let leaf_len = self.leaf_polys * R128_D;
         let n_leaves = self.n_polys / self.leaf_polys;
         let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
@@ -750,6 +832,17 @@ impl Q64TreeAjtai {
     /// Commit a full vector of `n_polys * 128` small `i64` scalars (parallelized across leaves).
     pub fn commit_i64(&self, w: &[i64]) -> Q64SisNode {
         debug_assert_eq!(w.len(), self.n_polys * R128_D);
+        if let Some(key) = self.flat_stream {
+            return flat_commit_single_i64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                self.n_polys,
+                w,
+                true,
+            );
+        }
         let leaf_len = self.leaf_polys * R128_D;
         let n_leaves = self.n_polys / self.leaf_polys;
         let mut level: Vec<Q64SisNode> = if n_leaves >= 8 {
@@ -778,6 +871,20 @@ impl Q64TreeAjtai {
     /// Commit half a tree (`n_polys / 2` polynomials = left or right child of the root),
     /// skipping all-zero leaves for zero-cost padding!
     pub fn commit_half_i64(&self, w_half: &[i64]) -> Q64SisNode {
+        if let Some(key) = self.flat_stream {
+            assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+            let half_polys = self.n_polys / 2;
+            debug_assert_eq!(w_half.len(), half_polys * R128_D);
+            return flat_commit_single_i64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                half_polys,
+                w_half,
+                true,
+            );
+        }
         assert!(self.depth >= 1, "split-root requires depth >= 1");
         let half_polys = self.n_polys / 2;
         debug_assert_eq!(w_half.len(), half_polys * R128_D);
@@ -1006,6 +1113,16 @@ impl Q64TreeAjtai {
     /// Expand the full transpose vector `A^T alpha in F_{q^2}^{n_polys * 128}` (prover-side for Bridge sumcheck).
     /// Satisfies `<A^T alpha, w> == <alpha, A w>` for every `w in Z^{n_polys * 128}`!
     pub fn expand_transpose_q64(&self, alpha_flat: &[Q64Ext]) -> Vec<Q64Ext> {
+        if let Some(key) = self.flat_stream {
+            return flat_expand_transpose_q64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                self.n_polys,
+                alpha_flat,
+            );
+        }
         let kappa = self.kappa;
         debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
         let mut cur: Vec<Vec<[Q64Ext; R128_D]>> = vec![{
@@ -1070,6 +1187,18 @@ impl Q64TreeAjtai {
         alpha_left: &[Q64Ext],
         alpha_right: &[Q64Ext],
     ) -> Vec<Q64Ext> {
+        if let Some(key) = self.flat_stream {
+            assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+            return flat_expand_transpose_split_q64(
+                key,
+                &self.ntt,
+                &self.ifma_ntt,
+                self.kappa,
+                self.n_polys / 2,
+                alpha_left,
+                alpha_right,
+            );
+        }
         assert!(self.depth >= 1, "split-root requires depth >= 1");
         let kappa = self.kappa;
         debug_assert_eq!(alpha_left.len(), kappa * R128_D);
@@ -1342,8 +1471,13 @@ impl Q64TreeAjtai {
         acc.finalize()
     }
 
-    /// **Lemma 2.5 Logarithmic Verifier MLE:** Evaluate `(A^T alpha)~(r)` in $O(\log N)$ ring ops!
+    /// Verifier MLE `(A^T alpha)~(r)` (zero-NTT flat contraction in `FlatMsIs`, Lemma 2.5 $O(\log N)$ in `TreeVsis`).
     pub fn eval_transpose_at_q64(&self, alpha_flat: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
+        if let Some(key) = self.flat_stream {
+            let (aks, cur, eq_coeff) =
+                flat_eval_transpose_parts(key, self.kappa, self.n_polys, alpha_flat, r);
+            return self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff);
+        }
         let kappa = self.kappa;
         let log_lp = self.leaf_polys.trailing_zeros() as usize;
         debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
@@ -1410,13 +1544,25 @@ impl Q64TreeAjtai {
         self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
     }
 
-    /// Split-root $O(\log N)$ verifier MLE for `[B_left^T alpha_left, B_right^T alpha_right]`!
+    /// Split-root verifier MLE for `[B_left^T alpha_left, B_right^T alpha_right]`!
     pub fn eval_transpose_split_at_q64(
         &self,
         alpha_left: &[Q64Ext],
         alpha_right: &[Q64Ext],
         r: &[Q64Ext],
     ) -> Q64Ext {
+        if let Some(key) = self.flat_stream {
+            assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+            let (aks, cur, eq_coeff) = flat_eval_transpose_split_parts(
+                key,
+                self.kappa,
+                self.n_polys,
+                alpha_left,
+                alpha_right,
+                r,
+            );
+            return self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff);
+        }
         assert!(self.depth >= 1, "split-root requires depth >= 1");
         let kappa = self.kappa;
         let log_lp = self.leaf_polys.trailing_zeros() as usize;

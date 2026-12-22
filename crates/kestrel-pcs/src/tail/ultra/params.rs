@@ -14,7 +14,7 @@ use talon_math::ring::r64_q36::{
     Challenge64, CHALLENGE64_OP_BOUND_F64, R64_D,
 };
 
-use crate::params::KestrelProfile;
+use crate::params::{KestrelProfile, MatrixMode};
 use crate::tail::core_svp_bits_generic;
 
 
@@ -93,6 +93,7 @@ pub struct UltraStageParams {
 
 #[derive(Clone)]
 pub struct UltraTailParams {
+    pub matrix_mode: MatrixMode,
     pub ntt: Arc<PartialNtt64Q32>,
     pub n_scalars: usize,
     pub in_polys_r64: usize,
@@ -130,6 +131,17 @@ impl UltraTailParams {
         profile: KestrelProfile,
         init_rms: f64,
     ) -> Self {
+        Self::setup_with_matrix_mode(seed, n_scalars, profile, init_rms, MatrixMode::FlatMsIs)
+    }
+
+    pub fn setup_with_matrix_mode(
+        seed: &[u8; 32],
+        n_scalars: usize,
+        profile: KestrelProfile,
+        init_rms: f64,
+        matrix_mode: MatrixMode,
+    ) -> Self {
+        let flat = matrix_mode == MatrixMode::FlatMsIs;
         assert!(n_scalars.is_power_of_two() && n_scalars >= 4096);
         let ntt = Arc::new(PartialNtt64Q32::new());
         let in_polys_r64 = n_scalars / R64_D;
@@ -335,19 +347,21 @@ impl UltraTailParams {
             let beta_next =
                 (((ps.active_next * R64_D) as f64).sqrt() * ps.rms_next * 1.15).ceil() as u128;
 
-            let a_mat = Q32TruncatedTreeAjtai::setup(
+            let a_mat = Q32TruncatedTreeAjtai::setup_with_flat(
                 Arc::clone(&ntt),
                 seed,
                 0xC28A_0000 + (idx as u64) * 2,
                 ps.k1,
                 ps.n_i,
+                flat,
             );
-            let b_mat = Q32TruncatedTreeAjtai::setup(
+            let b_mat = Q32TruncatedTreeAjtai::setup_with_flat(
                 Arc::clone(&ntt),
                 seed,
                 0xC28A_0000 + (idx as u64) * 2 + 1,
                 k2,
                 t_polys,
+                flat,
             );
 
             stages.push(UltraStageParams {
@@ -375,11 +389,27 @@ impl UltraTailParams {
             });
         }
 
-        let leaf_a = Q32TruncatedTreeAjtai::setup(Arc::clone(&ntt), seed, 0xC28F_0000, leaf_kappa, leaf_polys);
-        let leaf_root =
-            Q32ArityRoot::setup(Arc::clone(&ntt), seed, 0xC28F_0001, leaf_kappa, leaf_arity);
+        let leaf_a = Q32TruncatedTreeAjtai::setup_with_flat(
+            Arc::clone(&ntt),
+            seed,
+            0xC28F_0000,
+            leaf_kappa,
+            leaf_polys,
+            flat,
+        );
+        let leaf_root = if flat {
+            Q32ArityRoot {
+                ntt: Arc::clone(&ntt),
+                kappa: leaf_kappa,
+                arity: leaf_arity,
+                m_ntt: Vec::new(),
+            }
+        } else {
+            Q32ArityRoot::setup(Arc::clone(&ntt), seed, 0xC28F_0001, leaf_kappa, leaf_arity)
+        };
 
         Self {
+            matrix_mode,
             ntt,
             n_scalars,
             in_polys_r64,

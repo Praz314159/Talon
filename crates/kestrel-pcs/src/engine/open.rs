@@ -15,11 +15,13 @@ use talon_math::transcript::Transcript;
 
 use crate::bridge::{
     absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
-    build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot, decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, SparseOneHotWitness,
+    build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
+    decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
+    SparseOneHotWitness,
 };
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
-    KestrelTailKnReset, KestrelTailRoundProof, TailMode,
+    KestrelTailKnReset, KestrelTailRoundProof, MatrixMode, TailMode,
 };
 use crate::tail::compact32::{
     precommit_compact32_tail, prove_compact32_tail, Compact32PreCommit,
@@ -201,6 +203,7 @@ fn open_inner_impl(
     let mut stage0_ct_pre: Option<(CompactPreCommit, Kn32x32)> = None;
     let mut stage0_ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)> = None;
     let mut stage0_ul_pre: Option<(UltraPreCommit, Bin1Proj256)> = None;
+    let mut stage0_tail_nodes: Option<Vec<Q64SisNode>> = None;
 
     if let Some(st0) = params.stages.first() {
         let lay = &st0.layout;
@@ -239,7 +242,7 @@ fn open_inner_impl(
             && (params.compact_tail.is_some()
                 || params.compact32_tail.is_some()
                 || params.ultra_tail.is_some());
-        let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
+        let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
             if let Some(ct_p) = &params.compact_tail {
                 stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
             } else if let Some(ct32_p) = &params.compact32_tail {
@@ -266,14 +269,28 @@ fn open_inner_impl(
                 &alpha_z,
                 gamma,
             );
-            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
+            (Q64SisNode::zero(0), None, Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
         } else {
-            let (u_next, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
-                commit_2tier_stage(&params.stages[1], &w_next)
+            let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b) = if params.stages.len() > 1 {
+                let (u, ta, tb) = commit_2tier_stage(&params.stages[1], &w_next);
+                u.absorb_into(b"u_next", &mut tr);
+                (u, None, ta, tb)
+            } else if params.matrix_mode == MatrixMode::FlatMsIs && !params.tail.arities.is_empty() {
+                let k0 = params.tail.arities[0];
+                let mat0 = &params.tail.flat_round_mats[0];
+                let chunk_sc = mat0.n_polys * R128_D;
+                let nodes: Vec<Q64SisNode> = (0..k0)
+                    .map(|j| mat0.commit_i64(&w_next[j * chunk_sc..(j + 1) * chunk_sc]))
+                    .collect();
+                let h = hash_q64_nodes(b"flat_tail_u", &nodes);
+                tr.absorb_bytes(b"u_next_hash", &h);
+                stage0_tail_nodes = Some(nodes);
+                (Q64SisNode::zero(0), Some(h), Vec::new(), Vec::new())
             } else {
-                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+                let u = params.tail.tree.commit_i64(&w_next);
+                u.absorb_into(b"u_next", &mut tr);
+                (u, None, Vec::new(), Vec::new())
             };
-            u_next.absorb_into(b"u_next", &mut tr);
 
             if params.tail_mode == TailMode::Tucked {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
@@ -310,7 +327,7 @@ fn open_inner_impl(
                     &eta_next,
                     gamma,
                 );
-                (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
+                (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
             } else {
                 let kn_next = KnProjection::sample_with_threshold(
                     &mut tr,
@@ -345,7 +362,7 @@ fn open_inner_impl(
                     &eta_next,
                     gamma,
                 );
-                (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
+                (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
             }
         };
         let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
@@ -358,6 +375,7 @@ fn open_inner_impl(
 
         stage_proofs.push(KestrelStageProof {
             u_next,
+            u_next_hash,
             y_next,
             y_nonce,
             bridge_sc,
@@ -385,6 +403,7 @@ fn open_inner_impl(
         stage0_ct_pre,
         stage0_ct32_pre,
         stage0_ul_pre,
+        stage0_tail_nodes,
         tr,
     )
 }
@@ -404,6 +423,7 @@ pub(crate) fn open_remaining_stages_and_tail(
     mut ct_pre: Option<(CompactPreCommit, Kn32x32)>,
     mut ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)>,
     mut ul_pre: Option<(UltraPreCommit, Bin1Proj256)>,
+    mut pending_tail_nodes: Option<Vec<Q64SisNode>>,
     mut tr: Transcript,
 ) -> KestrelProof {
     for (offset, st) in params.stages.iter().skip(start_stage).enumerate() {
@@ -434,7 +454,7 @@ pub(crate) fn open_remaining_stages_and_tail(
             && (params.compact_tail.is_some()
                 || params.compact32_tail.is_some()
                 || params.ultra_tail.is_some());
-        let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
+        let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, y_nonce, l_vec) = if is_compact_last {
             if let Some(ct_p) = &params.compact_tail {
                 ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
             } else if let Some(ct32_p) = &params.compact32_tail {
@@ -456,14 +476,28 @@ pub(crate) fn open_remaining_stages_and_tail(
                 &alpha_z,
                 gamma,
             );
-            (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
+            (Q64SisNode::zero(0), None, Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
         } else {
-            let (u_next, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
-                commit_2tier_stage(&params.stages[st_idx + 1], &w_next)
+            let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b) = if st_idx + 1 < params.stages.len() {
+                let (u, ta, tb) = commit_2tier_stage(&params.stages[st_idx + 1], &w_next);
+                u.absorb_into(b"u_next", &mut tr);
+                (u, None, ta, tb)
+            } else if params.matrix_mode == MatrixMode::FlatMsIs && !params.tail.arities.is_empty() {
+                let k0 = params.tail.arities[0];
+                let mat0 = &params.tail.flat_round_mats[0];
+                let chunk_sc = mat0.n_polys * R128_D;
+                let nodes: Vec<Q64SisNode> = (0..k0)
+                    .map(|j| mat0.commit_i64(&w_next[j * chunk_sc..(j + 1) * chunk_sc]))
+                    .collect();
+                let h = hash_q64_nodes(b"flat_tail_u", &nodes);
+                tr.absorb_bytes(b"u_next_hash", &h);
+                pending_tail_nodes = Some(nodes);
+                (Q64SisNode::zero(0), Some(h), Vec::new(), Vec::new())
             } else {
-                (params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+                let u = params.tail.tree.commit_i64(&w_next);
+                u.absorb_into(b"u_next", &mut tr);
+                (u, None, Vec::new(), Vec::new())
             };
-            u_next.absorb_into(b"u_next", &mut tr);
 
             if params.tail_mode == TailMode::Tucked {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
@@ -495,7 +529,7 @@ pub(crate) fn open_remaining_stages_and_tail(
                     &eta_next,
                     gamma,
                 );
-                (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
+                (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
             } else {
                 let kn_next = KnProjection::sample_with_threshold(
                     &mut tr,
@@ -525,7 +559,7 @@ pub(crate) fn open_remaining_stages_and_tail(
                     &eta_next,
                     gamma,
                 );
-                (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
+                (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
             }
         };
         let (bridge_sc, r_next) = prove_deg2_q64_small(&w_next, l_vec, &mut tr, b"bridge_sc");
@@ -538,6 +572,7 @@ pub(crate) fn open_remaining_stages_and_tail(
 
         stage_proofs.push(KestrelStageProof {
             u_next,
+            u_next_hash,
             y_next,
             y_nonce,
             bridge_sc,
@@ -553,6 +588,8 @@ pub(crate) fn open_remaining_stages_and_tail(
             stage1_y,
             stage1_sc,
             stages: stage_proofs,
+            flat_init_hash: None,
+            flat_init_sc: None,
             tail_rounds: Vec::new(),
             leaf: Vec::new(),
             compact_tail: Some(ct_proof),
@@ -570,6 +607,8 @@ pub(crate) fn open_remaining_stages_and_tail(
             stage1_y,
             stage1_sc,
             stages: stage_proofs,
+            flat_init_hash: None,
+            flat_init_sc: None,
             tail_rounds: Vec::new(),
             leaf: Vec::new(),
             compact_tail: None,
@@ -587,6 +626,8 @@ pub(crate) fn open_remaining_stages_and_tail(
             stage1_y,
             stage1_sc,
             stages: stage_proofs,
+            flat_init_hash: None,
+            flat_init_sc: None,
             tail_rounds: Vec::new(),
             leaf: Vec::new(),
             compact_tail: None,
@@ -595,21 +636,62 @@ pub(crate) fn open_remaining_stages_and_tail(
         };
     }
 
-    // 1-tier Tree-Ajtai KN-reset Tail (`cur_w -> leaf`)
+    // 1-tier KN-reset Tail (`cur_w -> leaf`)
     let mut tail_w: Vec<i64> = cur_w;
     let mut cur_polys = params.tail.tree.n_polys;
+    let kappa = params.profile.kappa();
+
+    // When `stages.is_empty()` in `FlatMsIs` with non-empty tail rounds (`M <= 2^{17}`),
+    // bind `comm.root = tail.tree * w` to Round 0's `k_0` flat chunks via one linking sumcheck.
+    let (flat_init_hash, flat_init_sc) = if params.matrix_mode == MatrixMode::FlatMsIs
+        && stage_proofs.is_empty()
+        && !params.tail.arities.is_empty()
+    {
+        let k0 = params.tail.arities[0];
+        let mat0 = &params.tail.flat_round_mats[0];
+        let chunk_sc = mat0.n_polys * R128_D;
+        let nodes: Vec<Q64SisNode> = (0..k0)
+            .map(|j| mat0.commit_i64(&tail_w[j * chunk_sc..(j + 1) * chunk_sc]))
+            .collect();
+        let h0 = hash_q64_nodes(b"flat_tail_u", &nodes);
+        tr.absorb_bytes(b"flat_init_hash", &h0);
+        let alpha_u = challenge_q64_ext_vec(&mut tr, b"flat_init_alpha", kappa * R128_D);
+        let gamma_0 = challenge_q64_ext(&mut tr, b"flat_init_gamma");
+        let mut b_vec = params.tail.tree.expand_transpose_q64(&alpha_u);
+        let eq_cur = build_eq_table_q64_lsb(&cur_r);
+        for i in 0..b_vec.len() {
+            b_vec[i] = b_vec[i].add(gamma_0.mul(eq_cur[i]));
+        }
+        let (sc0, r_new) = prove_deg2_q64_small(&tail_w, b_vec, &mut tr, b"flat_init_sc");
+        cur_r = r_new;
+        cur_claim = sc0.final_a;
+        pending_tail_nodes = Some(nodes);
+        (Some(h0), Some(sc0))
+    } else {
+        (None, None)
+    };
+
     let mut tail_rounds = Vec::with_capacity(params.tail.arities.len());
 
     for (rd_idx, &k) in params.tail.arities.iter().enumerate() {
         let log_k = k.trailing_zeros() as usize;
         let sub_polys = cur_polys / k;
-        let sub_tree = params.tail.tree.subtree(sub_polys);
         let chunk_scalars = sub_polys * R128_D;
 
-        // 1. Commit to first `k - 1` chunks (verifier derives chunk `k - 1` from `u_cur`!)
-        let chunk_nodes: Vec<Q64SisNode> = (0..(k - 1))
-            .map(|j| sub_tree.commit_i64(&tail_w[j * chunk_scalars..(j + 1) * chunk_scalars]))
-            .collect();
+        // 1. Chunk commitments: all `k` flat nodes (`FlatMsIs`) or `k - 1` subtree nodes (`TreeVsis`)
+        let chunk_nodes: Vec<Q64SisNode> = if params.matrix_mode == MatrixMode::FlatMsIs {
+            pending_tail_nodes.take().unwrap_or_else(|| {
+                let mat = &params.tail.flat_round_mats[rd_idx];
+                (0..k)
+                    .map(|j| mat.commit_i64(&tail_w[j * chunk_scalars..(j + 1) * chunk_scalars]))
+                    .collect()
+            })
+        } else {
+            let sub_tree = params.tail.tree.subtree(sub_polys);
+            (0..(k - 1))
+                .map(|j| sub_tree.commit_i64(&tail_w[j * chunk_scalars..(j + 1) * chunk_scalars]))
+                .collect()
+        };
         for u in &chunk_nodes {
             u.absorb_into(b"tail_u", &mut tr);
         }
@@ -638,14 +720,36 @@ pub(crate) fn open_remaining_stages_and_tail(
         // 4. If NOT final round, run Tail KN-reset + tiny linking sumcheck to refresh pure MLE `(cur_r, cur_claim)`!
         let is_last = rd_idx + 1 == params.tail.arities.len();
         let kn_reset = if !is_last {
+            let next_hash = if params.matrix_mode == MatrixMode::FlatMsIs {
+                let k_next = params.tail.arities[rd_idx + 1];
+                let mat_next = &params.tail.flat_round_mats[rd_idx + 1];
+                let next_chunk_sc = mat_next.n_polys * R128_D;
+                let nodes: Vec<Q64SisNode> = (0..k_next)
+                    .map(|j| {
+                        mat_next.commit_i64(&next_w[j * next_chunk_sc..(j + 1) * next_chunk_sc])
+                    })
+                    .collect();
+                let h = hash_q64_nodes(b"flat_tail_u", &nodes);
+                tr.absorb_bytes(b"tail_next_hash", &h);
+                pending_tail_nodes = Some(nodes);
+                Some(h)
+            } else {
+                None
+            };
+
             let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
             let y_t = kn_t.apply_i64(&next_w);
             absorb_kn_y(b"tail_kn_y", &y_t, &mut tr);
             let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
             let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
+            let alpha_u = if params.matrix_mode == MatrixMode::FlatMsIs {
+                Some(challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", kappa * R128_D))
+            } else {
+                None
+            };
             let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
 
-            // Linear vector `eq(r_poly_rest) (x) alpha_z + gamma_t * Pi_t^T eta_t`
+            // Linear vector `eq(r_poly_rest) (x) alpha_z + gamma_t * Pi_t^T eta_t [+ gamma_t^2 * A_rd^T alpha_u]`
             let eq_rest = build_eq_table_q64_lsb(r_poly_rest);
             let mut b_vec = vec![Q64Ext::ZERO; chunk_scalars];
             par_for_chunks_mut(&mut b_vec, R128_D, |rho, row| {
@@ -655,10 +759,21 @@ pub(crate) fn open_remaining_stages_and_tail(
                 }
             });
             kn_t.add_scaled_transpose_into(&mut b_vec, &eta_t, gamma_t);
+            if let Some(au) = &alpha_u {
+                let g2 = gamma_t.mul(gamma_t);
+                let at_au = params.tail.flat_round_mats[rd_idx].expand_transpose_q64(au);
+                for i in 0..chunk_scalars {
+                    b_vec[i] = b_vec[i].add(g2.mul(at_au[i]));
+                }
+            }
             let (sc_t, r_new) = prove_deg2_q64_small(&next_w, b_vec, &mut tr, b"tail_sc");
             cur_r = r_new;
             cur_claim = sc_t.final_a;
-            Some(KestrelTailKnReset { y: y_t, sc: sc_t })
+            Some(KestrelTailKnReset {
+                next_hash,
+                y: y_t,
+                sc: sc_t,
+            })
         } else {
             // Keep `cur_r` truncated to `(r_coeff, r_poly_rest)` for leaf check!
             cur_r.truncate(R128_LOG_D + log_sub);
@@ -679,6 +794,8 @@ pub(crate) fn open_remaining_stages_and_tail(
         stage1_y,
         stage1_sc,
         stages: stage_proofs,
+        flat_init_hash,
+        flat_init_sc,
         tail_rounds,
         leaf: tail_w,
         compact_tail: None,

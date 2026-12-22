@@ -216,10 +216,28 @@ pub struct KestrelStageParams {
     pub b_tree_b: Option<Q64TreeAjtai>,
 }
 
-/// Parameters for the 1-tier Tree-Ajtai KN-reset tail (`W_tail -> leaf`).
+/// Commitment matrix structure for $\Kestrel$ Ajtai layers.
+///
+/// - [`MatrixMode::FlatMsIs`] (default): flat uniform unstructured Ajtai matrices across every
+///   outer $q_{64}$ stage (0-byte seed-streamed `FlatStreamKey`), `Fanned` tail, and `Tucked`
+///   $q_{32}$ tail (with SHAKE256 ROM digests binding multi-chunk leaf nodes). Soundness reduces
+///   strictly to **standard unstructured $\MSIS$** + ROM (SHAKE256).
+/// - [`MatrixMode::TreeVsis`]: optional ablation using linear binary Tree-Ajtai
+///   ($\bm h_{\mathrm{parent}} = \bm M_\ell \bm h_L + \bm h_R \bmod q$), reducing outer-matrix
+///   verifier work to $O(\log N)$ under the structured Matrix-vSIS (Tree-$\MSIS$) assumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MatrixMode {
+    #[default]
+    FlatMsIs,
+    TreeVsis,
+}
+
+/// Parameters for the 1-tier KN-reset tail (`W_tail -> leaf`).
 #[derive(Clone)]
 pub struct KestrelTailParams {
     pub tree: Q64TreeAjtai,
+    /// Per-round flat uniform Ajtai matrices (`FlatMsIs` only, length `arities.len()`).
+    pub flat_round_mats: Vec<Q64TreeAjtai>,
     /// Folding arities per round (each `4` or `2`), reducing `tree.n_polys -> leaf_polys`.
     pub arities: Vec<usize>,
     pub leaf_polys: usize,
@@ -258,6 +276,7 @@ pub enum TailMode {
 pub struct KestrelParams {
     pub profile: KestrelProfile,
     pub tail_mode: TailMode,
+    pub matrix_mode: MatrixMode,
     pub kn2_threshold: usize,
     pub m_len: usize,
     pub mu: usize,
@@ -341,7 +360,8 @@ impl KestrelParams {
     }
 
     /// Setup multi-stage KN-reset $\Kestrel$ for witness length `m_len` (power of 2, `>= 2^12`)
-    /// with an explicit [`TailMode`].
+    /// with an explicit [`TailMode`] under the default standard unstructured $\MSIS$
+    /// ([`MatrixMode::FlatMsIs`]).
     pub fn setup_with_tail_mode(
         seed: &[u8; 32],
         m_len: usize,
@@ -349,6 +369,27 @@ impl KestrelParams {
         stage1_ell_w: usize,
         stage1_kn_beta: Option<u128>,
         requested_tail_mode: TailMode,
+    ) -> Self {
+        Self::setup_with_tail_and_matrix_mode(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            requested_tail_mode,
+            MatrixMode::FlatMsIs,
+        )
+    }
+
+    /// Setup multi-stage KN-reset $\Kestrel$ with explicit [`TailMode`] and [`MatrixMode`].
+    pub fn setup_with_tail_and_matrix_mode(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+        requested_tail_mode: TailMode,
+        matrix_mode: MatrixMode,
     ) -> Self {
         assert!(m_len.is_power_of_two() && m_len >= 4096);
         let mu = m_len.trailing_zeros() as usize;
@@ -414,39 +455,70 @@ impl KestrelParams {
             if layout.out_polys >= cur_polys {
                 break;
             }
-            let a_max_leaf = if st_idx == 0 && stage1_ell_w == 1 {
-                512usize.min(layout.r_i)
-            } else {
-                128usize.min(layout.r_i)
+            let (a_tree, b_tree, b_tree_b) = match matrix_mode {
+                MatrixMode::FlatMsIs => {
+                    let a_tree = Q64TreeAjtai::setup_flat_stream(
+                        Arc::clone(&ntt),
+                        seed,
+                        0xA100_0000 + (st_idx as u64) * 3,
+                        stage_kappa,
+                        layout.r_i,
+                    );
+                    let b_tree = Q64TreeAjtai::setup_flat_stream(
+                        Arc::clone(&ntt),
+                        seed,
+                        0xA100_0000 + (st_idx as u64) * 3 + 1,
+                        stage_kappa,
+                        layout.t_block.size,
+                    );
+                    let b_tree_b = layout.tb_block.map(|tb| {
+                        Q64TreeAjtai::setup_flat_stream(
+                            Arc::clone(&ntt),
+                            seed,
+                            0xA100_0000 + (st_idx as u64) * 3 + 2,
+                            stage_kappa,
+                            tb.size,
+                        )
+                    });
+                    (a_tree, b_tree, b_tree_b)
+                }
+                MatrixMode::TreeVsis => {
+                    let a_max_leaf = if st_idx == 0 && stage1_ell_w == 1 {
+                        512usize.min(layout.r_i)
+                    } else {
+                        128usize.min(layout.r_i)
+                    };
+                    let b_max_leaf = 128usize.min((layout.t_block.size / 2).max(1));
+                    let a_tree = Q64TreeAjtai::setup_with_leaf_polys(
+                        Arc::clone(&ntt),
+                        seed,
+                        0xA100_0000 + (st_idx as u64) * 3,
+                        stage_kappa,
+                        layout.r_i,
+                        a_max_leaf,
+                    );
+                    let b_tree = Q64TreeAjtai::setup_with_leaf_polys(
+                        Arc::clone(&ntt),
+                        seed,
+                        0xA100_0000 + (st_idx as u64) * 3 + 1,
+                        stage_kappa,
+                        layout.t_block.size,
+                        b_max_leaf,
+                    );
+                    let b_tree_b = layout.tb_block.map(|tb| {
+                        let bb_max_leaf = 128usize.min((tb.size / 2).max(1));
+                        Q64TreeAjtai::setup_with_leaf_polys(
+                            Arc::clone(&ntt),
+                            seed,
+                            0xA100_0000 + (st_idx as u64) * 3 + 2,
+                            stage_kappa,
+                            tb.size,
+                            bb_max_leaf,
+                        )
+                    });
+                    (a_tree, b_tree, b_tree_b)
+                }
             };
-            let b_max_leaf = 128usize.min((layout.t_block.size / 2).max(1));
-            let a_tree = Q64TreeAjtai::setup_with_leaf_polys(
-                Arc::clone(&ntt),
-                seed,
-                0xA100_0000 + (st_idx as u64) * 3,
-                stage_kappa,
-                layout.r_i,
-                a_max_leaf,
-            );
-            let b_tree = Q64TreeAjtai::setup_with_leaf_polys(
-                Arc::clone(&ntt),
-                seed,
-                0xA100_0000 + (st_idx as u64) * 3 + 1,
-                stage_kappa,
-                layout.t_block.size,
-                b_max_leaf,
-            );
-            let b_tree_b = layout.tb_block.map(|tb| {
-                let bb_max_leaf = 128usize.min((tb.size / 2).max(1));
-                Q64TreeAjtai::setup_with_leaf_polys(
-                    Arc::clone(&ntt),
-                    seed,
-                    0xA100_0000 + (st_idx as u64) * 3 + 2,
-                    stage_kappa,
-                    tb.size,
-                    bb_max_leaf,
-                )
-            });
             cur_polys = layout.out_polys;
             stages.push(KestrelStageParams {
                 layout,
@@ -461,15 +533,20 @@ impl KestrelParams {
         // `cur_polys = 512 <= 1024`, so going straight to the 1-tier Tree-Ajtai tail works cleanly too!
         // For `m_len >= 2^{18}` (2048p+), `stages` has >= 1 stage (`2^{24}` has 3 stages, `2^{26}` has 4 stages!).
 
-        // Build 1-tier Tree-Ajtai tail reducing `cur_polys` -> `<= KR_TAIL_TARGET_LEAF_POLYS` via 4-way / 2-way folds.
-        let tail_tree = Q64TreeAjtai::setup_with_leaf_polys(
-            Arc::clone(&ntt),
-            seed,
-            0x7A11_0000,
-            kappa,
-            cur_polys,
-            KR_TAIL_TARGET_LEAF_POLYS.min(cur_polys),
-        );
+        // Build 1-tier KN-reset tail reducing `cur_polys` -> `<= KR_TAIL_TARGET_LEAF_POLYS` via 4-way / 2-way folds.
+        let tail_tree = match matrix_mode {
+            MatrixMode::FlatMsIs => {
+                Q64TreeAjtai::setup_flat_stream(Arc::clone(&ntt), seed, 0x7A11_0000, kappa, cur_polys)
+            }
+            MatrixMode::TreeVsis => Q64TreeAjtai::setup_with_leaf_polys(
+                Arc::clone(&ntt),
+                seed,
+                0x7A11_0000,
+                kappa,
+                cur_polys,
+                KR_TAIL_TARGET_LEAF_POLYS.min(cur_polys),
+            ),
+        };
         let mut arities = Vec::new();
         let mut rem = cur_polys;
         while rem > KR_TAIL_TARGET_LEAF_POLYS {
@@ -483,6 +560,23 @@ impl KestrelParams {
                 break;
             }
         }
+        let flat_round_mats = if matrix_mode == MatrixMode::FlatMsIs {
+            let mut mats = Vec::with_capacity(arities.len());
+            let mut sub_n = cur_polys;
+            for (rd_idx, &k) in arities.iter().enumerate() {
+                sub_n /= k;
+                mats.push(Q64TreeAjtai::setup_flat_stream(
+                    Arc::clone(&ntt),
+                    seed,
+                    0x7A11_1000 + (rd_idx as u64),
+                    kappa,
+                    sub_n,
+                ));
+            }
+            mats
+        } else {
+            Vec::new()
+        };
         // Compute tight, honest, high-probability (>> 1 - 2^{-128}) norm bounds for each tail round!
         // Starting vector has balanced base-2^8 digits (`|x| <= 128`, RMS <= 74.0; or stage1 input if 0 stages).
         let init_rms = if stages.is_empty() && stage1_ell_w >= 3 {
@@ -535,11 +629,12 @@ impl KestrelParams {
             None
         };
         let ultra_tail = if tail_mode == TailMode::Tucked {
-            Some(UltraTailParams::setup(
+            Some(UltraTailParams::setup_with_matrix_mode(
                 seed,
                 cur_polys * R128_D,
                 profile,
                 init_rms,
+                matrix_mode,
             ))
         } else {
             None
@@ -547,6 +642,7 @@ impl KestrelParams {
 
         let tail = KestrelTailParams {
             tree: tail_tree,
+            flat_round_mats,
             arities,
             leaf_polys: cur_n,
             round_betas,
@@ -557,6 +653,7 @@ impl KestrelParams {
         Self {
             profile,
             tail_mode,
+            matrix_mode,
             kn2_threshold,
             m_len,
             mu,
@@ -721,8 +818,10 @@ pub struct KestrelCommitState {
 /// Proof data for one 2-tier Kestrel folding + KN-reset stage.
 #[derive(Clone, Debug)]
 pub struct KestrelStageProof {
-    /// Commitment `u_{i+1}` to `W_{i+1}` (`node_bytes`).
+    /// Commitment `u_{i+1}` to `W_{i+1}` (`node_bytes`; empty when replaced by `u_next_hash` or compact tail).
     pub u_next: Q64SisNode,
+    /// Optional 32-byte SHAKE256 digest binding the `k_0` flat tail chunks on the last stage in `FlatMsIs` `Fanned`.
+    pub u_next_hash: Option<[u8; 32]>,
     /// Exact projection `y_{i+1} = Pi_{i+1} W_{i+1}` (`1024` for KN, `256` for `Bin1Proj2Level` in `Ultra`).
     pub y_next: Vec<i64>,
     /// Resampling nonce for outer 2-level $\mathrm{Bin}_1^{(2)}$ projection (`0` for non-`Ultra` modes).
@@ -751,6 +850,8 @@ pub struct KestrelTailRoundProof {
 
 #[derive(Clone, Debug)]
 pub struct KestrelTailKnReset {
+    /// Optional 32-byte SHAKE256 digest binding next round's `k_{t+1}` flat chunk commitments (`FlatMsIs` only).
+    pub next_hash: Option<[u8; 32]>,
     pub y: Vec<i64>,
     pub sc: SumcheckProofDeg2Q64,
 }
@@ -764,7 +865,11 @@ pub struct KestrelProof {
     pub stage1_sc: Option<SumcheckProofDeg2Q64>,
     /// Proofs for each 2-tier Kestrel stage.
     pub stages: Vec<KestrelStageProof>,
-    /// Proofs for each 4-way / 2-way fold round in the 1-tier Tree-Ajtai tail (`TailMode::Fanned`).
+    /// Optional initial flat tail chunk hash (`FlatMsIs` + `stages.is_empty()` + `!arities.is_empty()`).
+    pub flat_init_hash: Option<[u8; 32]>,
+    /// Optional initial flat tail linking sumcheck (`FlatMsIs` + `stages.is_empty()` + `!arities.is_empty()`).
+    pub flat_init_sc: Option<SumcheckProofDeg2Q64>,
+    /// Proofs for each 4-way / 2-way fold round in the 1-tier tail (`TailMode::Fanned`).
     pub tail_rounds: Vec<KestrelTailRoundProof>,
     /// Final leaf vector `W_leaf` (`TailMode::Fanned`).
     pub leaf: Vec<i64>,
@@ -872,9 +977,19 @@ impl KestrelProof {
         }
         for (st_p, st_proof) in params.stages.iter().zip(self.stages.iter()) {
             let cfac = KnProjection::completeness_factor(st_p.layout.active_polys * R128_D);
-            b.stage_nodes_bytes += st_proof.u_next.wire_bytes();
+            b.stage_nodes_bytes += if st_proof.u_next_hash.is_some() {
+                32
+            } else {
+                st_proof.u_next.wire_bytes()
+            };
             b.stage_kn_bytes += kn_y_wire_bytes(cfac * st_p.layout.beta_next);
             b.stage_sc_bytes += st_proof.bridge_sc.wire_bytes();
+        }
+        if self.flat_init_hash.is_some() {
+            b.tail_nodes_bytes += 32;
+        }
+        if let Some(sc0) = &self.flat_init_sc {
+            b.tail_sc_bytes += sc0.wire_bytes();
         }
         for (idx, trd) in self.tail_rounds.iter().enumerate() {
             for u in &trd.chunk_nodes {
@@ -882,6 +997,9 @@ impl KestrelProof {
             }
             b.tail_z_bytes += trd.chunk_zs.len() * R128_D * Q64Ext::WIRE_BYTES;
             if let Some(kn) = &trd.kn_reset {
+                if kn.next_hash.is_some() {
+                    b.tail_nodes_bytes += 32;
+                }
                 b.tail_kn_bytes += kn_y_wire_bytes(11 * params.tail.round_betas[idx]);
                 b.tail_sc_bytes += kn.sc.wire_bytes();
             }

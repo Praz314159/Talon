@@ -10,7 +10,7 @@ use talon_math::ring::r64_q32::{
 use talon_math::ring::r64_q36::{
     R64_D, R64_SLOTS,
 };
-use talon_math::transcript::FastPrng;
+use talon_math::transcript::{FastPrng, Shake256};
 
 use crate::tail::Q32SisNode;
 
@@ -45,6 +45,26 @@ pub struct Q32TruncatedTreeAjtai {
     pub m0_k0: Vec<Vec<[Q32Ext8; R64_SLOTS]>>,
 }
 
+/// Domain-separated SHAKE256 digest binding a sequence of `Q32SisNode` leaf chunk commitments (ROM).
+pub fn hash_q32_nodes(label: &[u8], nodes: &[Q32SisNode]) -> [u8; 32] {
+    let mut sh = Shake256::new();
+    sh.absorb(b"KESTREL_Q32_NODES_V1:");
+    sh.absorb(&(label.len() as u64).to_le_bytes());
+    sh.absorb(label);
+    sh.absorb(&(nodes.len() as u64).to_le_bytes());
+    for node in nodes {
+        sh.absorb(&(node.kappa() as u64).to_le_bytes());
+        for poly in &node.polys {
+            for &c in poly {
+                sh.absorb(&c.to_le_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    sh.squeeze(&mut out);
+    out
+}
+
 impl Q32TruncatedTreeAjtai {
     pub fn setup(
         ntt: Arc<PartialNtt64Q32>,
@@ -53,8 +73,21 @@ impl Q32TruncatedTreeAjtai {
         kappa: usize,
         n_polys: usize,
     ) -> Self {
+        Self::setup_with_flat(ntt, seed, domain_id, kappa, n_polys, false)
+    }
+
+    /// Setup arbitrary-width `Q32TruncatedTreeAjtai`; when `flat == true` (`MatrixMode::FlatMsIs`),
+    /// constructs a single unstructured flat uniform Ajtai matrix (`depth == 0`, `leaf_polys == n_polys`).
+    pub fn setup_with_flat(
+        ntt: Arc<PartialNtt64Q32>,
+        seed: &[u8; 32],
+        domain_id: u64,
+        kappa: usize,
+        n_polys: usize,
+        flat: bool,
+    ) -> Self {
         assert!(n_polys >= 1 && kappa >= 1);
-        let leaf_polys = 64usize.min(n_polys);
+        let leaf_polys = if flat { n_polys } else { 64usize.min(n_polys) };
         let n_leaves = n_polys.div_ceil(leaf_polys);
         let depth = n_leaves.next_power_of_two().trailing_zeros() as usize;
 

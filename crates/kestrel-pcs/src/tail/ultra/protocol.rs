@@ -2,8 +2,11 @@
 
 use super::params::*;
 use super::stage::*;
+use super::tree::hash_q32_nodes;
 use super::wire::*;
 use super::{ULTRA_BASE_T, ULTRA_ELL_T, ULTRA_LIFTS};
+
+use crate::params::MatrixMode;
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join};
 use talon_math::field::q64::Q64Ext;
@@ -166,6 +169,7 @@ pub fn prove_ultra_tail(
     let mut cur_w = w0.to_vec();
     let mut cur_t_hat = pre.stage0_t_hat;
     let mut stage_proofs = Vec::with_capacity(params.stages.len());
+    let mut cached_leaf_nodes: Option<Vec<Q32SisNode>> = None;
 
     for (idx, st) in params.stages.iter().enumerate() {
         let log_n = st.in_n_stride.trailing_zeros() as usize;
@@ -191,10 +195,12 @@ pub fn prove_ultra_tail(
             }
         }
 
-        let (u_next, next_t_hat) = if idx + 1 < params.stages.len() {
-            commit_ultra_stage_t(&params.stages[idx + 1], &s_next)
+        let (u_next, u_next_hash, next_t_hat) = if idx + 1 < params.stages.len() {
+            let (u, t_hat) = commit_ultra_stage_t(&params.stages[idx + 1], &s_next);
+            u.absorb_into(b"u32_un", tr);
+            (u, None, t_hat)
         } else {
-            // Commit to `leaf_arity` rows of `leaf_polys` each via `leaf_a` and combine into `leaf_root`!
+            // Commit to `leaf_arity` rows of `leaf_polys` each via flat `leaf_a`.
             let row_sc = params.leaf_polys * R64_D;
             let row_nodes: Vec<Q32SisNode> = (0..params.leaf_arity)
                 .map(|j| {
@@ -207,9 +213,18 @@ pub fn prove_ultra_tail(
                     }
                 })
                 .collect();
-            (params.leaf_root.combine(&row_nodes), Vec::new())
+            if params.matrix_mode == MatrixMode::FlatMsIs {
+                let h = hash_q32_nodes(b"u32_leaf_root", &row_nodes);
+                tr.absorb_bytes(b"u32_un_hash", &h);
+                cached_leaf_nodes = Some(row_nodes);
+                (Q32SisNode::zero(0), Some(h), Vec::new())
+            } else {
+                let u = params.leaf_root.combine(&row_nodes);
+                u.absorb_into(b"u32_un", tr);
+                cached_leaf_nodes = Some(row_nodes);
+                (u, None, Vec::new())
+            }
         };
-        u_next.absorb_into(b"u32_un", tr);
 
         let bin1_len = st.active_next * R64_D;
         let (bin1_next, y_next) =
@@ -258,6 +273,7 @@ pub fn prove_ultra_tail(
         cur_t_hat = next_t_hat;
         stage_proofs.push(UltraStageProof {
             u_next,
+            u_next_hash,
             y_nonce: bin1_next.nonce,
             y_next,
             lifts_hi,
@@ -269,17 +285,12 @@ pub fn prove_ultra_tail(
     let ar = params.leaf_arity;
     let lp = params.leaf_polys;
     let row_sc = lp * R64_D;
-    let leaf_chunk_nodes: Vec<Q32SisNode> = (0..ar.saturating_sub(1))
-        .map(|j| {
-            let lo = j * row_sc;
-            let hi = (lo + row_sc).min(cur_w.len());
-            if lo >= cur_w.len() {
-                Q32SisNode::zero(params.leaf_kappa)
-            } else {
-                params.leaf_a.commit_i64(&cur_w[lo..hi])
-            }
-        })
-        .collect();
+    let all_leaf_nodes = cached_leaf_nodes.expect("ultra stages non-empty");
+    let leaf_chunk_nodes: Vec<Q32SisNode> = if params.matrix_mode == MatrixMode::FlatMsIs {
+        all_leaf_nodes
+    } else {
+        all_leaf_nodes.into_iter().take(ar.saturating_sub(1)).collect()
+    };
     for u in &leaf_chunk_nodes {
         u.absorb_into(b"u32_lu", tr);
     }
@@ -337,7 +348,12 @@ pub fn verify_ultra_tail(
     if proof.stages.len() != params.stages.len() {
         return Err(VerifyError::CommitmentMismatch("ultra: stage count mismatch"));
     }
-    if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
+    let expected_leaf_nodes = if params.matrix_mode == MatrixMode::FlatMsIs {
+        params.leaf_arity
+    } else {
+        params.leaf_arity.saturating_sub(1)
+    };
+    if proof.leaf_chunk_nodes.len() != expected_leaf_nodes
         || proof.leaf_chunk_zs.len() != params.leaf_arity
     {
         return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk count mismatch"));
@@ -414,20 +430,34 @@ pub fn verify_ultra_tail(
 
     // 2. Verify Ultra 8-Slot Ring-CRT Stages
     let mut cur_u = proof.u_init.clone();
+    let mut leaf_root_hash: Option<[u8; 32]> = None;
     for (idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
-        let next_kappa = if idx + 1 < params.stages.len() {
-            params.stages[idx + 1].k2
+        let is_last_stage = idx + 1 == params.stages.len();
+        let is_flat_leaf = is_last_stage && params.matrix_mode == MatrixMode::FlatMsIs;
+        if is_flat_leaf {
+            if st_proof.u_next_hash.is_none() || st_proof.u_next.kappa() != 0 {
+                return Err(VerifyError::CommitmentMismatch("ultra: missing flat leaf hash"));
+            }
         } else {
-            params.leaf_kappa
-        };
-        if st_proof.u_next.kappa() != next_kappa {
-            return Err(VerifyError::CommitmentMismatch("ultra: u_next rank mismatch"));
+            let next_kappa = if !is_last_stage {
+                params.stages[idx + 1].k2
+            } else {
+                params.leaf_kappa
+            };
+            if st_proof.u_next_hash.is_some() || st_proof.u_next.kappa() != next_kappa {
+                return Err(VerifyError::CommitmentMismatch("ultra: u_next rank mismatch"));
+            }
         }
         if st_proof.y_next.len() != BIN1_OUT {
             return Err(VerifyError::CommitmentMismatch("ultra: y_next length mismatch"));
         }
         let cs = Challenge64::sample_vec(tr, b"u32_fc", st.r_i.saturating_sub(1));
-        st_proof.u_next.absorb_into(b"u32_un", tr);
+        if let Some(h) = st_proof.u_next_hash {
+            tr.absorb_bytes(b"u32_un_hash", &h);
+            leaf_root_hash = Some(h);
+        } else {
+            st_proof.u_next.absorb_into(b"u32_un", tr);
+        }
 
         let bin1_len = st.active_next * R64_D;
         let seed_n = tr.challenge_seed(b"u32_bn");
@@ -509,12 +539,24 @@ pub fn verify_ultra_tail(
         }
         u.absorb_into(b"u32_lu", tr);
     }
-    let mut all_nodes = proof.leaf_chunk_nodes.clone();
-    if ar == 1 {
-        all_nodes.push(cur_u.clone());
+    let all_nodes = if params.matrix_mode == MatrixMode::FlatMsIs {
+        let exp_hash =
+            leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("ultra: missing leaf hash"))?;
+        if hash_q32_nodes(b"u32_leaf_root", &proof.leaf_chunk_nodes) != exp_hash {
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: leaf chunk hash mismatch",
+            ));
+        }
+        proof.leaf_chunk_nodes.clone()
     } else {
-        all_nodes.push(params.leaf_root.recover_last(&cur_u, &proof.leaf_chunk_nodes));
-    }
+        let mut v = proof.leaf_chunk_nodes.clone();
+        if ar == 1 {
+            v.push(cur_u.clone());
+        } else {
+            v.push(params.leaf_root.recover_last(&cur_u, &proof.leaf_chunk_nodes));
+        }
+        v
+    };
 
     absorb_r64_polys(b"u32_lz", &proof.leaf_chunk_zs, tr);
 

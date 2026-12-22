@@ -86,6 +86,132 @@ mod tests {
     }
 
     #[test]
+    fn test_q64_flat_stream_adjoint_mle_split_and_batch() {
+        let ntt = Arc::new(DualNegacyclicNtt128::new());
+        let seed = [0x44u8; 32];
+        let flat = Q64TreeAjtai::setup_flat_stream(ntt, &seed, 77, 5, 128);
+        let mut prng = FastPrng::from_seed(&seed, 101);
+        let w: Vec<i64> = (0..128 * R128_D)
+            .map(|_| (prng.next_u64() % 60_001) as i64 - 30_000)
+            .collect();
+        let mut tr = Transcript::new(b"test_flat_stream");
+        let alpha = challenge_q64_ext_vec(&mut tr, b"alpha", 5 * R128_D);
+        let alpha_r = challenge_q64_ext_vec(&mut tr, b"alpha_r", 5 * R128_D);
+        let r = challenge_q64_ext_vec(&mut tr, b"r", (128 * R128_D).trailing_zeros() as usize);
+
+        // 1. Thread-count invariance (serial vs parallel commit)
+        let u_ser = flat.commit_i64_serial(&w);
+        let u_par = flat.commit_i64(&w);
+        assert_eq!(u_ser, u_par, "FlatStream serial vs parallel commit mismatch");
+
+        // 2. Adjoint identity `<alpha, A w> == <A^T alpha, w>`
+        let lhs = u_par.dot_q64_ext(&alpha);
+        let at_alpha = flat.expand_transpose_q64(&alpha);
+        let mut rhs = Q64ExtAcc::ZERO;
+        for i in 0..w.len() {
+            rhs.add_scaled_i64(at_alpha[i], w[i]);
+        }
+        assert_eq!(lhs, rhs.finalize(), "FlatStream adjoint identity failed");
+
+        // 3. Zero-NTT verifier MLE `(A^T alpha)~(r)` == direct MLE
+        let eq = build_eq_table_q64_lsb(&r);
+        let mut direct = Q64ExtAcc::ZERO;
+        for i in 0..at_alpha.len() {
+            direct.add_mul(at_alpha[i], eq[i]);
+        }
+        let fast = flat.eval_transpose_at_q64(&alpha, &r);
+        assert_eq!(fast, direct.finalize(), "FlatStream verifier MLE mismatch");
+
+        // 4. Split-root adjoint & verifier MLE
+        let half = w.len() / 2;
+        let u_l = flat.commit_half_i64(&w[..half]);
+        let u_r = flat.commit_half_i64(&w[half..]);
+        let lhs_split = u_l.dot_q64_ext(&alpha).add(u_r.dot_q64_ext(&alpha_r));
+        let bt_split = flat.expand_transpose_split_q64(&alpha, &alpha_r);
+        let mut rhs_split = Q64ExtAcc::ZERO;
+        for i in 0..w.len() {
+            rhs_split.add_scaled_i64(bt_split[i], w[i]);
+        }
+        assert_eq!(lhs_split, rhs_split.finalize(), "FlatStream split adjoint failed");
+        let mut direct_split = Q64ExtAcc::ZERO;
+        for i in 0..bt_split.len() {
+            direct_split.add_mul(bt_split[i], eq[i]);
+        }
+        let fast_split = flat.eval_transpose_split_at_q64(&alpha, &alpha_r, &r);
+        assert_eq!(fast_split, direct_split.finalize(), "FlatStream split verifier MLE mismatch");
+
+        // 5. `rho`-tiled `commit_many_cols_i64` == column-by-column `commit_i64_serial`
+        let n_cols = 8usize;
+        let mut cols_w = vec![0i64; n_cols * w.len()];
+        for c in 0..n_cols {
+            if c == 3 {
+                continue; // keep an all-zero column to test zero-skipping
+            }
+            for x in &mut cols_w[c * w.len()..(c + 1) * w.len()] {
+                *x = (prng.next_u64() as i32) as i64; // full 32-bit signed!
+            }
+        }
+        let batch_nodes = flat.commit_many_cols_i64(&cols_w, n_cols);
+        for c in 0..n_cols {
+            let exp = flat.commit_i64_serial(&cols_w[c * w.len()..(c + 1) * w.len()]);
+            assert_eq!(batch_nodes[c], exp, "FlatStream commit_many_cols mismatch at col {c}");
+        }
+    }
+
+    #[test]
+    fn test_flat_msis_and_tree_vsis_both_modes_e2e_and_tamper() {
+        let seed = [0x9Bu8; 32];
+        let m_len = 1usize << 18;
+        let mut prng = FastPrng::from_seed(&seed, 515);
+        let w: Vec<i64> = (0..m_len)
+            .map(|_| ((prng.next_u64() % 257) as i64) - 128)
+            .collect();
+        let mut tr = Transcript::new(b"test_matrix_modes");
+        let r_q = challenge_q64_ext_vec(&mut tr, b"rq", 18);
+        let claim = eval_mle_i64_q64_lsb(&w, &r_q);
+
+        for &matrix_mode in &[MatrixMode::FlatMsIs, MatrixMode::TreeVsis] {
+            for &tail_mode in &[TailMode::Fanned, TailMode::Tucked] {
+                let params = KestrelParams::setup_with_tail_and_matrix_mode(
+                    &seed,
+                    m_len,
+                    KestrelProfile::Profile160,
+                    2,
+                    None,
+                    tail_mode,
+                    matrix_mode,
+                );
+                let st = commit_inner(&params, &w);
+                let proof = open_inner(&params, &st, &w, &r_q, claim);
+                let bytes = proof.to_bytes();
+                let dec = KestrelProof::from_bytes(&bytes, &params)
+                    .unwrap_or_else(|e| panic!("wire decode failed ({matrix_mode:?}, {tail_mode:?}): {e:?}"));
+                verify_inner(&params, &st.commitment, &r_q, claim, &dec)
+                    .unwrap_or_else(|e| panic!("verify failed ({matrix_mode:?}, {tail_mode:?}): {e:?}"));
+
+                // Tamper hash / chunk nodes in FlatMsIs
+                if matrix_mode == MatrixMode::FlatMsIs {
+                    if tail_mode == TailMode::Fanned {
+                        let mut bad = dec.clone();
+                        bad.stages.last_mut().unwrap().u_next_hash.as_mut().unwrap()[0] ^= 1;
+                        assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad).is_err());
+
+                        let mut bad2 = dec.clone();
+                        bad2.tail_rounds[0].chunk_nodes[0].polys[0][0] =
+                            q_add(bad2.tail_rounds[0].chunk_nodes[0].polys[0][0], 1);
+                        assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad2).is_err());
+                    } else {
+                        let mut bad = dec.clone();
+                        let ul = bad.ultra_tail.as_mut().unwrap();
+                        ul.stages.last_mut().unwrap().u_next_hash.as_mut().unwrap()[0] ^= 1;
+                        assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad).is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_kn32x32_adjoint_and_mle() {
         let mut tr = Transcript::new(b"test_kn");
         let n = 10_000usize;

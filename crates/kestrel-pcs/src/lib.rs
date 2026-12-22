@@ -14,6 +14,7 @@
 pub(crate) mod bridge;
 mod engine;
 pub mod error;
+pub(crate) mod flat_ajtai;
 pub(crate) mod gadget;
 pub(crate) mod params;
 pub(crate) mod tail;
@@ -34,7 +35,8 @@ pub use gadget::{
 pub use params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,
     KestrelStageLayout, KestrelStageParams, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, TailMode,
+    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, MatrixMode, PolyBlock,
+    TailMode,
 };
 pub use tail::{
     Compact32TailParams, Compact32TailProof, Compact32WireBreakdown, CompactTailParams,

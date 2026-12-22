@@ -3,12 +3,12 @@
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range};
 use talon_math::field::goldilocks::{gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc, GOLDILOCKS_P};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, eval_eq_q64_lsb, Challenge128, DualNegacyclicNtt128,
-    Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
+    build_eq_table_q64_lsb, eval_eq_q64_lsb, q_add, q_reduce128, Challenge128,
+    DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
 };
 use talon_math::projections::bin1::Bin1Proj2Level;
 use talon_math::projections::kane_nelson::KnProjection;
-use talon_math::transcript::Transcript;
+use talon_math::transcript::{Shake256, Transcript};
 
 use crate::gadget::{
     build_doubled_q64ext, decompose_i64_b8, eval_eq_bits_q64, eval_gadget_weight_q64,
@@ -85,50 +85,138 @@ pub(crate) fn commit_2tier_stage_one_hot(
         .div_euclid(col_scalars)
         .min(lay.m_i);
 
-    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(active_m, |j| {
-        let start_idx = j * col_scalars;
-        let mut ops: Vec<(u16, u8)> = Vec::with_capacity((leaf_len >> log_k).max(1));
-        let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
-
-        for li in 0..n_leaves {
-            let leaf_start = start_idx + li * leaf_len;
-            let leaf_end = leaf_start + leaf_len;
-            if (leaf_start >> log_poly) >= witness.num_cols {
-                level.push(Q64SisNode::zero(kappa));
-                continue;
-            }
-            ops.clear();
-            let cyc_start = leaf_start >> log_k;
-            let cyc_end = (leaf_end - 1) >> log_k;
-            for cyc_abs in cyc_start..=cyc_end {
-                let c = cyc_abs >> log_t;
-                if c >= witness.num_cols {
-                    break;
+    let col_nodes: Vec<Q64SisNode> = if let Some(key) = st.a_tree.flat_stream_key() {
+        // L2-hot `rho`-tiled zero-NTT sparse one-hot commit for 0-byte `FlatStream` `a_tree`
+        const ONE_HOT_TILE: usize = 64;
+        let tile_polys = ONE_HOT_TILE.min(lay.r_i);
+        let tile_len = tile_polys * R128_D;
+        let n_tiles = lay.r_i / tile_polys;
+        let mut nodes = vec![Q64SisNode::zero(kappa); active_m];
+        for ti in 0..n_tiles {
+            let rho_base = ti * tile_polys;
+            let a_tile_ext: Vec<[u64; 2 * R128_D]> = par_map_range(kappa * tile_polys, |idx| {
+                let k = idx / tile_polys;
+                let dj = idx % tile_polys;
+                key.gen_poly_ext(k, rho_base + dj)
+            });
+            let tile_ref = &a_tile_ext;
+            let tile_contribs: Vec<Q64SisNode> = par_map_range(active_m, |j| {
+                let leaf_start = j * col_scalars + rho_base * R128_D;
+                let leaf_end = leaf_start + tile_len;
+                if (leaf_start >> log_poly) >= witness.num_cols {
+                    return Q64SisNode::zero(kappa);
                 }
-                let t = cyc_abs & t_mask;
-                let hk = witness.hot_indices[c][t];
-                if hk != u8::MAX {
-                    let pos_abs = (cyc_abs << log_k) | (hk as usize);
-                    if pos_abs >= leaf_start && pos_abs < leaf_end {
-                        let local = pos_abs - leaf_start;
-                        let poly_idx = (local >> R128_LOG_D) as u16;
-                        let pos = local & (R128_D - 1);
-                        ops.push((poly_idx, (R128_D - pos) as u8));
+                let mut ops: Vec<(u16, u8)> = Vec::with_capacity((tile_len >> log_k).max(1));
+                let cyc_start = leaf_start >> log_k;
+                let cyc_end = (leaf_end - 1) >> log_k;
+                for cyc_abs in cyc_start..=cyc_end {
+                    let c = cyc_abs >> log_t;
+                    if c >= witness.num_cols {
+                        break;
+                    }
+                    let t = cyc_abs & t_mask;
+                    let hk = witness.hot_indices[c][t];
+                    if hk != u8::MAX {
+                        let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                        if pos_abs >= leaf_start && pos_abs < leaf_end {
+                            let local = pos_abs - leaf_start;
+                            let poly_idx = (local >> R128_LOG_D) as u16;
+                            let pos = local & (R128_D - 1);
+                            ops.push((poly_idx, (R128_D - pos) as u8));
+                        }
+                    }
+                }
+                if ops.is_empty() {
+                    return Q64SisNode::zero(kappa);
+                }
+                let mut out = Q64SisNode::zero(kappa);
+                #[cfg(target_arch = "x86_64")]
+                if talon_math::arch::avx512::has_avx512_q64() {
+                    for k in 0..kappa {
+                        let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
+                        unsafe {
+                            talon_math::arch::avx512::x86::q64_sparse_leaf_acc_avx512(
+                                row_table,
+                                &ops,
+                                &mut out.polys[k],
+                            );
+                        }
+                    }
+                    return out;
+                }
+                for k in 0..kappa {
+                    let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
+                    let mut acc = [0u128; R128_D];
+                    for &(poly_idx, off) in &ops {
+                        let src = &row_table[poly_idx as usize][off as usize..off as usize + R128_D];
+                        for i in 0..R128_D {
+                            acc[i] += src[i] as u128;
+                        }
+                    }
+                    for i in 0..R128_D {
+                        out.polys[k][i] = q_reduce128(acc[i]);
+                    }
+                }
+                out
+            });
+            for (j, contrib) in tile_contribs.into_iter().enumerate() {
+                for k in 0..kappa {
+                    for i in 0..R128_D {
+                        nodes[j].polys[k][i] = q_add(nodes[j].polys[k][i], contrib.polys[k][i]);
                     }
                 }
             }
-            level.push(st.a_tree.commit_leaf_one_hot_ops(&ops));
         }
-        for lvl in 0..st.a_tree.depth {
-            let half = level.len() / 2;
-            let mut next = Vec::with_capacity(half);
-            for i in 0..half {
-                next.push(st.a_tree.combine_nodes(lvl, &level[2 * i], &level[2 * i + 1]));
-            }
-            level = next;
-        }
-        let node = level.into_iter().next().unwrap();
+        nodes
+    } else {
+        par_map_range(active_m, |j| {
+            let start_idx = j * col_scalars;
+            let mut ops: Vec<(u16, u8)> = Vec::with_capacity((leaf_len >> log_k).max(1));
+            let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
 
+            for li in 0..n_leaves {
+                let leaf_start = start_idx + li * leaf_len;
+                let leaf_end = leaf_start + leaf_len;
+                if (leaf_start >> log_poly) >= witness.num_cols {
+                    level.push(Q64SisNode::zero(kappa));
+                    continue;
+                }
+                ops.clear();
+                let cyc_start = leaf_start >> log_k;
+                let cyc_end = (leaf_end - 1) >> log_k;
+                for cyc_abs in cyc_start..=cyc_end {
+                    let c = cyc_abs >> log_t;
+                    if c >= witness.num_cols {
+                        break;
+                    }
+                    let t = cyc_abs & t_mask;
+                    let hk = witness.hot_indices[c][t];
+                    if hk != u8::MAX {
+                        let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                        if pos_abs >= leaf_start && pos_abs < leaf_end {
+                            let local = pos_abs - leaf_start;
+                            let poly_idx = (local >> R128_LOG_D) as u16;
+                            let pos = local & (R128_D - 1);
+                            ops.push((poly_idx, (R128_D - pos) as u8));
+                        }
+                    }
+                }
+                level.push(st.a_tree.commit_leaf_one_hot_ops(&ops));
+            }
+            for lvl in 0..st.a_tree.depth {
+                let half = level.len() / 2;
+                let mut next = Vec::with_capacity(half);
+                for i in 0..half {
+                    next.push(st.a_tree.combine_nodes(lvl, &level[2 * i], &level[2 * i + 1]));
+                }
+                level = next;
+            }
+            level.into_iter().next().unwrap()
+        })
+    };
+
+    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(active_m, |j| {
+        let node = &col_nodes[j];
         let mut da = vec![0i64; col_ta_scalars];
         for k in 0..lay.kappa_a {
             for coeff in 0..R128_D {
@@ -342,17 +430,16 @@ pub(crate) fn fold_and_decompose_w_one_hot(
 /// returning `(u_i, T_hat_a, T_hat_b)` where `u_i = B_a(T_hat_a) + B_b(T_hat_b) (mod q)`.
 pub(crate) fn commit_2tier_stage(st: &KestrelStageParams, w: &[i64]) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
-    let col_scalars = lay.r_i * R128_D;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     debug_assert_eq!(w.len(), lay.in_polys * R128_D);
 
+    let col_nodes = st.a_tree.commit_many_cols_i64(w, lay.m_i);
     let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(lay.m_i, |j| {
-        let col = &w[j * col_scalars..(j + 1) * col_scalars];
-        if col.iter().all(|&x| x == 0) {
+        let node = &col_nodes[j];
+        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
             return (vec![0i64; col_ta_scalars], vec![0i64; col_tb_scalars]);
         }
-        let node = st.a_tree.commit_i64_serial(col);
         let mut da = vec![0i64; col_ta_scalars];
         for k in 0..lay.kappa_a {
             for coeff in 0..R128_D {
@@ -399,12 +486,12 @@ pub(crate) fn commit_2tier_stage_half(st: &KestrelStageParams, w_half: &[i64]) -
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     debug_assert_eq!(w_half.len(), half_m * col_scalars);
 
+    let col_nodes = st.a_tree.commit_many_cols_i64(w_half, half_m);
     let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(half_m, |j| {
-        let col = &w_half[j * col_scalars..(j + 1) * col_scalars];
-        if col.iter().all(|&x| x == 0) {
+        let node = &col_nodes[j];
+        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
             return (vec![0i64; col_ta_scalars], vec![0i64; col_tb_scalars]);
         }
-        let node = st.a_tree.commit_i64_serial(col);
         let mut da = vec![0i64; col_ta_scalars];
         for k in 0..lay.kappa_a {
             for coeff in 0..R128_D {
@@ -1275,6 +1362,26 @@ pub(crate) fn fold_tail_zs(zs: &[[Q64Ext; R128_D]], cs: &[Challenge128]) -> [Q64
             out[i] = out[i].add(prod[i]);
         }
     }
+    out
+}
+
+/// Domain-separated SHAKE256 digest binding a sequence of `Q64SisNode` chunk commitments (ROM).
+pub(crate) fn hash_q64_nodes(label: &[u8], nodes: &[Q64SisNode]) -> [u8; 32] {
+    let mut sh = Shake256::new();
+    sh.absorb(b"KESTREL_Q64_NODES_V1:");
+    sh.absorb(&(label.len() as u64).to_le_bytes());
+    sh.absorb(label);
+    sh.absorb(&(nodes.len() as u64).to_le_bytes());
+    for node in nodes {
+        sh.absorb(&(node.kappa() as u64).to_le_bytes());
+        for poly in &node.polys {
+            for &c in poly {
+                sh.absorb(&c.to_le_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    sh.squeeze(&mut out);
     out
 }
 

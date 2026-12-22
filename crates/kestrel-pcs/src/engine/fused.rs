@@ -17,13 +17,14 @@ use talon_math::transcript::Transcript;
 use crate::bridge::{
     build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
     decompose_zs, eval_bridge_linear_at_core, fold_and_decompose_w, fold_and_decompose_w_one_hot,
-    SparseOneHotWitness,
+    hash_q64_nodes, SparseOneHotWitness,
 };
 use crate::engine::{open_remaining_stages_and_tail, verify_remaining_stages_and_tail};
 use crate::error::VerifyError;
 use crate::gadget::eval_eq_bits_q64;
 use crate::params::{
-    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, TailMode,
+    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
+    MatrixMode, TailMode,
 };
 use crate::tail::compact32::{
     precommit_compact32_tail, verify_precommit_compact32_tail, Compact32PreCommit,
@@ -89,7 +90,10 @@ pub fn plan_fused_stage0(
 
     let mut specs = Vec::with_capacity(aux_params.len());
     for (idx, &ap) in aux_params.iter().enumerate() {
-        if ap.profile != main_params.profile || ap.stage1_kn_beta.is_some() {
+        if ap.profile != main_params.profile
+            || ap.matrix_mode != main_params.matrix_mode
+            || ap.stage1_kn_beta.is_some()
+        {
             return None;
         }
         let (size_polys, is_two_tier) = if let Some(st_a) = ap.stages.first() {
@@ -172,6 +176,7 @@ pub fn fused_effective_params<'a>(
     if next.m_len != plan.joint_out_polys * R128_D
         || next.profile != main_params.profile
         || next.tail_mode != main_params.tail_mode
+        || next.matrix_mode != main_params.matrix_mode
         || next.stage1_kn_beta.is_some()
     {
         return None;
@@ -187,6 +192,7 @@ pub fn fused_effective_params<'a>(
     Some(Cow::Owned(KestrelParams {
         profile: main_params.profile,
         tail_mode: main_params.tail_mode,
+        matrix_mode: main_params.matrix_mode,
         kn2_threshold: main_params.kn2_threshold,
         m_len: main_params.m_len,
         mu: main_params.mu,
@@ -257,6 +263,7 @@ fn resolve_fused_continuation<'a>(
     if next.m_len != plan.joint_out_polys * R128_D
         || next.profile != main_params.profile
         || next.tail_mode != main_params.tail_mode
+        || next.matrix_mode != main_params.matrix_mode
         || next.stage1_kn_beta.is_some()
     {
         return None;
@@ -391,8 +398,9 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     let mut stage0_ct_pre: Option<(CompactPreCommit, Kn32x32)> = None;
     let mut stage0_ct32_pre: Option<(Compact32PreCommit, Bin1Proj256)> = None;
     let mut stage0_ul_pre: Option<(UltraPreCommit, Bin1Proj256)> = None;
+    let mut stage0_tail_nodes: Option<Vec<Q64SisNode>> = None;
 
-    let (u_next, next_t_hat_a, next_t_hat_b, y_next, y_nonce, mut l_vec) = if is_compact_last {
+    let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, y_nonce, mut l_vec) = if is_compact_last {
         if let Some(ct_p) = &cont_params.compact_tail {
             stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
         } else if let Some(ct32_p) = &cont_params.compact32_tail {
@@ -417,14 +425,30 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
         if l_vec.len() < kn_n {
             l_vec.resize(kn_n, Q64Ext::ZERO);
         }
-        (Q64SisNode::zero(0), Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
+        (Q64SisNode::zero(0), None, Vec::new(), Vec::new(), Vec::new(), 0u16, l_vec)
     } else {
-        let (u_next, next_t_hat_a, next_t_hat_b) = if cont_start < cont_params.stages.len() {
-            commit_2tier_stage(&cont_params.stages[cont_start], &w_next)
+        let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b) = if cont_start < cont_params.stages.len() {
+            let (u, ta, tb) = commit_2tier_stage(&cont_params.stages[cont_start], &w_next);
+            u.absorb_into(b"u_next", &mut tr);
+            (u, None, ta, tb)
+        } else if cont_params.matrix_mode == MatrixMode::FlatMsIs
+            && !cont_params.tail.arities.is_empty()
+        {
+            let k0 = cont_params.tail.arities[0];
+            let mat0 = &cont_params.tail.flat_round_mats[0];
+            let chunk_sc = mat0.n_polys * R128_D;
+            let nodes: Vec<Q64SisNode> = (0..k0)
+                .map(|j| mat0.commit_i64(&w_next[j * chunk_sc..(j + 1) * chunk_sc]))
+                .collect();
+            let h = hash_q64_nodes(b"flat_tail_u", &nodes);
+            tr.absorb_bytes(b"u_next_hash", &h);
+            stage0_tail_nodes = Some(nodes);
+            (Q64SisNode::zero(0), Some(h), Vec::new(), Vec::new())
         } else {
-            (cont_params.tail.tree.commit_i64(&w_next), Vec::new(), Vec::new())
+            let u = cont_params.tail.tree.commit_i64(&w_next);
+            u.absorb_into(b"u_next", &mut tr);
+            (u, None, Vec::new(), Vec::new())
         };
-        u_next.absorb_into(b"u_next", &mut tr);
 
         if cont_params.tail_mode == TailMode::Tucked {
             let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
@@ -460,7 +484,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             let gm2 = gamma_m.mul(gamma_m);
             let gm4 = gm2.mul(gm2);
             b2.add_scaled_transpose_into_q64(&mut l_vec, &eta_next, gm4);
-            (u_next, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
+            (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, b2.nonce, l_vec)
         } else {
             // 4. One shared KN denominator reset over the full `joint_out_polys * 128` joint vector
             let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
@@ -490,7 +514,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             let gm2 = gamma_m.mul(gamma_m);
             let gm4 = gm2.mul(gm2);
             kn_next.add_scaled_transpose_into(&mut l_vec, &eta_next, gm4);
-            (u_next, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
+            (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, 0u16, l_vec)
         }
     };
 
@@ -539,6 +563,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     let mut stage_proofs = Vec::with_capacity(total_stages);
     stage_proofs.push(KestrelStageProof {
         u_next,
+        u_next_hash,
         y_next,
         y_nonce,
         bridge_sc,
@@ -558,6 +583,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
         stage0_ct_pre,
         stage0_ct32_pre,
         stage0_ul_pre,
+        stage0_tail_nodes,
         tr,
     )
 }
@@ -714,6 +740,7 @@ pub fn verify_fused_with_seed_ext_inner(
     let mut stage0_ct_kn0: Option<Kn32x32> = None;
     let mut stage0_ct32_b0: Option<Bin1Proj256> = None;
     let mut stage0_ul_b0: Option<Bin1Proj256> = None;
+    let mut cur_u_hash: Option<[u8; 32]> = None;
 
     let (proj0, alpha_b_m, alpha_a_m, alpha_z_m, gamma_m, mut rhs) = if is_compact_last {
         if let Some(ct_p) = &cont_params.compact_tail {
@@ -743,17 +770,33 @@ pub fn verify_fused_with_seed_ext_inner(
         let rhs = main_comm.root.dot_q64_ext(&alpha_b_m).add(gm3.mul(main_claim));
         (FusedStage0Proj::None, alpha_b_m, alpha_a_m, alpha_z_m, gamma_m, rhs)
     } else {
-        let expected_next_kappa = if cont_start < cont_params.stages.len() {
-            cont_params.stages[cont_start].layout.kappa
+        let is_flat_hash_last = cont_start == cont_params.stages.len()
+            && cont_params.matrix_mode == MatrixMode::FlatMsIs
+            && !cont_params.tail.arities.is_empty();
+        if is_flat_hash_last {
+            let h = st0_proof.u_next_hash.ok_or(VerifyError::CommitmentMismatch(
+                "kestrel_fused: missing flat tail hash",
+            ))?;
+            if st0_proof.u_next.kappa() != 0 {
+                return Err(VerifyError::CommitmentMismatch(
+                    "kestrel_fused: unexpected u_next node with flat tail hash",
+                ));
+            }
+            tr.absorb_bytes(b"u_next_hash", &h);
+            cur_u_hash = Some(h);
         } else {
-            cont_params.profile.kappa()
-        };
-        if st0_proof.u_next.kappa() != expected_next_kappa {
-            return Err(VerifyError::CommitmentMismatch(
-                "kestrel_fused: stage0 u_next rank mismatch",
-            ));
+            let expected_next_kappa = if cont_start < cont_params.stages.len() {
+                cont_params.stages[cont_start].layout.kappa
+            } else {
+                cont_params.profile.kappa()
+            };
+            if st0_proof.u_next_hash.is_some() || st0_proof.u_next.kappa() != expected_next_kappa {
+                return Err(VerifyError::CommitmentMismatch(
+                    "kestrel_fused: stage0 u_next rank mismatch",
+                ));
+            }
+            st0_proof.u_next.absorb_into(b"u_next", &mut tr);
         }
-        st0_proof.u_next.absorb_into(b"u_next", &mut tr);
 
         if cont_params.tail_mode == TailMode::Tucked {
             if st0_proof.y_next.len() != BIN1_OUT {
@@ -1000,6 +1043,7 @@ pub fn verify_fused_with_seed_ext_inner(
         cont_params,
         cont_start,
         st0_proof.u_next.clone(),
+        cur_u_hash,
         r_next,
         final_a,
         proof,

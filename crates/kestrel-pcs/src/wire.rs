@@ -13,7 +13,7 @@ use crate::error::VerifyError;
 use crate::engine::FusedStage0Plan;
 use crate::params::{
     KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailRoundProof, TailMode,
+    KestrelTailRoundProof, MatrixMode, TailMode,
 };
 use crate::tail::{Compact32TailProof, CompactTailProof, UltraTailProof};
 use crate::tree_ajtai::Q64SisNode;
@@ -168,9 +168,18 @@ impl KestrelProof {
         }
 
         for st in &self.stages {
-            st.u_next.write_to(w);
+            if let Some(h) = &st.u_next_hash {
+                w.write_bytes(h);
+            } else {
+                st.u_next.write_to(w);
+            }
             w.write_packed_i64_fixed(&st.y_next);
             st.bridge_sc.write_to(w);
+        }
+
+        if let (Some(h0), Some(sc0)) = (&self.flat_init_hash, &self.flat_init_sc) {
+            w.write_bytes(h0);
+            sc0.write_to(w);
         }
 
         for trd in &self.tail_rounds {
@@ -185,6 +194,9 @@ impl KestrelProof {
             match &trd.kn_reset {
                 Some(kn) => {
                     w.write_u8(1);
+                    if let Some(nh) = &kn.next_hash {
+                        w.write_bytes(nh);
+                    }
                     w.write_packed_i64_fixed(&kn.y);
                     kn.sc.write_to(w);
                 }
@@ -230,6 +242,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce: 0,
                     bridge_sc,
@@ -240,6 +253,8 @@ impl KestrelProof {
                 stage1_y,
                 stage1_sc,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: Some(ct_proof),
@@ -262,6 +277,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce: 0,
                     bridge_sc,
@@ -272,6 +288,8 @@ impl KestrelProof {
                 stage1_y,
                 stage1_sc,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: None,
@@ -297,6 +315,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce,
                     bridge_sc,
@@ -307,6 +326,8 @@ impl KestrelProof {
                 stage1_y,
                 stage1_sc,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: None,
@@ -315,26 +336,50 @@ impl KestrelProof {
             });
         }
 
+        let is_flat = params.matrix_mode == MatrixMode::FlatMsIs;
         let mut stages = Vec::with_capacity(params.stages.len());
-        for st_p in &params.stages {
-            let u_next = Q64SisNode::read_from(r, kappa)?;
+        for (idx, st_p) in params.stages.iter().enumerate() {
+            let is_flat_hash_last =
+                idx + 1 == params.stages.len() && is_flat && !params.tail.arities.is_empty();
+            let (u_next, u_next_hash) = if is_flat_hash_last {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                (Q64SisNode::zero(0), Some(h))
+            } else {
+                (Q64SisNode::read_from(r, kappa)?, None)
+            };
             let y_next = r.read_packed_i64_fixed(KN_OUT)?;
             let expected_rounds = (st_p.layout.out_polys * R128_D).trailing_zeros() as usize;
             let bridge_sc = SumcheckProofDeg2Q64::read_from(r, expected_rounds)?;
             stages.push(KestrelStageProof {
                 u_next,
+                u_next_hash,
                 y_next,
                 y_nonce: 0,
                 bridge_sc,
             });
         }
 
+        let (flat_init_hash, flat_init_sc) =
+            if is_flat && params.stages.is_empty() && !params.tail.arities.is_empty() {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                let mu_tail = (params.tail.tree.n_polys * R128_D).trailing_zeros() as usize;
+                let sc0 = SumcheckProofDeg2Q64::read_from(r, mu_tail)?;
+                (Some(h), Some(sc0))
+            } else {
+                (None, None)
+            };
+
         let n_tail = params.tail.arities.len();
         let mut tail_rounds = Vec::with_capacity(n_tail);
         let mut cur_polys = params.tail.tree.n_polys;
         for (idx, &k) in params.tail.arities.iter().enumerate() {
-            let mut chunk_nodes = Vec::with_capacity(k - 1);
-            for _ in 0..(k - 1) {
+            let n_nodes = if is_flat { k } else { k - 1 };
+            let mut chunk_nodes = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
                 chunk_nodes.push(Q64SisNode::read_from(r, kappa)?);
             }
             let mut chunk_zs = Vec::with_capacity(k);
@@ -351,10 +396,18 @@ impl KestrelProof {
             let kn_reset = match (has_kn, expect_kn) {
                 (0, false) => None,
                 (1, true) => {
+                    let next_hash = if is_flat {
+                        let hb = r.read_bytes(32)?;
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(hb);
+                        Some(h)
+                    } else {
+                        None
+                    };
                     let y = r.read_packed_i64_fixed(KN_OUT)?;
                     let exp_rounds = (cur_polys * R128_D).trailing_zeros() as usize;
                     let sc = SumcheckProofDeg2Q64::read_from(r, exp_rounds)?;
-                    Some(KestrelTailKnReset { y, sc })
+                    Some(KestrelTailKnReset { next_hash, y, sc })
                 }
                 (0 | 1, _) => {
                     return Err(VerifyError::InvalidDimension("tail kn_reset presence mismatch"));
@@ -373,6 +426,8 @@ impl KestrelProof {
             stage1_y,
             stage1_sc,
             stages,
+            flat_init_hash,
+            flat_init_sc,
             tail_rounds,
             leaf,
             compact_tail: None,
@@ -432,6 +487,7 @@ impl KestrelProof {
         if next.m_len != plan.joint_out_polys * R128_D
             || next.profile != main_params.profile
             || next.tail_mode != main_params.tail_mode
+            || next.matrix_mode != main_params.matrix_mode
             || next.stage1_kn_beta.is_some()
         {
             return Err(VerifyError::InvalidDimension(
@@ -472,6 +528,7 @@ impl KestrelProof {
             let sc0 = SumcheckProofDeg2Q64::read_from(&mut r, st0_rounds)?;
             stages.push(KestrelStageProof {
                 u_next: u0,
+                u_next_hash: None,
                 y_next: y0,
                 y_nonce: 0,
                 bridge_sc: sc0,
@@ -489,6 +546,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(&mut r, exp_r)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce: 0,
                     bridge_sc,
@@ -500,6 +558,8 @@ impl KestrelProof {
                 stage1_y: None,
                 stage1_sc: None,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: Some(ct_proof),
@@ -514,6 +574,7 @@ impl KestrelProof {
             let sc0 = SumcheckProofDeg2Q64::read_from(&mut r, st0_rounds)?;
             stages.push(KestrelStageProof {
                 u_next: u0,
+                u_next_hash: None,
                 y_next: y0,
                 y_nonce: 0,
                 bridge_sc: sc0,
@@ -531,6 +592,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(&mut r, exp_r)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce: 0,
                     bridge_sc,
@@ -542,6 +604,8 @@ impl KestrelProof {
                 stage1_y: None,
                 stage1_sc: None,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: None,
@@ -559,6 +623,7 @@ impl KestrelProof {
             let sc0 = SumcheckProofDeg2Q64::read_from(&mut r, st0_rounds)?;
             stages.push(KestrelStageProof {
                 u_next: u0,
+                u_next_hash: None,
                 y_next: y0,
                 y_nonce: nonce0,
                 bridge_sc: sc0,
@@ -579,6 +644,7 @@ impl KestrelProof {
                 let bridge_sc = SumcheckProofDeg2Q64::read_from(&mut r, exp_r)?;
                 stages.push(KestrelStageProof {
                     u_next,
+                    u_next_hash: None,
                     y_next,
                     y_nonce,
                     bridge_sc,
@@ -590,6 +656,8 @@ impl KestrelProof {
                 stage1_y: None,
                 stage1_sc: None,
                 stages,
+                flat_init_hash: None,
+                flat_init_sc: None,
                 tail_rounds: Vec::new(),
                 leaf: Vec::new(),
                 compact_tail: None,
@@ -599,23 +667,42 @@ impl KestrelProof {
         }
 
         // Fanned tail
+        let is_flat = next.matrix_mode == MatrixMode::FlatMsIs;
         let mut stages = Vec::with_capacity(1 + next.stages.len());
-        let u0 = Q64SisNode::read_from(&mut r, kappa)?;
+        let (u0, u0_hash) = if next.stages.is_empty() && is_flat && !next.tail.arities.is_empty() {
+            let hb = r.read_bytes(32)?;
+            let mut h = [0u8; 32];
+            h.copy_from_slice(hb);
+            (Q64SisNode::zero(0), Some(h))
+        } else {
+            (Q64SisNode::read_from(&mut r, kappa)?, None)
+        };
         let y0 = r.read_packed_i64_fixed(KN_OUT)?;
         let sc0 = SumcheckProofDeg2Q64::read_from(&mut r, st0_rounds)?;
         stages.push(KestrelStageProof {
             u_next: u0,
+            u_next_hash: u0_hash,
             y_next: y0,
             y_nonce: 0,
             bridge_sc: sc0,
         });
-        for st_p in &next.stages {
-            let u_next = Q64SisNode::read_from(&mut r, kappa)?;
+        for (idx, st_p) in next.stages.iter().enumerate() {
+            let is_flat_hash_last =
+                idx + 1 == next.stages.len() && is_flat && !next.tail.arities.is_empty();
+            let (u_next, u_next_hash) = if is_flat_hash_last {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                (Q64SisNode::zero(0), Some(h))
+            } else {
+                (Q64SisNode::read_from(&mut r, kappa)?, None)
+            };
             let y_next = r.read_packed_i64_fixed(KN_OUT)?;
             let exp_r = (st_p.layout.out_polys * R128_D).trailing_zeros() as usize;
             let bridge_sc = SumcheckProofDeg2Q64::read_from(&mut r, exp_r)?;
             stages.push(KestrelStageProof {
                 u_next,
+                u_next_hash,
                 y_next,
                 y_nonce: 0,
                 bridge_sc,
@@ -626,8 +713,9 @@ impl KestrelProof {
         let mut tail_rounds = Vec::with_capacity(n_tail);
         let mut cur_polys = next.tail.tree.n_polys;
         for (idx, &k) in next.tail.arities.iter().enumerate() {
-            let mut chunk_nodes = Vec::with_capacity(k - 1);
-            for _ in 0..(k - 1) {
+            let n_nodes = if is_flat { k } else { k - 1 };
+            let mut chunk_nodes = Vec::with_capacity(n_nodes);
+            for _ in 0..n_nodes {
                 chunk_nodes.push(Q64SisNode::read_from(&mut r, kappa)?);
             }
             let mut chunk_zs = Vec::with_capacity(k);
@@ -644,10 +732,18 @@ impl KestrelProof {
             let kn_reset = match (has_kn, expect_kn) {
                 (0, false) => None,
                 (1, true) => {
+                    let next_hash = if is_flat {
+                        let hb = r.read_bytes(32)?;
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(hb);
+                        Some(h)
+                    } else {
+                        None
+                    };
                     let y = r.read_packed_i64_fixed(KN_OUT)?;
                     let exp_rounds = (cur_polys * R128_D).trailing_zeros() as usize;
                     let sc = SumcheckProofDeg2Q64::read_from(&mut r, exp_rounds)?;
-                    Some(KestrelTailKnReset { y, sc })
+                    Some(KestrelTailKnReset { next_hash, y, sc })
                 }
                 (0 | 1, _) => {
                     return Err(VerifyError::InvalidDimension(
@@ -668,6 +764,8 @@ impl KestrelProof {
             stage1_y: None,
             stage1_sc: None,
             stages,
+            flat_init_hash: None,
+            flat_init_sc: None,
             tail_rounds,
             leaf,
             compact_tail: None,

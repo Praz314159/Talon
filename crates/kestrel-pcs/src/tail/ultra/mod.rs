@@ -246,7 +246,11 @@ mod tests {
         let mut cur_u = proof.u_init.clone();
         for (idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
             let _cs = Challenge64::sample_vec(&mut tr, b"u32_fc", st.r_i.saturating_sub(1));
-            st_proof.u_next.absorb_into(b"u32_un", &mut tr);
+            if let Some(h) = st_proof.u_next_hash {
+                tr.absorb_bytes(b"u32_un_hash", &h);
+            } else {
+                st_proof.u_next.absorb_into(b"u32_un", &mut tr);
+            }
             let bin1_len = st.active_next * R64_D;
             let seed_n = tr.challenge_seed(b"u32_bn");
             let bin1_next = Bin1Proj256::from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len);

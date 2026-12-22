@@ -1,0 +1,1158 @@
+//! Zero-byte seed-streamed flat uniform Ajtai engine (`FlatStreamKey`) over
+//! $R_q = \Z_q\[Y\]/(Y^{128} + 1)$ for $q = 2^{64} - 59$.
+//!
+//! Used by [`crate::MatrixMode::FlatMsIs`] (default) so every outer commitment matrix
+//! ($\bm A_i, \bm B_i, \bm B_{i,b}$) and `Fanned` tail matrix is a 100% unstructured flat
+//! uniform Module-SIS matrix with:
+//! - **0-byte parameter storage & 0 ms setup** (only a 16-byte SHAKE256-derived SplitMix64 key),
+//! - **$O(1)$ (`~20 KiB`/thread) streaming commit RAM** for `commit_i64` / `commit_half_i64`,
+//! - **L2-hot `rho`-tiled batch commit** (`flat_commit_many_cols_i64`) amortizing matrix NTTs
+//!   across all $m_i$ columns with zero internal tree merges, and
+//! - **Zero-NTT verifier contraction** (`flat_eval_transpose_at_q64`) using fused 8-wide
+//!   AVX-512 SplitMix64 + lazy-carry accumulation.
+
+#[cfg(target_arch = "x86_64")]
+use talon_math::config::par_for_chunks_mut;
+use talon_math::config::{num_threads, par_map_range};
+use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
+use talon_math::field::q64::{
+    build_eq_table_q64_lsb, crt_p1_p2_to_q, negacyclic_adjoint_poly_q, p2_add_nc, p2_from_i64,
+    p2_mul_nc, q_add, q_canon, q_neg, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, Q64_P, R128_D,
+    R128_LOG_D,
+};
+use talon_math::ring::ifma_ntt::IfmaCrtNtt128;
+#[cfg(target_arch = "x86_64")]
+use talon_math::ring::ifma_ntt::{
+    centered_q64_to_ifma_p, crt_ifma2_to_q, crt_ifma3_to_q, reduce_ifma_acc,
+};
+use talon_math::transcript::Shake256;
+
+use crate::tree_ajtai::Q64SisNode;
+
+const SM64_GAMMA: u64 = 0x9e3779b97f4a7c15;
+const FLAT_TILE_POLYS: usize = 64;
+
+/// Compact 16-byte deterministic key generating an unstructured flat uniform matrix
+/// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded SplitMix64 with exact
+/// `< Q64_P` rejection sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatStreamKey {
+    pub k0: u64,
+    pub k1: u64,
+}
+
+impl FlatStreamKey {
+    pub fn from_seed(seed: &[u8; 32], domain: u64) -> Self {
+        let mut s = Shake256::new();
+        s.absorb(b"KESTREL_FLAT_Q64_V1:");
+        s.absorb(seed);
+        s.absorb(&domain.to_le_bytes());
+        let k0 = s.squeeze_u64();
+        let k1 = s.squeeze_u64() | 1;
+        Self { k0, k1 }
+    }
+
+    /// Generate canonical uniform polynomial `M[k, j] in R_q` (`< Q64_P`), bit-exact with
+    /// `talon_math::arch::avx512::x86::q64_flat_stream_comb_avx512`.
+    #[inline]
+    pub fn gen_poly(&self, k: usize, j: usize) -> [u64; R128_D] {
+        let mut out = [0u64; R128_D];
+        let base_idx = ((k as u64) << 40) | ((j as u64) << 7);
+        let mut st = self.k0.wrapping_add(base_idx.wrapping_mul(SM64_GAMMA));
+        for c in &mut out {
+            let mut cur = st;
+            *c = loop {
+                let mut z = cur;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                let r = z ^ (z >> 31);
+                if r < Q64_P {
+                    break r;
+                }
+                cur = cur.wrapping_add(self.k1);
+            };
+            st = st.wrapping_add(SM64_GAMMA);
+        }
+        out
+    }
+
+    /// Generate doubled `[-M[k, j] || +M[k, j]]` coefficient table for zero-NTT sparse one-hot Ajtai.
+    #[inline]
+    pub fn gen_poly_ext(&self, k: usize, j: usize) -> [u64; 2 * R128_D] {
+        let raw = self.gen_poly(k, j);
+        let mut ext = [0u64; 2 * R128_D];
+        for i in 0..R128_D {
+            ext[i] = q_neg(raw[i]);
+            ext[R128_D + i] = raw[i];
+        }
+        ext
+    }
+}
+
+/// Commit a contiguous sub-range of polynomials `[j_lo .. j_hi)` of a single witness slice `w`
+/// (`(j_hi - j_lo) * 128` scalars) in $O(1)$ stack/L1 RAM (`~20 KiB`).
+fn commit_single_range_i64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    j_lo: usize,
+    j_hi: usize,
+    w_range: &[i64],
+) -> Q64SisNode {
+    let n_range = j_hi - j_lo;
+    debug_assert_eq!(w_range.len(), n_range * R128_D);
+    let mut max_or = 0u64;
+    for &v in w_range {
+        max_or |= v.unsigned_abs();
+    }
+    if max_or == 0 {
+        return Q64SisNode::zero(kappa);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_ifma() && max_or < (1u64 << 48) {
+        let n_primes = if (n_range as u128).saturating_mul(max_or as u128) <= (1u128 << 28) {
+            2usize
+        } else {
+            3usize
+        };
+        let mut res_r = vec![vec![[0u64; R128_D]; kappa]; n_primes];
+        let mut acc_mod = vec![[0u64; R128_D]; kappa];
+        let mut acc_lo = vec![[0u64; R128_D]; kappa];
+        let mut acc_hi = vec![[0u64; R128_D]; kappa];
+        let mut x = [0u64; R128_D];
+        let mut a_p = [0u64; R128_D];
+
+        for r in 0..n_primes {
+            let plan = &ifma_ntt.plans[r];
+            acc_mod.fill([0u64; R128_D]);
+            let mut off_j = 0usize;
+            while off_j < n_range {
+                let cnt = FLAT_TILE_POLYS.min(n_range - off_j);
+                for k in 0..kappa {
+                    acc_lo[k] = [0u64; R128_D];
+                    acc_hi[k] = [0u64; R128_D];
+                }
+                let mut any_tile = false;
+                for dj in 0..cnt {
+                    let sl = &w_range[(off_j + dj) * R128_D..(off_j + dj + 1) * R128_D];
+                    unsafe {
+                        let or_mag = talon_math::arch::avx512::x86::ifma_i64_small_to_p_128_avx512(
+                            sl, &mut x, plan.p,
+                        );
+                        if or_mag == 0 {
+                            continue;
+                        }
+                        any_tile = true;
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut x, plan);
+                        let j_abs = j_lo + off_j + dj;
+                        for k in 0..kappa {
+                            let raw = key.gen_poly(k, j_abs);
+                            for i in 0..R128_D {
+                                a_p[i] = centered_q64_to_ifma_p(raw[i], plan.p);
+                            }
+                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a_p, plan);
+                            talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                &mut acc_lo[k],
+                                &mut acc_hi[k],
+                                &a_p,
+                                &x,
+                            );
+                        }
+                    }
+                }
+                if any_tile {
+                    for k in 0..kappa {
+                        for i in 0..R128_D {
+                            let red = reduce_ifma_acc(acc_lo[k][i], acc_hi[k][i], plan.p, plan.c);
+                            let s = acc_mod[k][i] + red;
+                            acc_mod[k][i] = if s >= plan.p { s - plan.p } else { s };
+                        }
+                    }
+                }
+                off_j += cnt;
+            }
+            for k in 0..kappa {
+                res_r[r][k] = acc_mod[k];
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut res_r[r][k], plan);
+                }
+            }
+        }
+        let mut out = Q64SisNode::zero(kappa);
+        if n_primes == 2 {
+            for k in 0..kappa {
+                for i in 0..R128_D {
+                    out.polys[k][i] = crt_ifma2_to_q(res_r[0][k][i], res_r[1][k][i]);
+                }
+            }
+        } else {
+            for k in 0..kappa {
+                for i in 0..R128_D {
+                    out.polys[k][i] =
+                        crt_ifma3_to_q(res_r[0][k][i], res_r[1][k][i], res_r[2][k][i]);
+                }
+            }
+        }
+        return out;
+    }
+
+    let _ = ifma_ntt;
+    let single_crt = (n_range as u128).saturating_mul(max_or as u128) < (1u128 << 54);
+    let mut out = Q64SisNode::zero(kappa);
+    let mut a1 = vec![[0u64; R128_D]; kappa];
+    let mut a2 = vec![[0u64; R128_D]; kappa];
+    let mut x1 = [0u64; R128_D];
+    let mut x2 = [0u64; R128_D];
+
+    let mut off_j = 0usize;
+    while off_j < n_range {
+        let cnt = if single_crt {
+            n_range - off_j
+        } else {
+            FLAT_TILE_POLYS.min(n_range - off_j)
+        };
+        for k in 0..kappa {
+            a1[k] = [0u64; R128_D];
+            a2[k] = [0u64; R128_D];
+        }
+        let mut any = false;
+        for dj in 0..cnt {
+            let sl = &w_range[(off_j + dj) * R128_D..(off_j + dj + 1) * R128_D];
+            let mut or_bits = 0i64;
+            for &v in sl {
+                or_bits |= v;
+            }
+            if or_bits == 0 {
+                continue;
+            }
+            any = true;
+            for i in 0..R128_D {
+                x1[i] = gl_from_i64(sl[i]);
+                x2[i] = p2_from_i64(sl[i]);
+            }
+            ntt.forward_p1(&mut x1);
+            ntt.forward_p2(&mut x2);
+            let j_abs = j_lo + off_j + dj;
+            for k in 0..kappa {
+                let raw = key.gen_poly(k, j_abs);
+                let (mp1, mp2) = ntt.precompute_q(&raw);
+                #[cfg(target_arch = "x86_64")]
+                if talon_math::arch::avx512::has_avx512_q64() {
+                    unsafe {
+                        talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut a1[k], &mp1, &x1);
+                        talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut a2[k], &mp2, &x2);
+                    }
+                    continue;
+                }
+                for s in 0..R128_D {
+                    a1[k][s] = gl_add_nc(a1[k][s], gl_mul_nc(mp1[s], x1[s]));
+                    a2[k][s] = p2_add_nc(a2[k][s], p2_mul_nc(mp2[s], x2[s]));
+                }
+            }
+        }
+        if any {
+            for k in 0..kappa {
+                ntt.inverse_p1(&mut a1[k]);
+                ntt.inverse_p2(&mut a2[k]);
+                for i in 0..R128_D {
+                    out.polys[k][i] = q_add(out.polys[k][i], crt_p1_p2_to_q(a1[k][i], a2[k][i]));
+                }
+            }
+        }
+        off_j += cnt;
+    }
+    out
+}
+
+/// Commit a single witness vector `w` (`n_polys * 128` scalars) in $O(1)$ per-thread RAM,
+/// parallelized deterministically across polynomial tiles when `parallel` is true.
+pub(crate) fn flat_commit_single_i64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    n_polys: usize,
+    w: &[i64],
+    parallel: bool,
+) -> Q64SisNode {
+    debug_assert_eq!(w.len(), n_polys * R128_D);
+    let nt = if parallel { num_threads().max(1) } else { 1 };
+    let n_chunks = nt.min(n_polys / FLAT_TILE_POLYS).max(1);
+    if n_chunks <= 1 {
+        return commit_single_range_i64(key, ntt, ifma_ntt, kappa, 0, n_polys, w);
+    }
+    let chunk_p = n_polys.div_ceil(n_chunks);
+    let partials: Vec<Q64SisNode> = par_map_range(n_chunks, |ci| {
+        let j_lo = ci * chunk_p;
+        if j_lo >= n_polys {
+            return Q64SisNode::zero(kappa);
+        }
+        let j_hi = (j_lo + chunk_p).min(n_polys);
+        commit_single_range_i64(
+            key,
+            ntt,
+            ifma_ntt,
+            kappa,
+            j_lo,
+            j_hi,
+            &w[j_lo * R128_D..j_hi * R128_D],
+        )
+    });
+    let mut acc = Q64SisNode::zero(kappa);
+    for p in &partials {
+        acc = acc.add(p);
+    }
+    acc
+}
+
+/// L2-hot `rho`-tiled batch commitment of `n_cols` columns (`w` has `n_cols * r_i * 128` scalars)
+/// under one shared flat uniform matrix `A in R_q^{kappa x r_i}`.
+///
+/// Generates and forward-NTTs each `TILE = 64` polynomial tile of `A` **once** across all `n_cols`
+/// columns (`320 KiB` L2-resident) with zero stored matrix RAM and zero internal tree merges.
+pub(crate) fn flat_commit_many_cols_i64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    r_i: usize,
+    w: &[i64],
+    n_cols: usize,
+) -> Vec<Q64SisNode> {
+    let col_scalars = r_i * R128_D;
+    debug_assert_eq!(w.len(), n_cols * col_scalars);
+    if n_cols == 0 {
+        return Vec::new();
+    }
+
+    let col_max_or: Vec<u64> = if n_cols >= 8 {
+        par_map_range(n_cols, |j| {
+            let sl = &w[j * col_scalars..(j + 1) * col_scalars];
+            let mut m = 0u64;
+            for &v in sl {
+                m |= v.unsigned_abs();
+            }
+            m
+        })
+    } else {
+        (0..n_cols)
+            .map(|j| {
+                let sl = &w[j * col_scalars..(j + 1) * col_scalars];
+                let mut m = 0u64;
+                for &v in sl {
+                    m |= v.unsigned_abs();
+                }
+                m
+            })
+            .collect()
+    };
+
+    let mut active_cols = Vec::with_capacity(n_cols);
+    let mut global_max_or = 0u64;
+    for (j, &m) in col_max_or.iter().enumerate() {
+        if m != 0 {
+            active_cols.push(j);
+            global_max_or |= m;
+        }
+    }
+    let mut out = vec![Q64SisNode::zero(kappa); n_cols];
+    if active_cols.is_empty() {
+        return out;
+    }
+    if active_cols.len() <= 2 {
+        for &j in &active_cols {
+            let col = &w[j * col_scalars..(j + 1) * col_scalars];
+            out[j] = flat_commit_single_i64(key, ntt, ifma_ntt, kappa, r_i, col, true);
+        }
+        return out;
+    }
+
+    let n_act = active_cols.len();
+
+    // Fast Path: 50-bit AVX-512IFMA Multi-Prime CRT with L2-hot `rho` tiling & 4-col batching
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_ifma() && global_max_or < (1u64 << 48) {
+        let n_primes = if (r_i as u128).saturating_mul(global_max_or as u128) <= (1u128 << 28) {
+            2usize
+        } else {
+            3usize
+        };
+        let mut res_r: Vec<Vec<[u64; R128_D]>> = Vec::with_capacity(n_primes);
+        for r in 0..n_primes {
+            let plan = &ifma_ntt.plans[r];
+            let mut acc_mod = vec![[0u64; R128_D]; n_act * kappa];
+            let mut tile_lo = 0usize;
+            while tile_lo < r_i {
+                let cnt = FLAT_TILE_POLYS.min(r_i - tile_lo);
+                // Build L2-hot `a_tile[dj * kappa + k]` once across all `n_act` columns
+                let a_tile: Vec<[u64; R128_D]> = par_map_range(cnt * kappa, |idx| {
+                    let dj = idx / kappa;
+                    let k = idx % kappa;
+                    let raw = key.gen_poly(k, tile_lo + dj);
+                    let mut poly = [0u64; R128_D];
+                    for i in 0..R128_D {
+                        poly[i] = centered_q64_to_ifma_p(raw[i], plan.p);
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut poly, plan);
+                    }
+                    poly
+                });
+                let active_ref = &active_cols;
+                let a_tile_ref = &a_tile;
+                par_for_chunks_mut(&mut acc_mod, 4 * kappa, |chunk_idx, dst_chunk| {
+                    let nb = dst_chunk.len() / kappa;
+                    let c_base = chunk_idx * 4;
+                    let mut acc_lo = vec![vec![[0u64; R128_D]; kappa]; nb];
+                    let mut acc_hi = vec![vec![[0u64; R128_D]; kappa]; nb];
+                    let mut x = [0u64; R128_D];
+                    for dj in 0..cnt {
+                        let a_j = &a_tile_ref[dj * kappa..(dj + 1) * kappa];
+                        let rho_off = (tile_lo + dj) * R128_D;
+                        for b in 0..nb {
+                            let col_j = active_ref[c_base + b];
+                            let sl = &w[col_j * col_scalars + rho_off
+                                ..col_j * col_scalars + rho_off + R128_D];
+                            unsafe {
+                                let or_mag =
+                                    talon_math::arch::avx512::x86::ifma_i64_small_to_p_128_avx512(
+                                        sl, &mut x, plan.p,
+                                    );
+                                if or_mag == 0 {
+                                    continue;
+                                }
+                                talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut x, plan);
+                                for k in 0..kappa {
+                                    talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                                        &mut acc_lo[b][k],
+                                        &mut acc_hi[b][k],
+                                        &a_j[k],
+                                        &x,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for b in 0..nb {
+                        for k in 0..kappa {
+                            let dst = &mut dst_chunk[b * kappa + k];
+                            for i in 0..R128_D {
+                                let red =
+                                    reduce_ifma_acc(acc_lo[b][k][i], acc_hi[b][k][i], plan.p, plan.c);
+                                let s = dst[i] + red;
+                                dst[i] = if s >= plan.p { s - plan.p } else { s };
+                            }
+                        }
+                    }
+                });
+                tile_lo += cnt;
+            }
+            par_for_chunks_mut(&mut acc_mod, kappa, |_, col_slice| {
+                for poly in col_slice.iter_mut() {
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(poly, plan);
+                    }
+                }
+            });
+            res_r.push(acc_mod);
+        }
+
+        let nodes: Vec<Q64SisNode> = par_map_range(n_act, |ai| {
+            let mut node = Q64SisNode::zero(kappa);
+            if n_primes == 2 {
+                for k in 0..kappa {
+                    let p0 = &res_r[0][ai * kappa + k];
+                    let p1 = &res_r[1][ai * kappa + k];
+                    for i in 0..R128_D {
+                        node.polys[k][i] = crt_ifma2_to_q(p0[i], p1[i]);
+                    }
+                }
+            } else {
+                for k in 0..kappa {
+                    let p0 = &res_r[0][ai * kappa + k];
+                    let p1 = &res_r[1][ai * kappa + k];
+                    let p2 = &res_r[2][ai * kappa + k];
+                    for i in 0..R128_D {
+                        node.polys[k][i] = crt_ifma3_to_q(p0[i], p1[i], p2[i]);
+                    }
+                }
+            }
+            node
+        });
+        for (ai, node) in nodes.into_iter().enumerate() {
+            out[active_cols[ai]] = node;
+        }
+        return out;
+    }
+
+    // Portable Dual-NTT (p1, p2) with L2-hot `rho` tiling
+    let _ = ifma_ntt;
+    let single_crt = (r_i as u128).saturating_mul(global_max_or as u128) < (1u128 << 54);
+    let mut acc_p1 = vec![[0u64; R128_D]; n_act * kappa];
+    let mut acc_p2 = vec![[0u64; R128_D]; n_act * kappa];
+    let mut tile_lo = 0usize;
+    while tile_lo < r_i {
+        let cnt = FLAT_TILE_POLYS.min(r_i - tile_lo);
+        let a_tile: Vec<([u64; R128_D], [u64; R128_D])> = par_map_range(cnt * kappa, |idx| {
+            let dj = idx / kappa;
+            let k = idx % kappa;
+            let raw = key.gen_poly(k, tile_lo + dj);
+            ntt.precompute_q(&raw)
+        });
+        let a_tile_ref = &a_tile;
+        let active_ref = &active_cols;
+        if single_crt {
+            type DualColPolys = (Vec<[u64; R128_D]>, Vec<[u64; R128_D]>);
+            let parts: Vec<DualColPolys> = par_map_range(n_act, |ai| {
+                let col_j = active_ref[ai];
+                let mut lp1 = vec![[0u64; R128_D]; kappa];
+                let mut lp2 = vec![[0u64; R128_D]; kappa];
+                let mut x1 = [0u64; R128_D];
+                let mut x2 = [0u64; R128_D];
+                for dj in 0..cnt {
+                    let rho_off = (tile_lo + dj) * R128_D;
+                    let sl = &w[col_j * col_scalars + rho_off
+                        ..col_j * col_scalars + rho_off + R128_D];
+                    let mut or_bits = 0i64;
+                    for &v in sl {
+                        or_bits |= v;
+                    }
+                    if or_bits == 0 {
+                        continue;
+                    }
+                    for i in 0..R128_D {
+                        x1[i] = gl_from_i64(sl[i]);
+                        x2[i] = p2_from_i64(sl[i]);
+                    }
+                    ntt.forward_p1(&mut x1);
+                    ntt.forward_p2(&mut x2);
+                    let a_j = &a_tile_ref[dj * kappa..(dj + 1) * kappa];
+                    for k in 0..kappa {
+                        let (mp1, mp2) = &a_j[k];
+                        #[cfg(target_arch = "x86_64")]
+                        if talon_math::arch::avx512::has_avx512_q64() {
+                            unsafe {
+                                talon_math::arch::avx512::x86::gl_mac_slice_avx512(
+                                    &mut lp1[k],
+                                    mp1,
+                                    &x1,
+                                );
+                                talon_math::arch::avx512::x86::p2_mac_slice_avx512(
+                                    &mut lp2[k],
+                                    mp2,
+                                    &x2,
+                                );
+                            }
+                            continue;
+                        }
+                        for s in 0..R128_D {
+                            lp1[k][s] = gl_add_nc(lp1[k][s], gl_mul_nc(mp1[s], x1[s]));
+                            lp2[k][s] = p2_add_nc(lp2[k][s], p2_mul_nc(mp2[s], x2[s]));
+                        }
+                    }
+                }
+                (lp1, lp2)
+            });
+            for (ai, (lp1, lp2)) in parts.into_iter().enumerate() {
+                for k in 0..kappa {
+                    let dst1 = &mut acc_p1[ai * kappa + k];
+                    let dst2 = &mut acc_p2[ai * kappa + k];
+                    for s in 0..R128_D {
+                        dst1[s] = gl_add_nc(dst1[s], lp1[k][s]);
+                        dst2[s] = p2_add_nc(dst2[s], lp2[k][s]);
+                    }
+                }
+            }
+        } else {
+            let tile_nodes: Vec<Q64SisNode> = par_map_range(n_act, |ai| {
+                let col_j = active_ref[ai];
+                let mut lp1 = vec![[0u64; R128_D]; kappa];
+                let mut lp2 = vec![[0u64; R128_D]; kappa];
+                let mut x1 = [0u64; R128_D];
+                let mut x2 = [0u64; R128_D];
+                let mut any = false;
+                for dj in 0..cnt {
+                    let rho_off = (tile_lo + dj) * R128_D;
+                    let sl = &w[col_j * col_scalars + rho_off
+                        ..col_j * col_scalars + rho_off + R128_D];
+                    let mut or_bits = 0i64;
+                    for &v in sl {
+                        or_bits |= v;
+                    }
+                    if or_bits == 0 {
+                        continue;
+                    }
+                    any = true;
+                    for i in 0..R128_D {
+                        x1[i] = gl_from_i64(sl[i]);
+                        x2[i] = p2_from_i64(sl[i]);
+                    }
+                    ntt.forward_p1(&mut x1);
+                    ntt.forward_p2(&mut x2);
+                    let a_j = &a_tile_ref[dj * kappa..(dj + 1) * kappa];
+                    for k in 0..kappa {
+                        let (mp1, mp2) = &a_j[k];
+                        for s in 0..R128_D {
+                            lp1[k][s] = gl_add_nc(lp1[k][s], gl_mul_nc(mp1[s], x1[s]));
+                            lp2[k][s] = p2_add_nc(lp2[k][s], p2_mul_nc(mp2[s], x2[s]));
+                        }
+                    }
+                }
+                if !any {
+                    return Q64SisNode::zero(kappa);
+                }
+                let mut node = Q64SisNode::zero(kappa);
+                for k in 0..kappa {
+                    ntt.inverse_p1(&mut lp1[k]);
+                    ntt.inverse_p2(&mut lp2[k]);
+                    for i in 0..R128_D {
+                        node.polys[k][i] = crt_p1_p2_to_q(lp1[k][i], lp2[k][i]);
+                    }
+                }
+                node
+            });
+            for (ai, tn) in tile_nodes.into_iter().enumerate() {
+                let j = active_cols[ai];
+                out[j] = out[j].add(&tn);
+            }
+        }
+        tile_lo += cnt;
+    }
+
+    if single_crt {
+        let nodes: Vec<Q64SisNode> = par_map_range(n_act, |ai| {
+            let mut node = Q64SisNode::zero(kappa);
+            for k in 0..kappa {
+                let mut p1 = acc_p1[ai * kappa + k];
+                let mut p2 = acc_p2[ai * kappa + k];
+                ntt.inverse_p1(&mut p1);
+                ntt.inverse_p2(&mut p2);
+                for i in 0..R128_D {
+                    node.polys[k][i] = crt_p1_p2_to_q(p1[i], p2[i]);
+                }
+            }
+            node
+        });
+        for (ai, node) in nodes.into_iter().enumerate() {
+            out[active_cols[ai]] = node;
+        }
+    }
+    out
+}
+
+#[inline]
+fn ntt_ext_poly_dual(ntt: &DualNegacyclicNtt128, x: &[Q64Ext; R128_D]) -> [[u64; R128_D]; 8] {
+    let mut a = [[0u64; R128_D]; 8];
+    for i in 0..R128_D {
+        let v0 = q_canon(x[i].c0);
+        let lo0 = v0 & 0xFFFF_FFFF;
+        let hi0 = v0 >> 32;
+        a[0][i] = lo0;
+        a[1][i] = lo0;
+        a[2][i] = hi0;
+        a[3][i] = hi0;
+
+        let v1 = q_canon(x[i].c1);
+        let lo1 = v1 & 0xFFFF_FFFF;
+        let hi1 = v1 >> 32;
+        a[4][i] = lo1;
+        a[5][i] = lo1;
+        a[6][i] = hi1;
+        a[7][i] = hi1;
+    }
+    ntt.forward_p1(&mut a[0]);
+    ntt.forward_p2(&mut a[1]);
+    ntt.forward_p1(&mut a[2]);
+    ntt.forward_p2(&mut a[3]);
+    ntt.forward_p1(&mut a[4]);
+    ntt.forward_p2(&mut a[5]);
+    ntt.forward_p1(&mut a[6]);
+    ntt.forward_p2(&mut a[7]);
+    a
+}
+
+#[inline]
+fn intt_ext_poly_dual(ntt: &DualNegacyclicNtt128, a: &mut [[u64; R128_D]; 8]) -> [Q64Ext; R128_D] {
+    ntt.inverse_p1(&mut a[0]);
+    ntt.inverse_p2(&mut a[1]);
+    ntt.inverse_p1(&mut a[2]);
+    ntt.inverse_p2(&mut a[3]);
+    ntt.inverse_p1(&mut a[4]);
+    ntt.inverse_p2(&mut a[5]);
+    ntt.inverse_p1(&mut a[6]);
+    ntt.inverse_p2(&mut a[7]);
+    let shift32 = 1u64 << 32;
+    let mut out = [Q64Ext::ZERO; R128_D];
+    for i in 0..R128_D {
+        let c0 = q_add(
+            crt_p1_p2_to_q(a[0][i], a[1][i]),
+            talon_math::field::q64::q_mul(crt_p1_p2_to_q(a[2][i], a[3][i]), shift32),
+        );
+        let c1 = q_add(
+            crt_p1_p2_to_q(a[4][i], a[5][i]),
+            talon_math::field::q64::q_mul(crt_p1_p2_to_q(a[6][i], a[7][i]), shift32),
+        );
+        out[i] = Q64Ext { c0, c1 };
+    }
+    out
+}
+
+#[inline(always)]
+fn ntt_ext_mac_dual(
+    acc: &mut [[u64; R128_D]; 8],
+    m_p1: &[u64; R128_D],
+    m_p2: &[u64; R128_D],
+    x: &[[u64; R128_D]; 8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_q64() {
+        unsafe {
+            talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut acc[0], m_p1, &x[0]);
+            talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut acc[1], m_p2, &x[1]);
+            talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut acc[2], m_p1, &x[2]);
+            talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut acc[3], m_p2, &x[3]);
+            talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut acc[4], m_p1, &x[4]);
+            talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut acc[5], m_p2, &x[5]);
+            talon_math::arch::avx512::x86::gl_mac_slice_avx512(&mut acc[6], m_p1, &x[6]);
+            talon_math::arch::avx512::x86::p2_mac_slice_avx512(&mut acc[7], m_p2, &x[7]);
+        }
+        return;
+    }
+    for s in 0..R128_D {
+        let mp1 = m_p1[s];
+        let mp2 = m_p2[s];
+        acc[0][s] = gl_add_nc(acc[0][s], gl_mul_nc(mp1, x[0][s]));
+        acc[1][s] = p2_add_nc(acc[1][s], p2_mul_nc(mp2, x[1][s]));
+        acc[2][s] = gl_add_nc(acc[2][s], gl_mul_nc(mp1, x[2][s]));
+        acc[3][s] = p2_add_nc(acc[3][s], p2_mul_nc(mp2, x[3][s]));
+        acc[4][s] = gl_add_nc(acc[4][s], gl_mul_nc(mp1, x[4][s]));
+        acc[5][s] = p2_add_nc(acc[5][s], p2_mul_nc(mp2, x[5][s]));
+        acc[6][s] = gl_add_nc(acc[6][s], gl_mul_nc(mp1, x[6][s]));
+        acc[7][s] = p2_add_nc(acc[7][s], p2_mul_nc(mp2, x[7][s]));
+    }
+}
+
+/// Expand `A^T alpha in F_{q^2}^{n_polys * 128}` for flat uniform `A` (3-prime IFMA on Zen 5, Dual-NTT portable).
+pub(crate) fn flat_expand_transpose_q64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    n_polys: usize,
+    alpha_flat: &[Q64Ext],
+) -> Vec<Q64Ext> {
+    debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_ifma() {
+        let mut a0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        let mut a1_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        for r in 0..3 {
+            let plan = &ifma_ntt.plans[r];
+            for k in 0..kappa {
+                let base = k * R128_D;
+                for i in 0..R128_D {
+                    a0_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_flat[base + i].c0, plan.p);
+                    a1_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_flat[base + i].c1, plan.p);
+                }
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a0_ntt[r][k], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a1_ntt[r][k], plan);
+                }
+            }
+        }
+        let a0_ref = &a0_ntt;
+        let a1_ref = &a1_ntt;
+        let eval_col = |j: usize| -> [Q64Ext; R128_D] {
+            let mut raws = Vec::with_capacity(kappa);
+            for k in 0..kappa {
+                raws.push(negacyclic_adjoint_poly_q(&key.gen_poly(k, j)));
+            }
+            let mut res_c0 = [[0u64; R128_D]; 3];
+            let mut res_c1 = [[0u64; R128_D]; 3];
+            let mut m_adj = [0u64; R128_D];
+            for r in 0..3 {
+                let plan = &ifma_ntt.plans[r];
+                let mut c0_lo = [0u64; R128_D];
+                let mut c0_hi = [0u64; R128_D];
+                let mut c1_lo = [0u64; R128_D];
+                let mut c1_hi = [0u64; R128_D];
+                for k in 0..kappa {
+                    let adj = &raws[k];
+                    for i in 0..R128_D {
+                        m_adj[i] = centered_q64_to_ifma_p(adj[i], plan.p);
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut m_adj, plan);
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c0_lo,
+                            &mut c0_hi,
+                            &m_adj,
+                            &a0_ref[r][k],
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut c1_lo,
+                            &mut c1_hi,
+                            &m_adj,
+                            &a1_ref[r][k],
+                        );
+                    }
+                }
+                for i in 0..R128_D {
+                    res_c0[r][i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
+                    res_c1[r][i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
+                }
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut res_c0[r], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut res_c1[r], plan);
+                }
+            }
+            let mut poly = [Q64Ext::ZERO; R128_D];
+            for i in 0..R128_D {
+                poly[i] = Q64Ext {
+                    c0: crt_ifma3_to_q(res_c0[0][i], res_c0[1][i], res_c0[2][i]),
+                    c1: crt_ifma3_to_q(res_c1[0][i], res_c1[1][i], res_c1[2][i]),
+                };
+            }
+            poly
+        };
+        let polys: Vec<[Q64Ext; R128_D]> = if n_polys >= 8 {
+            par_map_range(n_polys, eval_col)
+        } else {
+            (0..n_polys).map(eval_col).collect()
+        };
+        let mut flat = Vec::with_capacity(n_polys * R128_D);
+        for p in polys {
+            flat.extend_from_slice(&p);
+        }
+        return flat;
+    }
+
+    let _ = ifma_ntt;
+    let alpha_ntt: Vec<[[u64; R128_D]; 8]> = (0..kappa)
+        .map(|k| {
+            let mut arr = [Q64Ext::ZERO; R128_D];
+            arr.copy_from_slice(&alpha_flat[k * R128_D..(k + 1) * R128_D]);
+            ntt_ext_poly_dual(ntt, &arr)
+        })
+        .collect();
+    let alpha_ref = &alpha_ntt;
+    let eval_col = |j: usize| -> [Q64Ext; R128_D] {
+        let mut acc = [[0u64; R128_D]; 8];
+        for k in 0..kappa {
+            let adj = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
+            let (ap1, ap2) = ntt.precompute_q(&adj);
+            ntt_ext_mac_dual(&mut acc, &ap1, &ap2, &alpha_ref[k]);
+        }
+        intt_ext_poly_dual(ntt, &mut acc)
+    };
+    let polys: Vec<[Q64Ext; R128_D]> = if n_polys >= 8 {
+        par_map_range(n_polys, eval_col)
+    } else {
+        (0..n_polys).map(eval_col).collect()
+    };
+    let mut flat = Vec::with_capacity(n_polys * R128_D);
+    for p in polys {
+        flat.extend_from_slice(&p);
+    }
+    flat
+}
+
+/// Split-root transpose expansion `[B_half^T alpha_left || B_half^T alpha_right]` sharing one pass
+/// over `B_half` (`0 .. half_polys`) so each matrix entry is generated & NTT'd only once!
+pub(crate) fn flat_expand_transpose_split_q64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    half_polys: usize,
+    alpha_left: &[Q64Ext],
+    alpha_right: &[Q64Ext],
+) -> Vec<Q64Ext> {
+    debug_assert_eq!(alpha_left.len(), kappa * R128_D);
+    debug_assert_eq!(alpha_right.len(), kappa * R128_D);
+    #[cfg(target_arch = "x86_64")]
+    if talon_math::arch::avx512::has_avx512_ifma() {
+        let mut l0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        let mut l1_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        let mut r0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        let mut r1_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
+        for r in 0..3 {
+            let plan = &ifma_ntt.plans[r];
+            for k in 0..kappa {
+                let base = k * R128_D;
+                for i in 0..R128_D {
+                    l0_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_left[base + i].c0, plan.p);
+                    l1_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_left[base + i].c1, plan.p);
+                    r0_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_right[base + i].c0, plan.p);
+                    r1_ntt[r][k][i] = centered_q64_to_ifma_p(alpha_right[base + i].c1, plan.p);
+                }
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut l0_ntt[r][k], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut l1_ntt[r][k], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut r0_ntt[r][k], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut r1_ntt[r][k], plan);
+                }
+            }
+        }
+        let eval_pair = |j: usize| -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
+            let mut raws = Vec::with_capacity(kappa);
+            for k in 0..kappa {
+                raws.push(negacyclic_adjoint_poly_q(&key.gen_poly(k, j)));
+            }
+            let mut lc0 = [[0u64; R128_D]; 3];
+            let mut lc1 = [[0u64; R128_D]; 3];
+            let mut rc0 = [[0u64; R128_D]; 3];
+            let mut rc1 = [[0u64; R128_D]; 3];
+            let mut m_adj = [0u64; R128_D];
+            for r in 0..3 {
+                let plan = &ifma_ntt.plans[r];
+                let (mut l0_lo, mut l0_hi, mut l1_lo, mut l1_hi) =
+                    ([0u64; R128_D], [0u64; R128_D], [0u64; R128_D], [0u64; R128_D]);
+                let (mut r0_lo, mut r0_hi, mut r1_lo, mut r1_hi) =
+                    ([0u64; R128_D], [0u64; R128_D], [0u64; R128_D], [0u64; R128_D]);
+                for k in 0..kappa {
+                    let adj = &raws[k];
+                    for i in 0..R128_D {
+                        m_adj[i] = centered_q64_to_ifma_p(adj[i], plan.p);
+                    }
+                    unsafe {
+                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut m_adj, plan);
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut l0_lo, &mut l0_hi, &m_adj, &l0_ntt[r][k],
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut l1_lo, &mut l1_hi, &m_adj, &l1_ntt[r][k],
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut r0_lo, &mut r0_hi, &m_adj, &r0_ntt[r][k],
+                        );
+                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
+                            &mut r1_lo, &mut r1_hi, &m_adj, &r1_ntt[r][k],
+                        );
+                    }
+                }
+                for i in 0..R128_D {
+                    lc0[r][i] = reduce_ifma_acc(l0_lo[i], l0_hi[i], plan.p, plan.c);
+                    lc1[r][i] = reduce_ifma_acc(l1_lo[i], l1_hi[i], plan.p, plan.c);
+                    rc0[r][i] = reduce_ifma_acc(r0_lo[i], r0_hi[i], plan.p, plan.c);
+                    rc1[r][i] = reduce_ifma_acc(r1_lo[i], r1_hi[i], plan.p, plan.c);
+                }
+                unsafe {
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut lc0[r], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut lc1[r], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut rc0[r], plan);
+                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut rc1[r], plan);
+                }
+            }
+            let mut pl = [Q64Ext::ZERO; R128_D];
+            let mut pr = [Q64Ext::ZERO; R128_D];
+            for i in 0..R128_D {
+                pl[i] = Q64Ext {
+                    c0: crt_ifma3_to_q(lc0[0][i], lc0[1][i], lc0[2][i]),
+                    c1: crt_ifma3_to_q(lc1[0][i], lc1[1][i], lc1[2][i]),
+                };
+                pr[i] = Q64Ext {
+                    c0: crt_ifma3_to_q(rc0[0][i], rc0[1][i], rc0[2][i]),
+                    c1: crt_ifma3_to_q(rc1[0][i], rc1[1][i], rc1[2][i]),
+                };
+            }
+            (pl, pr)
+        };
+        let pairs: Vec<([Q64Ext; R128_D], [Q64Ext; R128_D])> = if half_polys >= 8 {
+            par_map_range(half_polys, eval_pair)
+        } else {
+            (0..half_polys).map(eval_pair).collect()
+        };
+        let mut flat = vec![Q64Ext::ZERO; 2 * half_polys * R128_D];
+        let right_base = half_polys * R128_D;
+        for (j, (pl, pr)) in pairs.into_iter().enumerate() {
+            flat[j * R128_D..(j + 1) * R128_D].copy_from_slice(&pl);
+            flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+        }
+        return flat;
+    }
+
+    let _ = ifma_ntt;
+    let al_ntt: Vec<[[u64; R128_D]; 8]> = (0..kappa)
+        .map(|k| {
+            let mut arr = [Q64Ext::ZERO; R128_D];
+            arr.copy_from_slice(&alpha_left[k * R128_D..(k + 1) * R128_D]);
+            ntt_ext_poly_dual(ntt, &arr)
+        })
+        .collect();
+    let ar_ntt: Vec<[[u64; R128_D]; 8]> = (0..kappa)
+        .map(|k| {
+            let mut arr = [Q64Ext::ZERO; R128_D];
+            arr.copy_from_slice(&alpha_right[k * R128_D..(k + 1) * R128_D]);
+            ntt_ext_poly_dual(ntt, &arr)
+        })
+        .collect();
+    let eval_pair = |j: usize| -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
+        let mut acc_l = [[0u64; R128_D]; 8];
+        let mut acc_r = [[0u64; R128_D]; 8];
+        for k in 0..kappa {
+            let adj = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
+            let (ap1, ap2) = ntt.precompute_q(&adj);
+            ntt_ext_mac_dual(&mut acc_l, &ap1, &ap2, &al_ntt[k]);
+            ntt_ext_mac_dual(&mut acc_r, &ap1, &ap2, &ar_ntt[k]);
+        }
+        (intt_ext_poly_dual(ntt, &mut acc_l), intt_ext_poly_dual(ntt, &mut acc_r))
+    };
+    let pairs: Vec<([Q64Ext; R128_D], [Q64Ext; R128_D])> = if half_polys >= 8 {
+        par_map_range(half_polys, eval_pair)
+    } else {
+        (0..half_polys).map(eval_pair).collect()
+    };
+    let mut flat = vec![Q64Ext::ZERO; 2 * half_polys * R128_D];
+    let right_base = half_polys * R128_D;
+    for (j, (pl, pr)) in pairs.into_iter().enumerate() {
+        flat[j * R128_D..(j + 1) * R128_D].copy_from_slice(&pl);
+        flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+    }
+    flat
+}
+
+/// Zero-NTT verifier contraction for flat uniform `A`: computes the `kappa` contracted polynomials
+/// `aks[k][i] = sum_{j=0}^{n_cols-1} eq_poly[j] * A[k, j][i] (mod Q64_P)` in parallel across
+/// `(k, j-chunk)` using fused 8-wide AVX-512 SplitMix64 + lazy-carry accumulation!
+pub(crate) fn flat_contract_rows_q64(
+    key: FlatStreamKey,
+    kappa: usize,
+    eq_poly: &[Q64Ext],
+) -> Vec<[Q64Ext; R128_D]> {
+    let n_cols = eq_poly.len();
+    let contract_slice = |k: usize, j_lo: usize, j_hi: usize| -> [Q64Ext; R128_D] {
+        let mut out = [Q64Ext::ZERO; R128_D];
+        let sl = &eq_poly[j_lo..j_hi];
+        #[cfg(target_arch = "x86_64")]
+        if talon_math::arch::avx512::has_avx512_q64() && sl.len() <= 65536 {
+            unsafe {
+                talon_math::arch::avx512::x86::q64_flat_stream_comb_avx512(
+                    key.k0, key.k1, k, j_lo, sl, &mut out,
+                );
+            }
+            return out;
+        }
+        let mut acc = [Q64ExtAcc::ZERO; R128_D];
+        for (dj, &ej) in sl.iter().enumerate() {
+            if ej.c0 == 0 && ej.c1 == 0 {
+                continue;
+            }
+            let raw = key.gen_poly(k, j_lo + dj);
+            for i in 0..R128_D {
+                acc[i].add_scaled_u64(ej, raw[i]);
+            }
+        }
+        for i in 0..R128_D {
+            out[i] = acc[i].finalize();
+        }
+        out
+    };
+
+    // Keep each chunk <= 65536 (for AVX-512 lazy-carry bound) and saturate multi-core verifiers!
+    let nt = num_threads().max(1);
+    let min_chunks = n_cols.div_ceil(65536);
+    let desired_chunks = if n_cols >= 512 && nt > 1 {
+        ((nt * 2).div_ceil(kappa)).clamp(1, 8).min(n_cols / 128).max(min_chunks)
+    } else {
+        min_chunks
+    };
+    let n_chunks = desired_chunks.max(1);
+    let total_tasks = kappa * n_chunks;
+    let chunk_len = n_cols.div_ceil(n_chunks);
+
+    if total_tasks >= 2 && n_cols >= 64 && nt > 1 {
+        let partials: Vec<[Q64Ext; R128_D]> = par_map_range(total_tasks, |tid| {
+            let k = tid / n_chunks;
+            let ci = tid % n_chunks;
+            let j_lo = ci * chunk_len;
+            if j_lo >= n_cols {
+                return [Q64Ext::ZERO; R128_D];
+            }
+            let j_hi = (j_lo + chunk_len).min(n_cols);
+            contract_slice(k, j_lo, j_hi)
+        });
+        let mut aks = vec![[Q64Ext::ZERO; R128_D]; kappa];
+        for k in 0..kappa {
+            for ci in 0..n_chunks {
+                let pt = &partials[k * n_chunks + ci];
+                for i in 0..R128_D {
+                    aks[k][i] = aks[k][i].add(pt[i]);
+                }
+            }
+        }
+        aks
+    } else {
+        let mut aks = vec![[Q64Ext::ZERO; R128_D]; kappa];
+        for (k, ak) in aks.iter_mut().enumerate() {
+            for ci in 0..n_chunks {
+                let j_lo = ci * chunk_len;
+                if j_lo >= n_cols {
+                    break;
+                }
+                let j_hi = (j_lo + chunk_len).min(n_cols);
+                let pt = contract_slice(k, j_lo, j_hi);
+                for i in 0..R128_D {
+                    ak[i] = ak[i].add(pt[i]);
+                }
+            }
+        }
+        aks
+    }
+}
+
+/// Prepare `(aks, cur, eq_coeff)` for flat verifier MLE `(A^T alpha)~(r)`.
+pub(crate) fn flat_eval_transpose_parts(
+    key: FlatStreamKey,
+    kappa: usize,
+    n_polys: usize,
+    alpha_flat: &[Q64Ext],
+    r: &[Q64Ext],
+) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
+    let log_n = n_polys.trailing_zeros() as usize;
+    debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
+    debug_assert_eq!(r.len(), R128_LOG_D + log_n);
+
+    let eq_coeff = build_eq_table_q64_lsb(&r[..R128_LOG_D]);
+    let eq_poly = build_eq_table_q64_lsb(&r[R128_LOG_D..]);
+    let mut cur = vec![[Q64Ext::ZERO; R128_D]; kappa];
+    for k in 0..kappa {
+        cur[k].copy_from_slice(&alpha_flat[k * R128_D..(k + 1) * R128_D]);
+    }
+    let aks = flat_contract_rows_q64(key, kappa, &eq_poly);
+    (aks, cur, eq_coeff)
+}
+
+/// Prepare `(aks, cur, eq_coeff)` for split-root flat verifier MLE over `B_half` (`n_polys / 2` cols).
+pub(crate) fn flat_eval_transpose_split_parts(
+    key: FlatStreamKey,
+    kappa: usize,
+    n_polys: usize,
+    alpha_left: &[Q64Ext],
+    alpha_right: &[Q64Ext],
+    r: &[Q64Ext],
+) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
+    let log_n = n_polys.trailing_zeros() as usize;
+    debug_assert!(n_polys >= 2);
+    debug_assert_eq!(alpha_left.len(), kappa * R128_D);
+    debug_assert_eq!(alpha_right.len(), kappa * R128_D);
+    debug_assert_eq!(r.len(), R128_LOG_D + log_n);
+
+    let top_bit = r[r.len() - 1];
+    let one_minus = Q64Ext::ONE.sub(top_bit);
+    let mut cur = vec![[Q64Ext::ZERO; R128_D]; kappa];
+    for k in 0..kappa {
+        let base = k * R128_D;
+        for i in 0..R128_D {
+            cur[k][i] = alpha_left[base + i]
+                .mul(one_minus)
+                .add(alpha_right[base + i].mul(top_bit));
+        }
+    }
+    let eq_coeff = build_eq_table_q64_lsb(&r[..R128_LOG_D]);
+    let eq_poly = build_eq_table_q64_lsb(&r[R128_LOG_D..r.len() - 1]);
+    let aks = flat_contract_rows_q64(key, kappa, &eq_poly);
+    (aks, cur, eq_coeff)
+}
