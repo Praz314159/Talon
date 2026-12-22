@@ -1,141 +1,568 @@
-//! Precomputed once-per-epoch Falcon validator public-key registry and epoch proof.
+//! Epoch-registry mode (zero raw public keys on verifier, Split-Root Kestrel PCS opening).
 
-use crate::pcs_2stage::{
-    GlSisNode, KestrelCommit, KestrelCommitState, KestrelOpening, KestrelPcs, EXT_ELEM_WIRE_BYTES,
+use kestrel_pcs::{commit_half, open_split_with_seed, verify_split_with_seed};
+use talon_math::config::{num_threads, par_map_range, par_scope, ProverConfig};
+use talon_math::field::q64::{
+    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb, Q64Ext,
+    Q64ExtAcc, SumcheckRoundDeg2Q64,
 };
-use crate::{PeregrineParams, FALCON_N, FALCON_Q};
-use talon_math::field::ext_field::ExtElem;
-use talon_math::field::goldilocks::UnifiedSumcheckProofGl2;
-use talon_math::ring::ntt::NttPlan;
-use talon_math::sumcheck::generic::{SumcheckProofDeg2, UnifiedSumcheckProof};
+use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_OUT};
+use talon_math::projections::kane_nelson::{absorb_kn_y, l2_norm_sq_i64};
 use talon_math::transcript::Transcript;
 
-/// Precomputed once-per-epoch validator public-key registry (100% transparent & deterministic).
-#[derive(Clone, Debug)]
-pub struct EpochRegistry {
-    pub n_validators: usize,
-    pub epoch_pk_digest: [u8; 32],
-    pub comm_h: KestrelCommit,
-    /// Prover-side cached Stage-1 column commitments for `H` (`h_centered` in `[-6144, 6144]`).
-    pub st_h: KestrelCommitState,
-    /// Prover-side flattened public keys in `[0, 12289)` for Falcon NTT / offload sumcheck.
-    pub h_flat: Vec<i64>,
-    /// Prover-side compact `u16` public keys in `[0, 12289)` (`4x` less DRAM bandwidth for rank-1 offload!).
-    pub h_u16: Vec<u16>,
-    /// Prover-side cached negacyclic NTT of each validator public key `h_i` in `[0, 12289)` (`32 MiB` at 32K!).
-    pub h_ntt: Vec<u16>,
-    /// Prover-side centered public keys in `[-6144, 6144]` (congruent to `h_flat` mod `12289`!) for Kestrel PCS.
-    pub h_centered: Vec<i64>,
-}
+use crate::error::VerifyError;
+use crate::ntt_ring::{compute_u_ring_q64, forward_i64_gl512};
+use crate::piop::{
+    absorb_u64s, eval_masked_eq_q64, prove_unified_piop_q64, verify_deg3_rounds_q64,
+};
+use crate::statement::{absorb_epoch_statement, absorb_quad_finals, compute_unified_final_rhs};
+use crate::{
+    EpochProof, EpochRegistry, EpochVerifierKey, FalconSignature, OffloadBatchProofQ64, Peregrine,
+    FALCON_BETA_SQ, FALCON_N, FALCON_Q,
+};
 
-/// Compact verifier-only epoch view (`epoch_pk_digest` + `3.00 KiB` `comm_h` — ZERO raw public keys!).
-#[derive(Clone, Debug)]
-pub struct EpochVerifierKey {
-    pub n_validators: usize,
-    pub epoch_pk_digest: [u8; 32],
-    pub comm_h: KestrelCommit,
-}
-
-impl EpochRegistry {
-    pub fn build(pcs: &KestrelPcs, pks: &[[i64; FALCON_N]]) -> Self {
-        let n_validators = pks.len();
-        assert_eq!(n_validators * FALCON_N, pcs.s_len);
-        let mut h_flat = Vec::with_capacity(n_validators * FALCON_N);
-        let mut h_u16 = Vec::with_capacity(n_validators * FALCON_N);
-        let mut h_centered = Vec::with_capacity(n_validators * FALCON_N);
-        for pk in pks {
-            for &v in pk {
-                let m = v.rem_euclid(FALCON_Q);
-                h_flat.push(m);
-                h_u16.push(m as u16);
-                h_centered.push(if m > 6144 { m - FALCON_Q } else { m });
+impl Peregrine {
+    /// Build a once-per-epoch validator public-key registry (precommits `H` into the right half
+    /// of `pcs_epoch` and caches `GlNttPlan(512)` public-key NTTs).
+    pub fn build_epoch_registry(
+        &self,
+        pks: &[[i64; FALCON_N]],
+        cfg: &ProverConfig,
+    ) -> EpochRegistry {
+        assert_eq!(pks.len(), self.n_sigs);
+        let m_sig = self.n_sigs * FALCON_N;
+        let mut h_centered = vec![0i64; m_sig];
+        for (i, pk) in pks.iter().enumerate() {
+            let dst = &mut h_centered[i * FALCON_N..(i + 1) * FALCON_N];
+            for j in 0..FALCON_N {
+                let m = pk[j].rem_euclid(FALCON_Q);
+                dst[j] = if m > 6144 { m - FALCON_Q } else { m };
             }
         }
-        let ntt12289 = NttPlan::new(FALCON_Q as u32, FALCON_N);
-        let mut h_ntt = vec![0u16; n_validators * FALCON_N];
-        let nt = talon_math::config::num_threads()
-            .min(n_validators)
-            .max(1);
-        let ch = n_validators.div_ceil(nt);
-        talon_math::config::par_scope(|s| {
-            for (tid, dst_ch) in h_ntt.chunks_mut(ch * FALCON_N).enumerate() {
-                let start = tid * ch;
-                let cnt = dst_ch.len() / FALCON_N;
-                let hu = &h_u16;
-                let ntt_ref = &ntt12289;
-                s.spawn(move || {
-                    let mut buf = [0i32; FALCON_N];
-                    for li in 0..cnt {
-                        let i = start + li;
-                        let dst = &mut dst_ch[li * FALCON_N..(li + 1) * FALCON_N];
-                        let src = &hu[i * FALCON_N..(i + 1) * FALCON_N];
-                        for j in 0..FALCON_N {
-                            buf[j] = src[j] as i32;
-                        }
-                        ntt_ref.forward(&mut buf);
-                        for j in 0..FALCON_N {
-                            dst[j] = (buf[j] as i64).rem_euclid(FALCON_Q) as u16;
-                        }
-                    }
-                });
-            }
+        let h_ntt_gl: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
+            let poly: &[i64; FALCON_N] = h_centered[i * FALCON_N..(i + 1) * FALCON_N]
+                .try_into()
+                .unwrap();
+            forward_i64_gl512(&self.ntt_gl512, poly)
         });
-        let st_h = pcs.commit_h(&h_centered);
-        let comm_h = st_h.comm.clone();
-        let mut tr = Transcript::new(b"peregrine_epoch_registry_v4");
-        tr.absorb_bytes(b"comm_h", &comm_h.digest);
-        tr.absorb_i64_slice(b"h_flat", &h_flat);
+
+        let mut h_half = vec![0i64; 4 * m_sig];
+        h_half[..m_sig].copy_from_slice(&h_centered);
+        let right_state = commit_half(&self.pcs_epoch, &h_half, cfg);
+
+        let mut tr = Transcript::new(b"peregrine_v5_epoch_registry");
+        right_state.root.absorb_into(b"u_h", &mut tr);
+        tr.absorb_i64_slice(b"h_centered", &h_centered);
         let epoch_pk_digest = tr.challenge_seed(b"epoch_pk_digest");
-        Self {
-            n_validators,
+
+        EpochRegistry {
+            n_validators: self.n_sigs,
             epoch_pk_digest,
-            comm_h,
-            st_h,
-            h_flat,
-            h_u16,
-            h_ntt,
+            right_state,
             h_centered,
+            h_ntt_gl,
         }
     }
 
-    pub fn verifier_key(&self) -> EpochVerifierKey {
+    /// Extract the compact verifier key from an [`EpochRegistry`].
+    pub fn epoch_verifier_key(reg: &EpochRegistry) -> EpochVerifierKey {
         EpochVerifierKey {
-            n_validators: self.n_validators,
-            epoch_pk_digest: self.epoch_pk_digest,
-            comm_h: self.comm_h.clone(),
+            n_validators: reg.n_validators,
+            epoch_pk_digest: reg.epoch_pk_digest,
+            u_h: reg.right_state.root.clone(),
         }
     }
-}
 
-/// Succinct O(log N)-verifiable epoch-mode aggregate proof (Full 2-Stage Kestrel + Joint SKN!).
-#[derive(Clone, Debug)]
-pub struct EpochPeregrineProof {
-    /// ONE `3.00 KiB` Goldilocks-only Ring Module-SIS commitment to column-stacked `[S1 | S2 | E]`!
-    pub comm_w: KestrelCommit,
-    /// ONE `4.00 KiB` joint 128-bit `(32x32)` Structured Kane-Nelson norm projection `M_top([SKN(S1), SKN(S2), SKN(E)])`!
-    pub p_w: Vec<i64>,
-    /// Prime 0 (`12289`, `F_{12289^{10}}`) unified degree-3 sumcheck (Falcon ring + norm + SKN)
-    pub sc_p0: UnifiedSumcheckProof,
-    /// Prime 1 (`Goldilocks`, `F_{p^2}`) unified degree-3 sumcheck (norm + SKN, ZERO ring weights!)
-    pub sc_p1: UnifiedSumcheckProofGl2,
-    /// Offloaded public-key ring-weight check: proves `w_ring_eval == <weight, H>` in Prime 0 (`mod 12289`)
-    pub w_ring_eval: ExtElem,
-    pub sc_pk_offload: SumcheckProofDeg2,
-    /// Full 2-Stage Kestrel pure-linear opening settling `(S1, S2, E, H)` across `(ch0, ch_h, ch1)`!
-    pub kestrel_open: KestrelOpening,
-}
 
-impl EpochPeregrineProof {
-    /// Exact honest wire size in bytes (including `comm_w`, `p_w`, all 3 sumchecks, and `kestrel_open`!).
-    pub fn approx_wire_bytes(&self, _params: &PeregrineParams) -> usize {
-        let sz_comm = GlSisNode::wire_bytes(); // 3.00 KiB
-        let sz_jl = self.p_w.len() * 4;        // 4.00 KiB (i32 enforced by verifier!)
-        let bpe0 = EXT_ELEM_WIRE_BYTES;        // 17 B exact base-12289 packing (12289^10 < 2^136)
-        let sz_sc0 = self.sc_p0.rounds.len() * 3 * bpe0 + 3 * bpe0;
-        let sz_sc1 = self.sc_p1.rounds.len() * 3 * 16 + 3 * 16;
-        let sz_offload = bpe0 + self.sc_pk_offload.rounds.len() * 2 * bpe0 + 2 * bpe0;
-        let sz_open = self.kestrel_open.wire_bytes();
-        sz_comm + sz_jl + sz_sc0 + sz_sc1 + sz_offload + sz_open
+    // =========================================================================
+    // B. Epoch-Registry Mode (0 raw public keys on verifier, Split-Root Kestrel PCS)
+    // =========================================================================
+
+    /// Aggregate `n_sigs` Falcon-512 signatures against a precommitted [`EpochRegistry`]
+    /// (common target `target_c`, verifier holds ONLY `EpochVerifierKey`).
+    pub fn aggregate_epoch(
+        &self,
+        reg: &EpochRegistry,
+        target_c: &[i64; FALCON_N],
+        bitmask: &[bool],
+        sigs: &[Option<FalconSignature>],
+        cfg: &ProverConfig,
+    ) -> Result<EpochProof, VerifyError> {
+        assert_eq!(reg.n_validators, self.n_sigs);
+        assert_eq!(bitmask.len(), self.n_sigs);
+        assert_eq!(sigs.len(), self.n_sigs);
+
+        talon_math::config::with_threads(cfg.threads, || {
+            let mut tc_centered = [0i64; FALCON_N];
+            for j in 0..FALCON_N {
+                let m = target_c[j].rem_euclid(FALCON_Q);
+                tc_centered[j] = if m > 6144 { m - FALCON_Q } else { m };
+            }
+            let targets_c = vec![tc_centered; self.n_sigs];
+            let w_left = self.build_witness_vec(&reg.h_ntt_gl, &targets_c, bitmask, sigs)?;
+            let left_state = commit_half(&self.pcs_epoch, &w_left, cfg);
+
+            let mut tr = Transcript::new(b"peregrine_v5_epoch");
+            absorb_epoch_statement(&mut tr, &reg.epoch_pk_digest, &reg.right_state.root, &tc_centered, bitmask);
+            left_state.root.absorb_into(b"u_w", &mut tr);
+
+            let m_w = w_left.len();
+            let (proj, y0, z_blocks) = Bin1Proj2Level::sample_and_apply_resampled_with_z(
+                &mut tr,
+                b"p5_bin1",
+                &w_left,
+                m_w,
+                m_w,
+                self.beta_0,
+            );
+            tr.absorb_bytes(b"p5_b1_nonce", &proj.nonce.to_le_bytes());
+            absorb_kn_y(b"p5_b1_y0", &y0, &mut tr);
+
+            let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
+            let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
+            let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"p5_arcoef", 9);
+            let eta_vec = challenge_q64_ext_vec(&mut tr, b"p5_eta", BIN1_OUT);
+            let eta_bin1: [Q64Ext; BIN1_OUT] = eta_vec.try_into().unwrap();
+            let gamma_ring = challenge_q64_ext(&mut tr, b"p5_gring");
+            let gamma_bin1 = challenge_q64_ext(&mut tr, b"p5_gbin1");
+
+            let mut eq_norm = build_eq_table_q64_lsb(&alpha_norm);
+            let mut eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
+            for i in 0..self.n_sigs {
+                if !bitmask[i] {
+                    eq_norm[i] = Q64Ext::ZERO;
+                    eq_rsig[i] = Q64Ext::ZERO;
+                }
+            }
+            let eq_rcoef: [Q64Ext; FALCON_N] =
+                build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let h_tilde = self.build_h_tilde(&reg.h_ntt_gl, &eq_rcoef);
+
+            let m_sig = self.n_sigs * FALCON_N;
+            let piop = prove_unified_piop_q64(
+                self.n_sigs,
+                &w_left[0..m_sig],
+                &w_left[m_sig..2 * m_sig],
+                &w_left[2 * m_sig..3 * m_sig],
+                &w_left[3 * m_sig..4 * m_sig],
+                h_tilde,
+                eq_norm,
+                eq_rsig,
+                &eq_rcoef,
+                gamma_ring,
+                &proj,
+                &z_blocks,
+                &eta_bin1,
+                gamma_bin1,
+                &mut tr,
+                b"p5_sc",
+            );
+
+            absorb_quad_finals(&mut tr, &piop.proof);
+            absorb_u64s(&mut tr, b"p5_vht", &[piop.v_htilde.c0, piop.v_htilde.c1]);
+            let r_quad = challenge_q64_ext_vec(&mut tr, b"p5_rquad", 2);
+            let batch_h = challenge_q64_ext(&mut tr, b"p5_batch_h");
+            let eq_q = build_eq_table_q64_lsb(&r_quad);
+
+            let r_coef = &piop.r_lsb[..9];
+            let r_sig = &piop.r_lsb[9..];
+            let eq_r_coef: [Q64Ext; FALCON_N] =
+                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
+
+            // Fold `w_at_r_sig` across the 4 quadrants into one 512-element vector `w_quad_512`
+            let mut w_quad_512 = vec![Q64Ext::ZERO; FALCON_N];
+            for b in 0..FALCON_N {
+                w_quad_512[b] = eq_q[0]
+                    .mul(piop.w_at_r_sig[0][b])
+                    .add(eq_q[1].mul(piop.w_at_r_sig[1][b]))
+                    .add(eq_q[2].mul(piop.w_at_r_sig[2][b]))
+                    .add(eq_q[3].mul(piop.w_at_r_sig[3][b]));
+            }
+            // Fold `H` across `r_sig` into one 512-element vector `h_at_r_sig` (parallel!)
+            let eq_r_sig = build_eq_table_q64_lsb(r_sig);
+            let nt = num_threads().min(self.n_sigs).max(1);
+            let ch = self.n_sigs.div_ceil(nt);
+            let mut h_parts = vec![vec![Q64ExtAcc::ZERO; FALCON_N]; nt];
+            par_scope(|scope| {
+                for (tid, slot) in h_parts.iter_mut().enumerate() {
+                    let s_start = tid * ch;
+                    let s_end = (s_start + ch).min(self.n_sigs);
+                    let h_ref = reg.h_centered.as_slice();
+                    let es_ref = eq_r_sig.as_slice();
+                    scope.spawn(move || {
+                        for i in s_start..s_end {
+                            let es = es_ref[i];
+                            let row = &h_ref[i * FALCON_N..(i + 1) * FALCON_N];
+                            for b in 0..FALCON_N {
+                                slot[b].add_scaled_i64(es, row[b]);
+                            }
+                        }
+                    });
+                }
+            });
+            let mut h_at_r_sig = vec![Q64Ext::ZERO; FALCON_N];
+            for b in 0..FALCON_N {
+                let mut acc = Q64ExtAcc::ZERO;
+                for part in &h_parts {
+                    acc.add_assign(part[b].finalize());
+                }
+                h_at_r_sig[b] = acc.finalize();
+            }
+
+            // 9-round degree-2 offload batching sumcheck on `eq(r_coef) * w_quad + batch_h * u_ring * h`
+            let u_scaled: Vec<Q64Ext> = u_ring.iter().map(|&u| u.mul(batch_h)).collect();
+            let (sc_offload, r_b_lsb) = prove_offload_batch_9(
+                &eq_r_coef,
+                &w_quad_512,
+                &u_scaled,
+                &h_at_r_sig,
+                &mut tr,
+                b"p5_off",
+            );
+
+            absorb_u64s(
+                &mut tr,
+                b"p5_off_fin",
+                &[
+                    sc_offload.final_w.c0,
+                    sc_offload.final_w.c1,
+                    sc_offload.final_h.c0,
+                    sc_offload.final_h.c1,
+                ],
+            );
+            let r_half = challenge_q64_ext(&mut tr, b"p5_rhalf");
+            let claim_left = sc_offload.final_w;
+            let claim_right = eq_q[0].mul(sc_offload.final_h);
+            let claim_full = Q64Ext::ONE
+                .sub(r_half)
+                .mul(claim_left)
+                .add(r_half.mul(claim_right));
+
+            let mut r_full = Vec::with_capacity(self.log_n + 12);
+            r_full.extend_from_slice(&r_b_lsb);
+            r_full.extend_from_slice(r_sig);
+            r_full.extend_from_slice(&r_quad);
+            r_full.push(r_half);
+            let bridge_seed = tr.challenge_seed(b"p5_pcs_seed");
+
+            // Assemble full Split-Root witness `[w_left || h_centered || 0...]`
+            let mut w_full = vec![0i64; 8 * m_sig];
+            w_full[..4 * m_sig].copy_from_slice(&w_left);
+            w_full[4 * m_sig..5 * m_sig].copy_from_slice(&reg.h_centered);
+
+            let pcs_proof = open_split_with_seed(
+                &self.pcs_epoch,
+                &left_state,
+                &reg.right_state,
+                &w_full,
+                &r_full,
+                claim_full,
+                &bridge_seed,
+                cfg,
+            );
+
+            Ok(EpochProof {
+                u_w: left_state.root,
+                bin1_nonce: proj.nonce,
+                y0,
+                sc_unified: piop.proof,
+                v_htilde: piop.v_htilde,
+                sc_offload,
+                pcs_proof,
+            })
+        })
     }
+
+    /// Verify an Epoch-mode Peregrine v5 proof with ZERO raw public keys (`EpochVerifierKey` only!).
+    pub fn verify_epoch(
+        &self,
+        vk: &EpochVerifierKey,
+        target_c: &[i64; FALCON_N],
+        bitmask: &[bool],
+        proof: &EpochProof,
+        cfg: &ProverConfig,
+    ) -> Result<(), VerifyError> {
+        if vk.n_validators != self.n_sigs || bitmask.len() != self.n_sigs {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: epoch input length mismatch",
+            ));
+        }
+        if proof.y0.len() != BIN1_OUT {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: epoch y0 length mismatch",
+            ));
+        }
+        if proof.sc_unified.rounds.len() != self.log_n + 9 || proof.sc_offload.rounds.len() != 9 {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: epoch sumcheck round count mismatch",
+            ));
+        }
+
+        talon_math::config::with_threads(cfg.threads, || {
+            let mut tc_centered = [0i64; FALCON_N];
+            for j in 0..FALCON_N {
+                let m = target_c[j].rem_euclid(FALCON_Q);
+                tc_centered[j] = if m > 6144 { m - FALCON_Q } else { m };
+            }
+
+            let mut tr = Transcript::new(b"peregrine_v5_epoch");
+            absorb_epoch_statement(&mut tr, &vk.epoch_pk_digest, &vk.u_h, &tc_centered, bitmask);
+            proof.u_w.absorb_into(b"u_w", &mut tr);
+
+            let m_w = 4 * self.n_sigs * FALCON_N;
+            let seed1 = tr.challenge_seed(b"p5_bin1");
+            let seed2 = tr.challenge_seed(b"p5_bin1");
+            let proj = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w);
+            tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
+            absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
+            let max_sq =
+                BIN1_2L_NORM_SQ_NUM.saturating_mul(self.beta_0.saturating_mul(self.beta_0));
+            if l2_norm_sq_i64(&proof.y0) > max_sq {
+                return Err(VerifyError::VerificationFailed(
+                    "peregrine: Bin1^(2) norm bound exceeded",
+                ));
+            }
+
+            let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
+            let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
+            let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"p5_arcoef", 9);
+            let eta_vec = challenge_q64_ext_vec(&mut tr, b"p5_eta", BIN1_OUT);
+            let eta_bin1: [Q64Ext; BIN1_OUT] = eta_vec.try_into().unwrap();
+            let gamma_ring = challenge_q64_ext(&mut tr, b"p5_gring");
+            let gamma_bin1 = challenge_q64_ext(&mut tr, b"p5_gbin1");
+
+            let eq_rcoef: [Q64Ext; FALCON_N] =
+                build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let mut c_dot = Q64ExtAcc::ZERO;
+            for j in 0..FALCON_N {
+                c_dot.add_scaled_i64(eq_rcoef[j], tc_centered[j]);
+            }
+            let c_dot_val = c_dot.finalize();
+
+            let (active_norm_w, active_rsig_w) = if bitmask.iter().all(|&b| b) {
+                (Q64Ext::ONE, Q64Ext::ONE)
+            } else {
+                let eq_norm = build_eq_table_q64_lsb(&alpha_norm);
+                let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
+                let mut an = Q64ExtAcc::ZERO;
+                let mut ar = Q64ExtAcc::ZERO;
+                for i in 0..self.n_sigs {
+                    if bitmask[i] {
+                        an.add_assign(eq_norm[i]);
+                        ar.add_assign(eq_rsig[i]);
+                    }
+                }
+                (an.finalize(), ar.finalize())
+            };
+
+            let norm_rhs = active_norm_w.scale_base(FALCON_BETA_SQ);
+            let ring_rhs = active_rsig_w.mul(c_dot_val);
+            let mut bin1_rhs = Q64ExtAcc::ZERO;
+            for k in 0..BIN1_OUT {
+                bin1_rhs.add_scaled_i64(eta_bin1[k], proof.y0[k]);
+            }
+            let init_claim = norm_rhs
+                .add(gamma_ring.mul(ring_rhs))
+                .add(gamma_bin1.mul(bin1_rhs.finalize()));
+
+            let (ch_msb, final_claim) = verify_deg3_rounds_q64(
+                &proof.sc_unified.rounds,
+                init_claim,
+                &mut tr,
+                b"p5_sc",
+            );
+            let mut r_lsb = ch_msb;
+            r_lsb.reverse();
+            let r_coef = &r_lsb[..9];
+            let r_sig = &r_lsb[9..];
+
+            let sc = &proof.sc_unified;
+            let en_at_r = eval_masked_eq_q64(&alpha_norm, bitmask, r_sig);
+            let es_at_r = eval_masked_eq_q64(&alpha_rsig, bitmask, r_sig);
+            let ec_at_r = eval_eq_q64_lsb(&alpha_rcoef, r_coef);
+            let bin1_inner = proj.eval_transpose_weighted_4quads_q64(
+                &eta_bin1,
+                &r_lsb,
+                &[sc.final_s1, sc.final_s2, sc.final_k, sc.final_e],
+            );
+
+            let expected_final = compute_unified_final_rhs(
+                en_at_r,
+                es_at_r,
+                ec_at_r,
+                proof.v_htilde,
+                gamma_ring,
+                gamma_bin1,
+                bin1_inner,
+                sc,
+            );
+            if expected_final != final_claim {
+                return Err(VerifyError::VerificationFailed(
+                    "peregrine: unified epoch sumcheck final mismatch",
+                ));
+            }
+
+            absorb_quad_finals(&mut tr, sc);
+            absorb_u64s(&mut tr, b"p5_vht", &[proof.v_htilde.c0, proof.v_htilde.c1]);
+            let r_quad = challenge_q64_ext_vec(&mut tr, b"p5_rquad", 2);
+            let batch_h = challenge_q64_ext(&mut tr, b"p5_batch_h");
+            let eq_q = build_eq_table_q64_lsb(&r_quad);
+            let v_w = eq_q[0]
+                .mul(sc.final_s1)
+                .add(eq_q[1].mul(sc.final_s2))
+                .add(eq_q[2].mul(sc.final_k))
+                .add(eq_q[3].mul(sc.final_e));
+            let offload_init = v_w.add(batch_h.mul(proof.v_htilde));
+
+            let (r_b_lsb, offload_final) = verify_offload_batch_9(
+                &proof.sc_offload.rounds,
+                offload_init,
+                &mut tr,
+                b"p5_off",
+            );
+            let eq_r_coef: [Q64Ext; FALCON_N] =
+                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
+            let eq_rb = build_eq_table_q64_lsb(&r_b_lsb);
+            let mut u_at_rb = Q64ExtAcc::ZERO;
+            for b in 0..FALCON_N {
+                u_at_rb.add_mul(eq_rb[b], u_ring[b]);
+            }
+            let eq_rcoef_at_rb = eval_eq_q64_lsb(r_coef, &r_b_lsb);
+            let expected_offload = eq_rcoef_at_rb
+                .mul(proof.sc_offload.final_w)
+                .add(batch_h.mul(u_at_rb.finalize()).mul(proof.sc_offload.final_h));
+            if expected_offload != offload_final {
+                return Err(VerifyError::VerificationFailed(
+                    "peregrine: offload batch sumcheck final mismatch",
+                ));
+            }
+
+            absorb_u64s(
+                &mut tr,
+                b"p5_off_fin",
+                &[
+                    proof.sc_offload.final_w.c0,
+                    proof.sc_offload.final_w.c1,
+                    proof.sc_offload.final_h.c0,
+                    proof.sc_offload.final_h.c1,
+                ],
+            );
+            let r_half = challenge_q64_ext(&mut tr, b"p5_rhalf");
+            let claim_left = proof.sc_offload.final_w;
+            let claim_right = eq_q[0].mul(proof.sc_offload.final_h);
+            let claim_full = Q64Ext::ONE
+                .sub(r_half)
+                .mul(claim_left)
+                .add(r_half.mul(claim_right));
+
+            let mut r_full = Vec::with_capacity(self.log_n + 12);
+            r_full.extend_from_slice(&r_b_lsb);
+            r_full.extend_from_slice(r_sig);
+            r_full.extend_from_slice(&r_quad);
+            r_full.push(r_half);
+            let bridge_seed = tr.challenge_seed(b"p5_pcs_seed");
+
+            verify_split_with_seed(
+                &self.pcs_epoch,
+                &proof.u_w,
+                &vk.u_h,
+                &r_full,
+                claim_full,
+                &proof.pcs_proof,
+                &bridge_seed,
+                cfg,
+            )
+            .map_err(|_| {
+                VerifyError::VerificationFailed("peregrine: Kestrel split verify failed")
+            })
+        })
+    }
+}
+
+/// 9-round LSB-first degree-2 sumcheck proving `<a0, b0> + <a1, b1> = claim` over `512` elements.
+fn prove_offload_batch_9(
+    a0_in: &[Q64Ext],
+    b0_in: &[Q64Ext],
+    a1_in: &[Q64Ext],
+    b1_in: &[Q64Ext],
+    tr: &mut Transcript,
+    label: &[u8],
+) -> (OffloadBatchProofQ64, Vec<Q64Ext>) {
+    let mut a0 = a0_in.to_vec();
+    let mut b0 = b0_in.to_vec();
+    let mut a1 = a1_in.to_vec();
+    let mut b1 = b1_in.to_vec();
+    let mut rounds = Vec::with_capacity(9);
+    let mut ch = Vec::with_capacity(9);
+
+    for _ in 0..9 {
+        let half = a0.len() / 2;
+        let mut g0 = Q64ExtAcc::ZERO;
+        let mut g2 = Q64ExtAcc::ZERO;
+        for i in 0..half {
+            let p0 = 2 * i;
+            let p1 = 2 * i + 1;
+            g0.add_mul(a0[p0], b0[p0]);
+            g0.add_mul(a1[p0], b1[p0]);
+            let a0_2 = a0[p1].add(a0[p1]).sub(a0[p0]);
+            let b0_2 = b0[p1].add(b0[p1]).sub(b0[p0]);
+            let a1_2 = a1[p1].add(a1[p1]).sub(a1[p0]);
+            let b1_2 = b1[p1].add(b1[p1]).sub(b1[p0]);
+            g2.add_mul(a0_2, b0_2);
+            g2.add_mul(a1_2, b1_2);
+        }
+        let g0 = g0.finalize();
+        let g2 = g2.finalize();
+        absorb_u64s(tr, label, &[g0.c0, g0.c1, g2.c0, g2.c1]);
+        let r = challenge_q64_ext(tr, label);
+        rounds.push(SumcheckRoundDeg2Q64 { g0, g2 });
+        ch.push(r);
+
+        let fold_lsb = |v: &[Q64Ext]| -> Vec<Q64Ext> {
+            (0..half)
+                .map(|i| v[2 * i].add(r.mul(v[2 * i + 1].sub(v[2 * i]))))
+                .collect()
+        };
+        a0 = fold_lsb(&a0);
+        b0 = fold_lsb(&b0);
+        a1 = fold_lsb(&a1);
+        b1 = fold_lsb(&b1);
+    }
+
+    (
+        OffloadBatchProofQ64 {
+            rounds,
+            final_w: b0[0],
+            final_h: b1[0],
+        },
+        ch,
+    )
+}
+
+fn verify_offload_batch_9(
+    rounds: &[SumcheckRoundDeg2Q64],
+    initial_claim: Q64Ext,
+    tr: &mut Transcript,
+    label: &[u8],
+) -> (Vec<Q64Ext>, Q64Ext) {
+    const INV2: u64 = talon_math::field::q64::Q64_P.div_ceil(2);
+    let mut claim = initial_claim;
+    let mut ch = Vec::with_capacity(rounds.len());
+    for rd in rounds {
+        let g1 = claim.sub(rd.g0);
+        absorb_u64s(tr, label, &[rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1]);
+        let r = challenge_q64_ext(tr, label);
+        // Quadratic Lagrange interpolation at `r` from `(g0, g1, g2)`:
+        let r_m1 = r.sub(Q64Ext::ONE);
+        let r_m2 = r.sub(Q64Ext::from_base(2));
+        let l0 = r_m1.mul(r_m2).scale_base(INV2);
+        let l1 = r.mul(r_m2).neg();
+        let l2 = r.mul(r_m1).scale_base(INV2);
+        claim = rd.g0.mul(l0).add(g1.mul(l1)).add(rd.g2.mul(l2));
+        ch.push(r);
+    }
+    (ch, claim)
 }
 

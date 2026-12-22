@@ -1,36 +1,43 @@
-//! Peregrine v4 (Full 2-Stage Kestrel Pure-Linear Compression + 77.59-Bit 2-Prime CRT + Joint 128-Bit SKN):
-//! Ultra-Compact, O(log N)-Verifiable Post-Quantum Falcon-512 Signature Aggregator.
+//! # `peregrine`
 //!
-//! Architecture:
-//! - **2-Prime 77.59-Bit Native Falcon-Goldilocks CRT:**
-//!   `Q_FG = 12289 * (2^64 - 2^32 + 1) ~ 2^77.59` (`35.98` bits of headroom above 32K Falcon norm sum).
-//!   ONLY 2 MSB-first deferred-projection unified sumchecks (`sc_p0` over `F_{12289^{10}}` and
-//!   `sc_p1` over Goldilocks `Gl2`).
-//! - **Single Joint 128-Bit `(32x32)` Structured Kane-Nelson Projection (`4.00 KiB`):**
-//!   Compresses `[SKN(S1) || SKN(S2) || SKN(E)]` via a top-level `(32x32)` Kane-Nelson matrix `M_top`
-//!   into ONE `1024`-entry `p_w` vector (`4.00 KiB`, saving `8.00 KiB` with `0.05 ms` overhead!).
-//! - **Full 2-Stage Kestrel Pure-Linear Ring Module-SIS PCS (`KestrelPcs`):**
-//!   Zero LaBRADOR, zero `O(r^2)` quadratic garbage polynomials, zero inner JL projections!
-//!   Commits column-stacked `[S1 | S2 | E]` into ONE `3.00 KiB` Goldilocks-only root (`comm_w`) over
-//!   the jointly irreducible rings `R_64 = Z_{p_GL}[Y]/(Y^64 + Y^11 + Y^9 - Y^2 + 1)` (`kappa = 6`)
-//!   and `R_32 = Z_{p_GL}[Y]/(Y^32 + Y^13 - Y^11 + Y + 1)` (`kappa = 12`) — both `n_SIS = 384`,
-//!   giving **145.6 bits classical / 132.1 bits Post-Quantum** Core-SVP security at the verifier-enforced
-//!   `||leaf||_2 <= 2^22` (`21-bit` packed leaf) — compressing to **~60 KiB at Ethereum 32K scale**!
+//! **Peregrine**: Single-field $\F_{q_{64}^2}$ Falcon-512 post-quantum signature aggregation
+//! backed directly by formally extracted [`kestrel_pcs`].
+//!
+//! Eliminates both $\F_{12289^{10}}$ and 2-prime CRT via exact integer Falcon quotients
+//! $k_i = (s_{1,i} + h_i \star_{512} s_{2,i} - c_i) / 12289 \in \Z\[X\]/(X^{512}+1)$ and
+//! Lean-verified 2-level $\mathrm{Bin}_1^{(2)}$ norm extraction (`< 6×` slack, zero wrap-around mod $q_{64}$).
+//!
+//! Supports two verifier models sharing byte-identical `kestrel-pcs` commitments:
+//! - **Streaming-PK mode** ([`Peregrine::aggregate_streaming`] / [`Peregrine::verify_streaming`]
+//!   and compact `i16` [`Peregrine::aggregate_streaming_i16`] / [`Peregrine::verify_streaming_i16`]):
+//!   per-record distinct public keys & common or per-record targets, zero epoch registry.
+//! - **Epoch-registry mode** ([`EpochRegistry`] + [`Peregrine::aggregate_epoch`] / [`Peregrine::verify_epoch`]):
+//!   precommitted validator set via `kestrel-pcs` Split-Root opening (zero raw public keys on verifier).
 
-
-mod aggregator;
-mod deferred_sc;
 mod epoch;
 pub mod error;
-mod pcs_2stage;
+pub mod ntt_ring;
+pub mod piop;
+mod statement;
+mod streaming;
+#[cfg(test)]
+mod tests;
 pub mod wire;
 
-pub use aggregator::{PeregrineAggregator, PeregrineProof};
-pub use epoch::{EpochPeregrineProof, EpochRegistry, EpochVerifierKey};
-pub use error::VerifyError;
-
-use talon_math::field::ext_field::ExtFieldParams;
+use kestrel_pcs::{
+    KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode,
+    TailMode,
+};
+use talon_math::config::{num_threads, par_scope};
+use talon_math::field::goldilocks::GlNttPlan;
+use talon_math::field::q64::{Q64Ext, SumcheckRoundDeg2Q64};
 use talon_math::ring::ntt::NttPlan;
+
+pub use error::VerifyError;
+use ntt_ring::{
+    compute_falcon_quotient_gl, compute_h_tilde_from_hat, precompute_eq_coef_limbs_hat,
+};
+use piop::UnifiedSumcheckProofQ64;
 
 pub const FALCON_N: usize = 512;
 pub const FALCON_Q: i64 = 12289;
@@ -132,220 +139,243 @@ impl FalconSignature {
     }
 }
 
+
+/// 9-round degree-2 offload batching proof aligning `W_sig(r_sig, ·)` and `H(r_sig, ·)`
+/// at a single shared 9-bit point `r_b` (`288 + 32 = 320` wire bytes).
 #[derive(Clone, Debug)]
-pub struct PeregrineParams {
-    pub fp0: ExtFieldParams,
+pub struct OffloadBatchProofQ64 {
+    pub rounds: Vec<SumcheckRoundDeg2Q64>,
+    pub final_w: Q64Ext,
+    pub final_h: Q64Ext,
+}
+
+/// Streaming targets for [`Peregrine::aggregate_streaming_i16`] / [`Peregrine::verify_streaming_i16`]:
+/// either one shared target polynomial (`Common`, parity with Aerie `--common-salt`) or one distinct
+/// target polynomial per record (`PerRecord`). All entries are centered in `[-6144, 6144]`.
+#[derive(Clone, Copy)]
+pub enum StreamingTargets<'a> {
+    Common(&'a [i16; FALCON_N]),
+    PerRecord(&'a [[i16; FALCON_N]]),
+}
+
+/// Complete Streaming-PK Peregrine v5 proof (exact Aerie verifier model: distinct PKs & targets,
+/// zero epoch registry, formally extracted `kestrel-pcs` opening).
+#[derive(Clone, Debug)]
+pub struct StreamingProof {
+    pub comm_w: KestrelCommitment,
+    pub bin1_nonce: u16,
+    pub y0: Vec<i64>,
+    pub sc_unified: UnifiedSumcheckProofQ64,
+    pub pcs_proof: KestrelProof,
+}
+
+/// Complete Epoch-mode Peregrine v5 proof (zero raw PKs on verifier, `O(log N)` split-root opening).
+#[derive(Clone, Debug)]
+pub struct EpochProof {
+    pub u_w: Q64SisNode,
+    pub bin1_nonce: u16,
+    pub y0: Vec<i64>,
+    pub sc_unified: UnifiedSumcheckProofQ64,
+    pub v_htilde: Q64Ext,
+    pub sc_offload: OffloadBatchProofQ64,
+    pub pcs_proof: KestrelProof,
+}
+
+/// Precomputed once-per-epoch validator public-key registry for `Peregrine`.
+pub struct EpochRegistry {
+    pub n_validators: usize,
+    pub epoch_pk_digest: [u8; 32],
+    pub right_state: KestrelHalfState,
+    pub h_centered: Vec<i64>,
+    pub h_ntt_gl: Vec<[u64; FALCON_N]>,
+}
+
+/// Compact verifier-only epoch view (`epoch_pk_digest` + `Q64SisNode` `u_h` — ZERO raw public keys!).
+#[derive(Clone, Debug)]
+pub struct EpochVerifierKey {
+    pub n_validators: usize,
+    pub epoch_pk_digest: [u8; 32],
+    pub u_h: Q64SisNode,
+}
+
+/// Per-phase wall-clock breakdown for `Peregrine` proving (`--profile`).
+#[derive(Clone, Debug, Default)]
+pub struct PeregrineProfile {
+    pub h_ntt_ms: f64,
+    pub witness_ms: f64,
+    pub commit_ms: f64,
+    pub stmt_hash_ms: f64,
+    pub bin1_ms: f64,
+    pub h_tilde_ms: f64,
+    pub piop_sc_ms: f64,
+    pub offload_ms: f64,
+    pub pcs_open_ms: f64,
+}
+pub struct Peregrine {
     pub n_sigs: usize,
-    pub jl_rows: usize,
-    pub seed: [u8; 32],
+    pub log_n: usize,
+    pub beta_0: u128,
+    pub ntt_gl512: GlNttPlan,
+    pub pcs_streaming: KestrelParams,
+    pub pcs_epoch: KestrelParams,
 }
 
-impl PeregrineParams {
-    pub fn new(n_sigs: usize, jl_rows: usize) -> Self {
-        assert!(
-            n_sigs.is_power_of_two() && n_sigs >= 8,
-            "Peregrine v4 KestrelPcs requires power-of-2 n_sigs >= 8 (s_len >= 4096)"
-        );
+impl Peregrine {
+    /// Setup `Peregrine` choosing the smallest [`KestrelProfile`] meeting `>= 128`-bit PQ Core-SVP
+    /// for BOTH Streaming and Epoch modes.
+    pub fn setup_128bit_pq(seed: &[u8; 32], n_sigs: usize, tail_mode: TailMode) -> Self {
+        for profile in [KestrelProfile::Profile160, KestrelProfile::Profile192] {
+            let agg = Self::setup(seed, n_sigs, profile, tail_mode);
+            let (pq_s, _) = agg.pcs_streaming.core_svp_bits();
+            let (pq_e, _) = agg.pcs_epoch.core_svp_bits();
+            if pq_s >= 128.0 && pq_e >= 128.0 {
+                return agg;
+            }
+        }
+        Self::setup(seed, n_sigs, KestrelProfile::Profile192, tail_mode)
+    }
+
+    /// Setup `Peregrine` for `n_sigs` Falcon-512 signatures (power of 2, `>= 4`)
+    /// with chosen [`KestrelProfile`] and [`TailMode`] (`Ultra`, `Compact32`, `Compact36`, `Q64`).
+    pub fn setup(
+        seed: &[u8; 32],
+        n_sigs: usize,
+        profile: KestrelProfile,
+        tail_mode: TailMode,
+    ) -> Self {
+        assert!(n_sigs.is_power_of_two() && n_sigs >= 4);
+        let log_n = n_sigs.trailing_zeros() as usize;
+        let m_w = 4 * n_sigs * FALCON_N;
+        let m_epoch = 2 * m_w;
+        // Stage-0 `ell_w = 3` covers folded Falcon quotients `|k_i[j]| <= 12000` (`|z_0| < 2^23`).
+        let pcs_streaming =
+            KestrelParams::setup_with_tail_mode(seed, m_w, profile, 3, None, tail_mode);
+        let pcs_epoch =
+            KestrelParams::setup_with_tail_mode(seed, m_epoch, profile, 3, None, tail_mode);
+        // Honest L2 norm headroom for `[S1 | S2 | K | E]`:
+        // `||S1||^2 + ||S2||^2 + ||E||^2 = N * 34_034_726`, `||K||^2 <= N * 512 * 1800^2`.
+        // Even with `< 6x` Bin1^(2) slack, `(6 * beta_0)^2 < 2^52 << q_64` (12+ bits exact headroom!).
+        let per_sig_sq: f64 = (FALCON_BETA_SQ as f64) + (FALCON_N as f64) * 2_000.0 * 2_000.0;
+        let beta_0 = ((n_sigs as f64) * per_sig_sq).sqrt().ceil() as u128;
+
         Self {
-            fp0: ExtFieldParams::F_12289,
             n_sigs,
-            jl_rows,
-            seed: [0xFA; 32],
+            log_n,
+            beta_0,
+            ntt_gl512: GlNttPlan::new(FALCON_N),
+            pcs_streaming,
+            pcs_epoch,
         }
     }
 
-    /// Standard hardened 128-bit PQ parameters (`jl_rows = 1024`, `(32x32)` joint SKN,
-    /// 77.59-bit 2-prime CRT, Full 2-Stage Kestrel `n_SIS = 384` `132.1b PQ` Goldilocks Ring Module-SIS PCS).
-    pub fn new_128bit(n_sigs: usize) -> Self {
-        Self::new(n_sigs, 1024)
-    }
-}
 
+    /// Build witness `[S1 | S2 | K | E]` (`4 * n_sigs * 512` ints) in parallel.
+    fn build_witness_vec(
+        &self,
+        h_ntt_gl: &[[u64; FALCON_N]],
+        targets_centered: &[[i64; FALCON_N]],
+        bitmask: &[bool],
+        sigs: &[Option<FalconSignature>],
+    ) -> Result<Vec<i64>, VerifyError> {
+        let m_sig = self.n_sigs * FALCON_N;
+        let mut w = vec![0i64; 4 * m_sig];
+        let (s1_all, rest) = w.split_at_mut(m_sig);
+        let (s2_all, rest) = rest.split_at_mut(m_sig);
+        let (k_all, e_all) = rest.split_at_mut(m_sig);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use talon_math::field::ext_field::ExtElem;
-    use talon_math::transcript::FastPrng;
+        let nt = num_threads().min(self.n_sigs).max(1);
+        let ch = self.n_sigs.div_ceil(nt);
+        let mut errs = vec![false; nt];
+        let ntt = &self.ntt_gl512;
 
-    fn make_valid_falcon_batch(n_sigs: usize, ntt: &NttPlan) -> (Vec<FalconRecord>, Vec<FalconSignature>) {
-        let mut prng = FastPrng::from_seed(&[0x42; 32], 1);
-        let mut records = Vec::with_capacity(n_sigs);
-        let mut sigs = Vec::with_capacity(n_sigs);
-        for _ in 0..n_sigs {
-            let mut pk_h = [0i64; FALCON_N];
-            let mut s1 = [0i64; FALCON_N];
-            let mut s2 = [0i64; FALCON_N];
-            for j in 0..FALCON_N {
-                pk_h[j] = (prng.next_u64() % FALCON_Q as u64) as i64;
-                s1[j] = ((prng.next_u64() % 301) as i64) - 150;
-                s2[j] = ((prng.next_u64() % 301) as i64) - 150;
+        par_scope(|scope| {
+            for (tid, ((((s1_ch, s2_ch), k_ch), e_ch), err_slot)) in s1_all
+                .chunks_mut(ch * FALCON_N)
+                .zip(s2_all.chunks_mut(ch * FALCON_N))
+                .zip(k_all.chunks_mut(ch * FALCON_N))
+                .zip(e_all.chunks_mut(ch * FALCON_N))
+                .zip(errs.iter_mut())
+                .enumerate()
+            {
+                let start = tid * ch;
+                let cnt = s1_ch.len() / FALCON_N;
+                scope.spawn(move || {
+                    for loc in 0..cnt {
+                        let i = start + loc;
+                        if !bitmask[i] {
+                            continue;
+                        }
+                        let Some(sig) = &sigs[i] else {
+                            *err_slot = true;
+                            return;
+                        };
+                        let mut sq = 0u64;
+                        for j in 0..FALCON_N {
+                            sq = sq.saturating_add((sig.s1[j] * sig.s1[j]) as u64);
+                            sq = sq.saturating_add((sig.s2[j] * sig.s2[j]) as u64);
+                        }
+                        if sq > FALCON_BETA_SQ {
+                            *err_slot = true;
+                            return;
+                        }
+                        let slack = lagrange_four_squares(FALCON_BETA_SQ - sq);
+                        let Some(k_poly) = compute_falcon_quotient_gl(
+                            ntt,
+                            &h_ntt_gl[i],
+                            &sig.s1,
+                            &sig.s2,
+                            &targets_centered[i],
+                        ) else {
+                            *err_slot = true;
+                            return;
+                        };
+                        let off = loc * FALCON_N;
+                        s1_ch[off..off + FALCON_N].copy_from_slice(&sig.s1);
+                        s2_ch[off..off + FALCON_N].copy_from_slice(&sig.s2);
+                        k_ch[off..off + FALCON_N].copy_from_slice(&k_poly);
+                        e_ch[off..off + 4].copy_from_slice(&slack);
+                    }
+                });
             }
-            let h_i32: Vec<i32> = pk_h.iter().map(|&x| x as i32).collect();
-            let s2_i32: Vec<i32> = s2.iter().map(|&x| x as i32).collect();
-            let prod = ntt.negacyclic_mul(&h_i32, &s2_i32);
-            let mut target_c = [0i64; FALCON_N];
-            for j in 0..FALCON_N {
-                target_c[j] = (s1[j] + prod[j] as i64).rem_euclid(FALCON_Q);
+        });
+
+        if errs.iter().any(|&e| e) {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: invalid Falcon signature in batch",
+            ));
+        }
+        Ok(w)
+    }
+
+    /// Compute `h_tilde[0..n_sigs * 512]` in parallel using precomputed `h_ntt_gl` and `eq_coef`.
+    fn build_h_tilde(
+        &self,
+        h_ntt_gl: &[[u64; FALCON_N]],
+        eq_rcoef: &[Q64Ext; FALCON_N],
+    ) -> Vec<Q64Ext> {
+        let eq_hat = precompute_eq_coef_limbs_hat(&self.ntt_gl512, eq_rcoef);
+        let m_sig = self.n_sigs * FALCON_N;
+        let mut h_tilde = vec![Q64Ext::ZERO; m_sig];
+        let nt = num_threads().min(self.n_sigs).max(1);
+        let ch = self.n_sigs.div_ceil(nt);
+        let ntt = &self.ntt_gl512;
+        par_scope(|scope| {
+            for (tid, dst_ch) in h_tilde.chunks_mut(ch * FALCON_N).enumerate() {
+                let start = tid * ch;
+                let cnt = dst_ch.len() / FALCON_N;
+                scope.spawn(move || {
+                    for loc in 0..cnt {
+                        let i = start + loc;
+                        let dst: &mut [Q64Ext; FALCON_N] =
+                            (&mut dst_ch[loc * FALCON_N..(loc + 1) * FALCON_N])
+                                .try_into()
+                                .unwrap();
+                        compute_h_tilde_from_hat(ntt, &h_ntt_gl[i], &eq_hat, dst);
+                    }
+                });
             }
-            let rec = FalconRecord { pk_h, target_c };
-            let sig = FalconSignature { s1, s2 };
-            assert!(sig.verify_native(&rec, ntt));
-            records.push(rec);
-            sigs.push(sig);
-        }
-        (records, sigs)
+        });
+        h_tilde
     }
 
-    #[test]
-    fn test_lagrange_four_squares() {
-        for &n in &[0u64, 1, 7, 15, 1024, 123_456, 7_654_321, FALCON_BETA_SQ] {
-            let [a, b, c, d] = lagrange_four_squares(n);
-            assert_eq!((a * a + b * b + c * c + d * d) as u64, n);
-        }
-    }
-
-    #[test]
-    fn test_peregrine_v4_kestrel_end_to_end_honest_and_forgeries() {
-        let params = PeregrineParams::new_128bit(8);
-        let agg = PeregrineAggregator::setup(params);
-        let (records, sigs) = make_valid_falcon_batch(8, &agg.ntt12289);
-
-        let proof = agg.aggregate(&records, &sigs).expect("honest aggregate");
-        agg.verify(&records, &proof)
-            .expect("honest Peregrine v4 (Full 2-Stage Kestrel + Joint SKN) proof MUST verify!");
-
-        // Forgery 1: wrong target c_0
-        let mut bad_rec = records.clone();
-        bad_rec[0].target_c[0] = (bad_rec[0].target_c[0] + 1) % FALCON_Q;
-        assert!(agg.verify(&bad_rec, &proof).is_err());
-
-        // Forgery 2: wrong public key h_3
-        let mut bad_rec2 = records.clone();
-        bad_rec2[3].pk_h[7] = (bad_rec2[3].pk_h[7] + 1) % FALCON_Q;
-        assert!(agg.verify(&bad_rec2, &proof).is_err());
-
-        // Forgery 3: tampered joint SKN projection
-        let mut bad_pf = proof.clone();
-        bad_pf.p_w[0] += 1;
-        assert!(agg.verify(&records, &bad_pf).is_err());
-
-        // Forgery 4: oversized signature
-        let mut bad_sigs = sigs.clone();
-        bad_sigs[0].s1[0] = 6000;
-        assert!(agg.aggregate(&records, &bad_sigs).is_err());
-
-        // Forgery 5: oversized Kestrel tail leaf entry (breaks 21-bit wire bound!)
-        let mut bad_leaf = proof.clone();
-        bad_leaf.kestrel_open.tail.leaf[0] += 1i64 << 21;
-        assert_eq!(
-            agg.verify(&records, &bad_leaf),
-            Err("kt32 leaf exceeds 21-bit wire bound")
-        );
-    }
-
-    #[test]
-    fn test_peregrine_v4_epoch_registry_kestrel_ologn_verify() {
-        let n_sigs = 16;
-        let params = PeregrineParams::new_128bit(n_sigs);
-        let agg = PeregrineAggregator::setup(params);
-
-        let mut prng = FastPrng::from_seed(&[0x99; 32], 1);
-        let mut common_target = [0i64; FALCON_N];
-        for j in 0..FALCON_N {
-            common_target[j] = (prng.next_u64() % FALCON_Q as u64) as i64;
-        }
-        let mut pks = Vec::with_capacity(n_sigs);
-        let mut bitmask = vec![true; n_sigs];
-        bitmask[3] = false;
-        bitmask[11] = false;
-        let mut sigs = Vec::with_capacity(n_sigs);
-
-        for i in 0..n_sigs {
-            let mut pk_h = [0i64; FALCON_N];
-            for j in 0..FALCON_N {
-                pk_h[j] = (prng.next_u64() % FALCON_Q as u64) as i64;
-            }
-            pks.push(pk_h);
-            if bitmask[i] {
-                let mut s1 = [0i64; FALCON_N];
-                let mut s2 = [0i64; FALCON_N];
-                for j in 0..FALCON_N {
-                    s1[j] = ((prng.next_u64() % 201) as i64) - 100;
-                    s2[j] = ((prng.next_u64() % 201) as i64) - 100;
-                }
-                let mut s2_ntt: Vec<i32> = s2.iter().map(|&x| x as i32).collect();
-                agg.ntt12289.forward(&mut s2_ntt);
-                while s2_ntt.iter().any(|&v| v % 12289 == 0) {
-                    s2[0] += 1;
-                    s2_ntt = s2.iter().map(|&x| x as i32).collect();
-                    agg.ntt12289.forward(&mut s2_ntt);
-                }
-                let mut rhs_ntt: Vec<i32> = (0..FALCON_N)
-                    .map(|j| (common_target[j] - s1[j]).rem_euclid(FALCON_Q) as i32)
-                    .collect();
-                agg.ntt12289.forward(&mut rhs_ntt);
-                let mut h_ntt = vec![0i32; FALCON_N];
-                for slot in 0..FALCON_N {
-                    let inv = talon_math::field::ext_field::mod_inv_const(
-                        (s2_ntt[slot] as i64).rem_euclid(FALCON_Q) as u64,
-                        FALCON_Q as u64,
-                    );
-                    h_ntt[slot] =
-                        (((rhs_ntt[slot] as i64).rem_euclid(FALCON_Q) as u64 * inv) % FALCON_Q as u64)
-                            as i32;
-                }
-                agg.ntt12289.inverse(&mut h_ntt);
-                for j in 0..FALCON_N {
-                    pks[i][j] = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
-                }
-                let sig = FalconSignature { s1, s2 };
-                assert!(sig.verify_native(
-                    &FalconRecord { pk_h: pks[i], target_c: common_target },
-                    &agg.ntt12289
-                ));
-                sigs.push(Some(sig));
-            } else {
-                sigs.push(None);
-            }
-        }
-
-        let registry = EpochRegistry::build(&agg.pcs, &pks);
-        let vk = registry.verifier_key();
-
-        let proof = agg.aggregate_epoch(&registry, &common_target, &bitmask, &sigs).unwrap();
-        agg.verify_epoch(&vk, &common_target, &bitmask, &proof)
-            .expect("honest EpochPeregrine v4 Kestrel proof MUST verify!");
-        // Canonical wire roundtrip + truncation rejection on EpochPeregrineProof!
-        let ebytes = proof.to_bytes();
-        let edec = EpochPeregrineProof::from_bytes(&ebytes).unwrap();
-        agg.verify_epoch(&vk, &common_target, &bitmask, &edec)
-            .expect("wire-decoded EpochPeregrineProof MUST verify!");
-        assert!(EpochPeregrineProof::from_bytes(&ebytes[..ebytes.len() - 1]).is_err());
-
-        // Adversarial 1: flipping a bitmask bit (claiming validator 3 signed!) MUST fail!
-        let mut bad_mask = bitmask.clone();
-        bad_mask[3] = true;
-        assert!(agg.verify_epoch(&vk, &common_target, &bad_mask, &proof).is_err());
-
-        // Adversarial 2: changing block message/target MUST fail!
-        let mut bad_target = common_target;
-        bad_target[0] = (bad_target[0] + 1) % FALCON_Q;
-        assert!(agg.verify_epoch(&vk, &bad_target, &bitmask, &proof).is_err());
-
-        // Adversarial 3: tampering with w_ring_eval MUST fail!
-        let mut bad_pf = proof.clone();
-        bad_pf.w_ring_eval = bad_pf.w_ring_eval.add(ExtElem::one(), agg.params.fp0);
-        assert!(agg.verify_epoch(&vk, &common_target, &bitmask, &bad_pf).is_err());
-
-        // Adversarial 4: tampering with kestrel tail leaf MUST fail!
-        let mut bad_leaf = proof.clone();
-        bad_leaf.kestrel_open.tail.leaf[0] += 1;
-        assert!(agg.verify_epoch(&vk, &common_target, &bitmask, &bad_leaf).is_err());
-
-        // Adversarial 5: tampering with sc_pk_offload.final_b (H eval at ch_h) MUST fail!
-        let mut bad_hb = proof.clone();
-        bad_hb.sc_pk_offload.final_b = bad_hb.sc_pk_offload.final_b.add(ExtElem::one(), agg.params.fp0);
-        assert!(agg.verify_epoch(&vk, &common_target, &bitmask, &bad_hb).is_err());
-    }
 }

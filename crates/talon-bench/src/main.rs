@@ -1,11 +1,12 @@
 //! Unified benchmark CLI for the Talon lattice-ZK suite:
 //! - `pcs`:       Kestrel prime-field KN-reset PCS ($q = 2^{64} - 59$)
+//! - `rokoko`:    Kestrel RoKoko/Akita 32-bit parity sweep (`Fanned`, ablation `Compact36`/`Compact32`, `Tucked`)
 //! - `bin`:       Kestrel-Bin v2 (`120b` PQ, $\kappa_S = 2$, 2p)
 //! - `bin-r1`:    Kestrel-Bin Rank-1 (`R1Strict` 3p & `R1Fast` 2p)
-//! - `peregrine`: Peregrine Falcon-512 signature aggregation (Epoch mode)
+//! - `peregrine`: Peregrine single-field Falcon-512 aggregation (`Stream` Common/PerRecord + `Epoch`)
 //!
 //! Usage:
-//!   talon-bench [--suite pcs|bin|bin-r1|peregrine|all] [--threads N] [--packed] [--profile] [--max-mu N]
+//!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
 
 use std::time::Instant;
 
@@ -18,8 +19,7 @@ use kestrel_pcs::{
     TailMode,
 };
 use peregrine::{
-    EpochRegistry, FalconRecord, FalconSignature, PeregrineAggregator, PeregrineParams, FALCON_N,
-    FALCON_Q,
+    EpochProof, FalconSignature, Peregrine, StreamingProof, StreamingTargets, FALCON_N, FALCON_Q,
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
@@ -44,7 +44,7 @@ fn parse_cli() -> Cli {
         packed: false,
         profile: false,
         max_mu: 26,
-        tail: TailMode::Q64,
+        tail: TailMode::Fanned,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -64,12 +64,12 @@ fn parse_cli() -> Cli {
             }
             "--tail" if i + 1 < args.len() => {
                 cli.tail = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "q64" => TailMode::Q64,
+                    "fanned" | "q64" => TailMode::Fanned,
                     "compact36" => TailMode::Compact36,
                     "compact32" => TailMode::Compact32,
-                    "ultra" => TailMode::Ultra,
+                    "tucked" | "ultra" => TailMode::Tucked,
                     other => {
-                        eprintln!("Unknown --tail '{other}' (expected q64|compact36|compact32|ultra)");
+                        eprintln!("Unknown --tail '{other}' (expected fanned|tucked|compact36|compact32)");
                         std::process::exit(2);
                     }
                 };
@@ -85,7 +85,7 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: talon-bench [--suite pcs|bin|bin-r1|peregrine|all] [--threads N] [--packed] [--profile] [--max-mu N]"
+                    "Usage: talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]"
                 );
                 std::process::exit(0);
             }
@@ -133,16 +133,16 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
         }
 
         for mode in [
-            TailMode::Q64,
+            TailMode::Fanned,
             TailMode::Compact36,
             TailMode::Compact32,
-            TailMode::Ultra,
+            TailMode::Tucked,
         ] {
             let tag = match mode {
-                TailMode::Q64 => "Q64      ",
+                TailMode::Fanned => "Fanned   ",
                 TailMode::Compact36 => "Compact36",
                 TailMode::Compact32 => "Compact32",
-                TailMode::Ultra => "Ultra    ",
+                TailMode::Tucked => "Tucked   ",
             };
             let t_su = Instant::now();
             let params = KestrelParams::setup_with_tail_mode(&seed, m_len, profile, 6, None, mode);
@@ -184,7 +184,7 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
 
 fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
     println!(
-        "\n=== Kestrel A/B/C/D Benchmark: Q64 vs Compact36 (Pure-KN) vs Compact32 vs Ultra (threads={}) ===",
+        "\n=== Kestrel Tail-Compression Ladder: Fanned vs Compact36 vs Compact32 vs Tucked (threads={}) ===",
         cfg.resolved_threads(),
     );
     let seed = [0x42u8; 32];
@@ -224,16 +224,16 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
         }
 
         for mode in [
-            TailMode::Q64,
+            TailMode::Fanned,
             TailMode::Compact36,
             TailMode::Compact32,
-            TailMode::Ultra,
+            TailMode::Tucked,
         ] {
             let tag = match mode {
-                TailMode::Q64 => "Q64      ",
+                TailMode::Fanned => "Fanned   ",
                 TailMode::Compact36 => "Compact36",
                 TailMode::Compact32 => "Compact32",
-                TailMode::Ultra => "Ultra    ",
+                TailMode::Tucked => "Tucked   ",
             };
             let t_su = Instant::now();
             let params = KestrelParams::setup_with_tail_mode(&seed, m_len, profile, ell_w, None, mode);
@@ -468,19 +468,30 @@ fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool, tai
     }
 }
 
-fn bench_peregrine(cfg: &ProverConfig, max_mu: usize) {
+fn bench_peregrine(
+    cfg: &ProverConfig,
+    max_mu: usize,
+    show_prof: bool,
+    tail_filter: Option<TailMode>,
+) {
     println!(
-        "\n=== Peregrine Falcon-512 Epoch Aggregation (threads={}) ===",
-        cfg.resolved_threads()
+        "\n=== Peregrine (Single-Field Q64Ext + Kestrel PCS, threads={}, AVX-512={}) ===",
+        cfg.resolved_threads(),
+        talon_math::arch::avx512::has_avx512_q64(),
     );
+    let seed = [0x99u8; 32];
+    let ntt12289 = talon_math::ring::ntt::NttPlan::new(FALCON_Q as u32, FALCON_N);
+    let modes: Vec<TailMode> = match tail_filter {
+        Some(m) => vec![m],
+        None => vec![TailMode::Fanned, TailMode::Tucked],
+    };
+
     talon_math::config::with_threads(cfg.threads, || {
-        for &n_sigs in &[256usize, 4096, 32768] {
+        for &n_sigs in &[256usize, 1024, 4096, 32768] {
             let log_n = n_sigs.trailing_zeros() as usize;
             if log_n + 9 > max_mu {
                 continue;
             }
-            let params = PeregrineParams::new_128bit(n_sigs);
-            let agg = PeregrineAggregator::setup(params);
             let mut prng = FastPrng::from_seed(&[0x77u8; 32], n_sigs as u64);
             let mut target = [0i64; FALCON_N];
             for c in &mut target {
@@ -490,7 +501,7 @@ fn bench_peregrine(cfg: &ProverConfig, max_mu: usize) {
             for j in 0..FALCON_N {
                 target_ntt[j] = target[j] as i32;
             }
-            agg.ntt12289.forward(&mut target_ntt);
+            ntt12289.forward(&mut target_ntt);
 
             let mut pks = vec![[0i64; FALCON_N]; n_sigs];
             let bitmask = vec![true; n_sigs];
@@ -508,14 +519,14 @@ fn bench_peregrine(cfg: &ProverConfig, max_mu: usize) {
                     s1_ntt[j] = s1[j] as i32;
                     s2_ntt[j] = s2[j] as i32;
                 }
-                agg.ntt12289.forward(&mut s1_ntt);
-                agg.ntt12289.forward(&mut s2_ntt);
+                ntt12289.forward(&mut s1_ntt);
+                ntt12289.forward(&mut s2_ntt);
                 while s2_ntt.iter().any(|&v| (v as i64).rem_euclid(FALCON_Q) == 0) {
                     s2[0] += 1;
                     for j in 0..FALCON_N {
                         s2_ntt[j] = s2[j] as i32;
                     }
-                    agg.ntt12289.forward(&mut s2_ntt);
+                    ntt12289.forward(&mut s2_ntt);
                 }
                 let mut h_ntt = [0i32; FALCON_N];
                 for j in 0..FALCON_N {
@@ -524,44 +535,164 @@ fn bench_peregrine(cfg: &ProverConfig, max_mu: usize) {
                     let inv = mod_inv_const(s2v as u64, FALCON_Q as u64) as i64;
                     h_ntt[j] = ((num * inv) % FALCON_Q) as i32;
                 }
-                agg.ntt12289.inverse(&mut h_ntt);
+                ntt12289.inverse(&mut h_ntt);
                 for j in 0..FALCON_N {
                     pks[i][j] = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
                 }
-                let sig = FalconSignature { s1, s2 };
-                debug_assert!(sig.verify_native(
-                    &FalconRecord {
-                        pk_h: pks[i],
-                        target_c: target
-                    },
-                    &agg.ntt12289
-                ));
-                sigs.push(Some(sig));
+                sigs.push(Some(FalconSignature { s1, s2 }));
             }
+            let pks_i16: Vec<[i16; FALCON_N]> = pks
+                .iter()
+                .map(|pk| {
+                    std::array::from_fn(|j| {
+                        let m = pk[j].rem_euclid(FALCON_Q);
+                        (if m > 6144 { m - FALCON_Q } else { m }) as i16
+                    })
+                })
+                .collect();
+            let target_i16: [i16; FALCON_N] = std::array::from_fn(|j| {
+                let m = target[j].rem_euclid(FALCON_Q);
+                (if m > 6144 { m - FALCON_Q } else { m }) as i16
+            });
+            let targets_per_rec_i16 = vec![target_i16; n_sigs];
 
-            let registry = EpochRegistry::build(&agg.pcs, &pks);
-            let vk = registry.verifier_key();
-            let t0 = Instant::now();
-            let proof = agg
-                .aggregate_epoch(&registry, &target, &bitmask, &sigs)
-                .expect("aggregate_epoch failed");
-            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+            for &tail in &modes {
+                let tag = match tail {
+                    TailMode::Fanned => "Fanned   ",
+                    TailMode::Compact36 => "Compact36",
+                    TailMode::Compact32 => "Compact32",
+                    TailMode::Tucked => "Tucked   ",
+                };
+                let t_su = Instant::now();
+                let agg = Peregrine::setup_128bit_pq(&seed, n_sigs, tail);
+                let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
+                let (pq_s, cl_s) = agg.pcs_streaming.core_svp_bits();
 
-            let bytes = proof.to_bytes();
-            let dec = peregrine::EpochPeregrineProof::from_bytes(&bytes)
-                .expect("EpochPeregrineProof decode failed");
-            let t1 = Instant::now();
-            agg.verify_epoch(&vk, &target, &bitmask, &dec)
-                .expect("verify_epoch failed");
-            let ver_ms = t1.elapsed().as_secs_f64() * 1e3;
+                // 1. Streaming-PK mode (Common target, Aerie common-salt parity)
+                let t0 = Instant::now();
+                let (proof_s, sprof) = agg
+                    .aggregate_streaming_i16(
+                        &pks_i16,
+                        StreamingTargets::Common(&target_i16),
+                        &bitmask,
+                        &sigs,
+                        cfg,
+                    )
+                    .expect("aggregate_streaming_i16 failed");
+                let pr_s_ms = t0.elapsed().as_secs_f64() * 1e3;
+                if show_prof {
+                    println!(
+                        "  [Stream prof] h_ntt={:.1}ms wit={:.1}ms cm={:.1}ms stmt={:.1}ms bin1={:.1}ms h_tilde={:.1}ms piop_sc={:.1}ms pcs_op={:.1}ms",
+                        sprof.h_ntt_ms,
+                        sprof.witness_ms,
+                        sprof.commit_ms,
+                        sprof.stmt_hash_ms,
+                        sprof.bin1_ms,
+                        sprof.h_tilde_ms,
+                        sprof.piop_sc_ms,
+                        sprof.pcs_open_ms,
+                    );
+                }
+                let bytes_s = proof_s.to_bytes();
+                let t_dec_s = Instant::now();
+                let dec_s = StreamingProof::from_bytes(&bytes_s, n_sigs, &agg.pcs_streaming)
+                    .expect("StreamingProof decode failed");
+                let t_v_s = Instant::now();
+                agg.verify_streaming_i16(
+                    &pks_i16,
+                    StreamingTargets::Common(&target_i16),
+                    &bitmask,
+                    &dec_s,
+                    cfg,
+                )
+                .expect("verify_streaming_i16 failed");
+                let vf_s_ms = t_v_s.elapsed().as_secs_f64() * 1e3;
+                let vf_s_dec_ms = t_dec_s.elapsed().as_secs_f64() * 1e3;
 
-            println!(
-                "N={n_sigs:<5} | proof={:6.1} KiB (wire) | prove={:7.1}ms ({:7.0} sigs/s) | ver={:5.2}ms",
-                (bytes.len() as f64) / 1024.0,
-                prove_ms,
-                (n_sigs as f64) / (prove_ms * 1e-3),
-                ver_ms,
-            );
+                println!(
+                    "N={n_sigs:<5} Stream-C {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms dec)",
+                    cl_s,
+                    pq_s,
+                    (bytes_s.len() as f64) / 1024.0,
+                    su_ms,
+                    pr_s_ms,
+                    (n_sigs as f64) / (pr_s_ms * 1e-3),
+                    vf_s_ms,
+                    vf_s_dec_ms,
+                );
+
+                // 2. Streaming-PK mode (PerRecord distinct targets, Aerie per-record parity)
+                if n_sigs == 32768 {
+                    let t_p = Instant::now();
+                    let (proof_p, _) = agg
+                        .aggregate_streaming_i16(
+                            &pks_i16,
+                            StreamingTargets::PerRecord(&targets_per_rec_i16),
+                            &bitmask,
+                            &sigs,
+                            cfg,
+                        )
+                        .expect("aggregate_streaming_i16 per-record failed");
+                    let pr_p_ms = t_p.elapsed().as_secs_f64() * 1e3;
+                    let bytes_p = proof_p.to_bytes();
+                    let t_dec_p = Instant::now();
+                    let dec_p = StreamingProof::from_bytes(&bytes_p, n_sigs, &agg.pcs_streaming)
+                        .expect("StreamingProof per-record decode failed");
+                    let t_v_p = Instant::now();
+                    agg.verify_streaming_i16(
+                        &pks_i16,
+                        StreamingTargets::PerRecord(&targets_per_rec_i16),
+                        &bitmask,
+                        &dec_p,
+                        cfg,
+                    )
+                    .expect("verify_streaming_i16 per-record failed");
+                    let vf_p_ms = t_v_p.elapsed().as_secs_f64() * 1e3;
+                    let vf_p_dec_ms = t_dec_p.elapsed().as_secs_f64() * 1e3;
+                    println!(
+                        "N={n_sigs:<5} Stream-P {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms dec)",
+                        cl_s,
+                        pq_s,
+                        (bytes_p.len() as f64) / 1024.0,
+                        su_ms,
+                        pr_p_ms,
+                        (n_sigs as f64) / (pr_p_ms * 1e-3),
+                        vf_p_ms,
+                        vf_p_dec_ms,
+                    );
+                }
+
+                // 3. Epoch-registry mode (0 raw PKs on verifier)
+                let reg = agg.build_epoch_registry(&pks, cfg);
+                let vk = Peregrine::epoch_verifier_key(&reg);
+                let (pq_e, cl_e) = agg.pcs_epoch.core_svp_bits();
+                let t1 = Instant::now();
+                let proof_e = agg
+                    .aggregate_epoch(&reg, &target, &bitmask, &sigs, cfg)
+                    .expect("aggregate_epoch failed");
+                let pr_e_ms = t1.elapsed().as_secs_f64() * 1e3;
+                let bytes_e = proof_e.to_bytes();
+                let t_dec_e = Instant::now();
+                let dec_e = EpochProof::from_bytes(&bytes_e, n_sigs, &agg.pcs_epoch)
+                    .expect("EpochProof decode failed");
+                let t_v_e = Instant::now();
+                agg.verify_epoch(&vk, &target, &bitmask, &dec_e, cfg)
+                    .expect("verify_epoch failed");
+                let vf_e_ms = t_v_e.elapsed().as_secs_f64() * 1e3;
+                let vf_e_dec_ms = t_dec_e.elapsed().as_secs_f64() * 1e3;
+
+                println!(
+                    "N={n_sigs:<5} Epoch    {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms dec)",
+                    cl_e,
+                    pq_e,
+                    (bytes_e.len() as f64) / 1024.0,
+                    su_ms,
+                    pr_e_ms,
+                    (n_sigs as f64) / (pr_e_ms * 1e-3),
+                    vf_e_ms,
+                    vf_e_dec_ms,
+                );
+            }
         }
     });
 }
@@ -578,15 +709,20 @@ fn main() {
         "rokoko" => bench_rokoko(&cfg, cli.max_mu),
         "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
-        "peregrine" => bench_peregrine(&cfg, cli.max_mu),
+        "peregrine" | "peregrine-v5" => bench_peregrine(
+            &cfg,
+            cli.max_mu,
+            cli.profile,
+            if cli.profile { Some(cli.tail) } else { None },
+        ),
         "all" => {
             bench_pcs(&cfg, cli.max_mu);
             bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
             bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
-            bench_peregrine(&cfg, cli.max_mu);
+            bench_peregrine(&cfg, cli.max_mu, cli.profile, Some(cli.tail));
         }
         other => {
-            eprintln!("Unknown --suite '{other}' (expected pcs|bin|bin-r1|peregrine|all)");
+            eprintln!("Unknown --suite '{other}' (expected pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all)");
             std::process::exit(2);
         }
     }
