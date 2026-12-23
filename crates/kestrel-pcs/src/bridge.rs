@@ -1408,6 +1408,23 @@ pub(crate) fn hash_q64_nodes(label: &[u8], nodes: &[Q64SisNode]) -> [u8; 32] {
     out
 }
 
+/// Domain-separated SHAKE256 digest binding a sequence of `[Q64Ext; 128]` evaluation polynomials (ROM).
+pub(crate) fn hash_z_polys_q64(label: &[u8], zs: &[[Q64Ext; R128_D]]) -> [u8; 32] {
+    let mut sh = Shake256::new();
+    sh.absorb(b"KESTREL_Q64_Z_POLYS_V1:");
+    sh.absorb(&(label.len() as u64).to_le_bytes());
+    sh.absorb(label);
+    sh.absorb(&(zs.len() as u64).to_le_bytes());
+    for z in zs {
+        for &e in z {
+            sh.absorb(&e.to_bytes());
+        }
+    }
+    let mut out = [0u8; 32];
+    sh.squeeze(&mut out);
+    out
+}
+
 /// Absorb a slice of `[Q64Ext; 128]` evaluation polynomials into the transcript.
 pub(crate) fn absorb_z_polys(label: &[u8], zs: &[[Q64Ext; R128_D]], tr: &mut Transcript) {
     let mut buf = Vec::with_capacity(zs.len() * R128_D * 16);

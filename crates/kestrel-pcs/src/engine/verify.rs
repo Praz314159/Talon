@@ -1,5 +1,6 @@
 //! Kestrel PCS multi-stage opening verifier (`verify_inner`, `verify_with_seed_inner`, `verify_split_inner`).
 
+use talon_math::config::par_join;
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb,
     verify_deg2_q64, Challenge128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
@@ -14,7 +15,7 @@ use talon_math::transcript::Transcript;
 
 use crate::bridge::{
     absorb_z_polys, eval_bridge_linear_at, eval_bridge_linear_at_bin1_2l,
-    eval_bridge_linear_at_core, fold_tail_nodes, fold_tail_zs, hash_q64_nodes,
+    eval_bridge_linear_at_core, fold_tail_nodes, fold_tail_zs, hash_q64_nodes, hash_z_polys_q64,
 };
 use crate::error::VerifyError;
 use crate::gadget::{
@@ -830,8 +831,19 @@ pub(crate) fn verify_remaining_stages_and_tail(
     }
 
     // Verify 1-tier flat Ajtai KN-reset Tail
+    struct FinalTailRoundState<'a> {
+        k: usize,
+        log_sub: usize,
+        exp_h: [u8; 32],
+        z_hash: [u8; 32],
+        cs: Vec<Challenge128>,
+        chunk_nodes: &'a [Q64SisNode],
+        chunk_zs: &'a [[Q64Ext; R128_D]],
+        r_full: Vec<Q64Ext>,
+        claim: Q64Ext,
+    }
     let mut cur_polys = params.tail.tree.n_polys;
-    let mut last_folded_z: Option<[Q64Ext; R128_D]> = None;
+    let mut final_round_state: Option<FinalTailRoundState<'_>> = None;
     let kappa = params.profile.kappa();
 
     let expect_flat_init = proof.stages.is_empty() && !params.tail.arities.is_empty();
@@ -874,8 +886,69 @@ pub(crate) fn verify_remaining_stages_and_tail(
         .zip(proof.tail_rounds.iter())
         .enumerate()
     {
+        let is_last = rd_idx + 1 == params.tail.arities.len();
         let sub_polys = cur_polys / k;
         let log_sub = sub_polys.trailing_zeros() as usize;
+
+        if is_last {
+            if trd.chunk_nodes.len() != k.saturating_sub(1) {
+                return Err(VerifyError::CommitmentMismatch(
+                    "kestrel_reset: final tail chunk_nodes count mismatch",
+                ));
+            }
+            if trd.chunk_zs.len() != k.saturating_sub(1) {
+                return Err(VerifyError::CommitmentMismatch(
+                    "kestrel_reset: final tail chunk_zs count mismatch",
+                ));
+            }
+            if trd.kn_reset.is_some() {
+                return Err(VerifyError::InvalidDimension(
+                    "unexpected tail KN reset on final round",
+                ));
+            }
+            let z_hash = trd.z_hash.ok_or(VerifyError::CommitmentMismatch(
+                "kestrel_reset: missing final tail z_hash",
+            ))?;
+            let exp_h = cur_u_hash.ok_or(VerifyError::CommitmentMismatch(
+                "kestrel_reset: missing tail chunk hash",
+            ))?;
+            for u in &trd.chunk_nodes {
+                if u.kappa() != kappa || !u.is_canonical() {
+                    return Err(VerifyError::CommitmentMismatch(
+                        "kestrel_reset: tail node rank or canonicality mismatch",
+                    ));
+                }
+            }
+            for z_poly in &trd.chunk_zs {
+                if !z_poly.iter().all(|&c| is_canon_q64_ext(c)) {
+                    return Err(VerifyError::CommitmentMismatch(
+                        "kestrel_reset: non-canonical tail chunk_z",
+                    ));
+                }
+            }
+            tr.absorb_bytes(b"tail_z_hash", &z_hash);
+            let cs = Challenge128::sample_vec(&mut tr, b"tail_c", k - 1);
+            final_round_state = Some(FinalTailRoundState {
+                k,
+                log_sub,
+                exp_h,
+                z_hash,
+                cs,
+                chunk_nodes: &trd.chunk_nodes,
+                chunk_zs: &trd.chunk_zs,
+                r_full: cur_r.clone(),
+                claim: cur_claim,
+            });
+            cur_r.truncate(R128_LOG_D + log_sub);
+            cur_polys = sub_polys;
+            continue;
+        }
+
+        if trd.z_hash.is_some() {
+            return Err(VerifyError::InvalidDimension(
+                "unexpected tail z_hash on non-final round",
+            ));
+        }
         if trd.chunk_nodes.len() != k {
             return Err(VerifyError::CommitmentMismatch(
                 "kestrel_reset: tail chunk_nodes count mismatch",
@@ -934,85 +1007,73 @@ pub(crate) fn verify_remaining_stages_and_tail(
         cur_u = fold_tail_nodes(&trd.chunk_nodes, &cs);
         let folded_z = fold_tail_zs(&trd.chunk_zs, &cs);
 
-        let is_last = rd_idx + 1 == params.tail.arities.len();
-        if !is_last {
-            let kn = trd
-                .kn_reset
-                .as_ref()
-                .ok_or(VerifyError::InvalidDimension("missing tail KN reset"))?;
-            let nh = kn.next_hash.ok_or(VerifyError::CommitmentMismatch(
-                "kestrel_reset: missing tail next_hash",
-            ))?;
-            tr.absorb_bytes(b"tail_next_hash", &nh);
-            cur_u_hash = Some(nh);
+        let kn = trd
+            .kn_reset
+            .as_ref()
+            .ok_or(VerifyError::InvalidDimension("missing tail KN reset"))?;
+        let nh = kn.next_hash.ok_or(VerifyError::CommitmentMismatch(
+            "kestrel_reset: missing tail next_hash",
+        ))?;
+        tr.absorb_bytes(b"tail_next_hash", &nh);
+        cur_u_hash = Some(nh);
 
-            if kn.y.len() != KN_OUT {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: tail KN y length mismatch",
-                ));
-            }
-            let chunk_scalars = sub_polys * R128_D;
-            let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
-            absorb_kn_y(b"tail_kn_y", &kn.y, &mut tr);
-
-            let max_l2 = 11u128
-                .checked_mul(params.tail.round_betas[rd_idx])
-                .ok_or(VerifyError::NormBoundExceeded(
-                    "kestrel_reset: tail KN norm bound overflow",
-                ))?;
-            check_l2_and_linf_bound(&kn.y, max_l2, "kestrel_reset: tail KN norm bound exceeded")?;
-
-            let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
-            let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
-            let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", kappa * R128_D);
-            let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
-
-            let mut z_dot = Q64ExtAcc::ZERO;
-            for i in 0..R128_D {
-                z_dot.add_mul(alpha_z[i], folded_z[i]);
-            }
-            let g2 = gamma_t.mul(gamma_t);
-            let rhs = z_dot
-                .finalize()
-                .add(gamma_t.mul(dot_eta_y(&eta_t, &kn.y)))
-                .add(g2.mul(cur_u.dot_q64_ext(&alpha_u)));
-            let mu_sub = chunk_scalars.trailing_zeros() as usize;
-            let (r_new, final_a, final_b) =
-                verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
-                    .map_err(VerifyError::SumcheckFailed)?;
-
-            // Expected `final_b = eq(r_poly_rest, r_new_poly) * <eq(r_new_coeff), alpha_z> + gamma_t * (Pi_t^T eta_t)~(r_new) + gamma_t^2 * (A_rd^T alpha_u)~(r_new)`
-            let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
-            let eq_new_coeff = build_eq_table_q64_lsb(&r_new[..R128_LOG_D]);
-            let mut az_new = Q64ExtAcc::ZERO;
-            for i in 0..R128_D {
-                az_new.add_mul(eq_new_coeff[i], alpha_z[i]);
-            }
-            let expected_b = eval_eq_q64_lsb(r_poly_rest, &r_new[R128_LOG_D..])
-                .mul(az_new.finalize())
-                .add(gamma_t.mul(kn_t.eval_transpose_at_q64(&eta_t, &r_new)))
-                .add(
-                    g2.mul(
-                        params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new),
-                    ),
-                );
-            if final_b != expected_b {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: tail KN sumcheck final_b mismatch",
-                ));
-            }
-            cur_r = r_new;
-            cur_claim = final_a;
-        } else {
-            if trd.kn_reset.is_some() {
-                return Err(VerifyError::InvalidDimension(
-                    "unexpected tail KN reset on final round",
-                ));
-            }
-            cur_r.truncate(R128_LOG_D + log_sub);
-            last_folded_z = Some(folded_z);
+        if kn.y.len() != KN_OUT {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: tail KN y length mismatch",
+            ));
         }
+        let chunk_scalars = sub_polys * R128_D;
+        let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
+        absorb_kn_y(b"tail_kn_y", &kn.y, &mut tr);
 
+        let max_l2 = 11u128
+            .checked_mul(params.tail.round_betas[rd_idx])
+            .ok_or(VerifyError::NormBoundExceeded(
+                "kestrel_reset: tail KN norm bound overflow",
+            ))?;
+        check_l2_and_linf_bound(&kn.y, max_l2, "kestrel_reset: tail KN norm bound exceeded")?;
+
+        let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
+        let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
+        let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", kappa * R128_D);
+        let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
+
+        let mut z_dot = Q64ExtAcc::ZERO;
+        for i in 0..R128_D {
+            z_dot.add_mul(alpha_z[i], folded_z[i]);
+        }
+        let g2 = gamma_t.mul(gamma_t);
+        let rhs = z_dot
+            .finalize()
+            .add(gamma_t.mul(dot_eta_y(&eta_t, &kn.y)))
+            .add(g2.mul(cur_u.dot_q64_ext(&alpha_u)));
+        let mu_sub = chunk_scalars.trailing_zeros() as usize;
+        let (r_new, final_a, final_b) =
+            verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
+                .map_err(VerifyError::SumcheckFailed)?;
+
+        // Expected `final_b = eq(r_poly_rest, r_new_poly) * <eq(r_new_coeff), alpha_z> + gamma_t * (Pi_t^T eta_t)~(r_new) + gamma_t^2 * (A_rd^T alpha_u)~(r_new)`
+        let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
+        let eq_new_coeff = build_eq_table_q64_lsb(&r_new[..R128_LOG_D]);
+        let mut az_new = Q64ExtAcc::ZERO;
+        for i in 0..R128_D {
+            az_new.add_mul(eq_new_coeff[i], alpha_z[i]);
+        }
+        let expected_b = eval_eq_q64_lsb(r_poly_rest, &r_new[R128_LOG_D..])
+            .mul(az_new.finalize())
+            .add(gamma_t.mul(kn_t.eval_transpose_at_q64(&eta_t, &r_new)))
+            .add(
+                g2.mul(
+                    params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new),
+                ),
+            );
+        if final_b != expected_b {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: tail KN sumcheck final_b mismatch",
+            ));
+        }
+        cur_r = r_new;
+        cur_claim = final_a;
         cur_polys = sub_polys;
     }
 
@@ -1039,39 +1100,87 @@ pub(crate) fn verify_remaining_stages_and_tail(
         params.tail.leaf_beta,
         "kestrel_reset: leaf L2 norm bound exceeded",
     )?;
-    // 2. Leaf commitment check: `A_leaf * leaf == cur_u (mod q)`
-    let leaf_comm = if let Some(last_mat) = params.tail.flat_round_mats.last() {
-        last_mat.commit_i64(&proof.leaf)
-    } else {
-        params.tail.tree.commit_i64(&proof.leaf)
-    };
-    if leaf_comm != cur_u {
-        return Err(VerifyError::CommitmentMismatch(
-            "kestrel_reset: leaf commitment mismatch",
-        ));
-    }
-    // 3. Leaf evaluation check
-    if let Some(expected_z) = last_folded_z {
+
+    if let Some(fr) = final_round_state {
+        // 2 & 3. Reconstruct u_0 and Z_0 from `leaf`, verify pre-challenge SHAKE256 digests and scalar claim!
+        let last_mat = params.tail.flat_round_mats.last().unwrap();
         let eq_poly = build_eq_table_q64_lsb(&cur_r[R128_LOG_D..]);
-        let mut got_z = [Q64ExtAcc::ZERO; R128_D];
-        for rho in 0..params.tail.leaf_polys {
-            let e = eq_poly[rho];
-            let sl = &proof.leaf[rho * R128_D..(rho + 1) * R128_D];
-            for i in 0..R128_D {
-                if sl[i] != 0 {
-                    got_z[i].add_scaled_i64(e, sl[i]);
+        let (leaf_comm, got_z) = par_join(
+            || last_mat.commit_i64(&proof.leaf),
+            || {
+                let mut acc = [Q64ExtAcc::ZERO; R128_D];
+                for rho in 0..params.tail.leaf_polys {
+                    let e = eq_poly[rho];
+                    let sl = &proof.leaf[rho * R128_D..(rho + 1) * R128_D];
+                    for i in 0..R128_D {
+                        if sl[i] != 0 {
+                            acc[i].add_scaled_i64(e, sl[i]);
+                        }
+                    }
                 }
+                std::array::from_fn::<Q64Ext, R128_D, _>(|i| acc[i].finalize())
+            },
+        );
+
+        let mut sum_u = Q64SisNode::zero(kappa);
+        for j in 1..fr.k {
+            for r in 0..kappa {
+                fr.cs[j - 1].mac_q64(&mut sum_u.polys[r], &fr.chunk_nodes[j - 1].polys[r]);
             }
         }
-        for i in 0..R128_D {
-            if got_z[i].finalize() != expected_z[i] {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: leaf evaluation polynomial mismatch",
-                ));
+        let u0 = leaf_comm.sub(&sum_u);
+        let mut full_nodes = Vec::with_capacity(fr.k);
+        full_nodes.push(u0);
+        full_nodes.extend_from_slice(fr.chunk_nodes);
+        if hash_q64_nodes(b"flat_tail_u", &full_nodes) != fr.exp_h {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: final tail leaf Ajtai opening / hash mismatch",
+            ));
+        }
+
+        let mut sum_z = [Q64Ext::ZERO; R128_D];
+        for j in 1..fr.k {
+            let prod = fr.cs[j - 1].mul_q64_ext(&fr.chunk_zs[j - 1]);
+            for i in 0..R128_D {
+                sum_z[i] = sum_z[i].add(prod[i]);
             }
+        }
+        let mut z0 = [Q64Ext::ZERO; R128_D];
+        for i in 0..R128_D {
+            z0[i] = got_z[i].sub(sum_z[i]);
+        }
+        let mut full_zs = Vec::with_capacity(fr.k);
+        full_zs.push(z0);
+        full_zs.extend_from_slice(fr.chunk_zs);
+        if hash_z_polys_q64(b"flat_tail_z", &full_zs) != fr.z_hash {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: final tail Z_j hash / opening mismatch",
+            ));
+        }
+
+        let eq_coeff = build_eq_table_q64_lsb(&fr.r_full[..R128_LOG_D]);
+        let eq_top = build_eq_table_q64_lsb(&fr.r_full[R128_LOG_D + fr.log_sub..]);
+        let mut z_scalar_acc = Q64Ext::ZERO;
+        for j in 0..fr.k {
+            let mut dot = Q64ExtAcc::ZERO;
+            for i in 0..R128_D {
+                dot.add_mul(eq_coeff[i], full_zs[j][i]);
+            }
+            z_scalar_acc = z_scalar_acc.add(eq_top[j].mul(dot.finalize()));
+        }
+        if z_scalar_acc != fr.claim {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: final tail chunk_zs scalar consistency failed",
+            ));
         }
     } else {
-        // Zero tail rounds (tiny `m_len` where `cur_polys <= leaf_polys`): direct scalar MLE check!
+        // Zero tail rounds (tiny `m_len` where `cur_polys <= leaf_polys`): direct commitment + scalar MLE check!
+        let leaf_comm = params.tail.tree.commit_i64(&proof.leaf);
+        if leaf_comm != cur_u {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: leaf commitment mismatch",
+            ));
+        }
         let eq = build_eq_table_q64_lsb(&cur_r);
         let mut acc = Q64ExtAcc::ZERO;
         for i in 0..proof.leaf.len() {

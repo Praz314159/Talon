@@ -178,11 +178,25 @@ mod tests {
                 bad2.tail_rounds[0].chunk_nodes[0].polys[0][0] =
                     q_add(bad2.tail_rounds[0].chunk_nodes[0].polys[0][0], 1);
                 assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad2).is_err());
+
+                // Tamper final-round omitted u_0/Z_0 pre-challenge z_hash and Z_1
+                let mut bad3 = dec.clone();
+                bad3.tail_rounds.last_mut().unwrap().z_hash.as_mut().unwrap()[0] ^= 1;
+                assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad3).is_err());
+
+                let mut bad4 = dec.clone();
+                let last_rd = bad4.tail_rounds.last_mut().unwrap();
+                last_rd.chunk_zs[0][0] = last_rd.chunk_zs[0][0].add(Q64Ext::ONE);
+                assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad4).is_err());
             } else {
                 let mut bad = dec.clone();
                 let ul = bad.ultra_tail.as_mut().unwrap();
                 ul.stages.last_mut().unwrap().u_next_hash.as_mut().unwrap()[0] ^= 1;
                 assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad).is_err());
+
+                let mut bad_zh = dec.clone();
+                bad_zh.ultra_tail.as_mut().unwrap().leaf_z_hash[0] ^= 1;
+                assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad_zh).is_err());
             }
         }
     }

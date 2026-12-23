@@ -5,10 +5,10 @@ use std::sync::Arc;
 use talon_math::field::q64::{DualNegacyclicNtt128, Q64Ext, Q64_P, SumcheckProofDeg2Q64, R128_D};
 use talon_math::projections::bin1::{BIN1_2L_EXTRACTION_FACTOR, BIN1_EXTRACTION_FACTOR};
 use talon_math::projections::kane_nelson::{
-    kn_y_wire_bytes, KnProjection, KN_2LEVEL_THRESHOLD, KN_SOUNDNESS_FACTOR,
+    KnProjection, KN_2LEVEL_THRESHOLD, KN_SOUNDNESS_FACTOR,
 };
 use talon_math::transcript::Shake256;
-use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
+use talon_math::wire::golomb_rice_i64_bytes;
 
 use crate::gadget::KR_ELL_G;
 use crate::tail::compact32::{Compact32TailParams, Compact32TailProof};
@@ -470,14 +470,27 @@ impl KestrelParams {
         let mu = m_len.trailing_zeros() as usize;
         let ntt = Arc::new(DualNegacyclicNtt128::new());
         let kn2_threshold = KN_2LEVEL_THRESHOLD;
-        let stop_polys = if matches!(requested_tail_mode, TailMode::Compact32 | TailMode::Tucked) {
-            if m_len / R128_D <= 4096 {
-                1024usize
-            } else {
-                4096usize
+        let stop_polys = match requested_tail_mode {
+            TailMode::Tucked => {
+                let in_p = m_len / R128_D;
+                if in_p <= 2048 {
+                    1024usize
+                } else if in_p <= 4096 {
+                    2048usize
+                } else if in_p <= 8192 {
+                    4096usize
+                } else {
+                    8192usize
+                }
             }
-        } else {
-            1024usize
+            TailMode::Compact32 => {
+                if m_len / R128_D <= 4096 {
+                    1024usize
+                } else {
+                    4096usize
+                }
+            }
+            TailMode::Fanned | TailMode::Compact36 => 1024usize,
         };
         let (min_cl, min_pq) = profile.min_svp_targets();
         let kappa = profile.kappa();
@@ -1020,9 +1033,11 @@ pub struct KestrelStageProof {
 /// Proof data for one 4-way or 2-way fold round inside the 1-tier flat Ajtai tail.
 #[derive(Clone, Debug)]
 pub struct KestrelTailRoundProof {
-    /// All `k` flat chunk commitments `u_0 .. u_{k-1}` bound by the previous SHAKE256 digest.
+    /// Flat chunk commitments (`k` on non-final rounds; `k - 1` (`u_1..u_{k-1}`) on the final round).
     pub chunk_nodes: Vec<Q64SisNode>,
-    /// `k` chunk evaluation polynomials `Z_0 .. Z_{k-1}` in `F_{q^2}[Y]/(Y^128 + 1)`.
+    /// Present on the final tail round: pre-challenge SHAKE256 digest binding `Z_0..Z_{k-1}`.
+    pub z_hash: Option<[u8; 32]>,
+    /// Chunk evaluation polynomials (`k` on non-final rounds; `k - 1` (`Z_1..Z_{k-1}`) on the final round).
     pub chunk_zs: Vec<[Q64Ext; R128_D]>,
     /// Present on every non-final round: KN-reset projection `y_t` + linking sumcheck.
     pub kn_reset: Option<KestrelTailKnReset>,
@@ -1077,7 +1092,7 @@ pub struct KestrelWireBreakdown {
 }
 
 impl KestrelProof {
-    pub fn wire_breakdown(&self, params: &KestrelParams) -> KestrelWireBreakdown {
+    pub fn wire_breakdown(&self, _params: &KestrelParams) -> KestrelWireBreakdown {
         let mut b = KestrelWireBreakdown::default();
         if let Some(ct) = &self.compact_tail {
             if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
@@ -1181,14 +1196,10 @@ impl KestrelProof {
                 + ubd.total_bytes;
             return b;
         }
-        if let (Some(_y1), Some(sc1), Some(beta1)) =
-            (&self.stage1_y, &self.stage1_sc, params.stage1_kn_beta)
-        {
-            let cfac = KnProjection::completeness_factor(params.m_len);
-            b.stage1_kn_bytes = kn_y_wire_bytes(cfac * beta1) + sc1.wire_bytes();
+        if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
+            b.stage1_kn_bytes = golomb_rice_i64_bytes(y1) + sc1.wire_bytes();
         }
-        for (st_p, st_proof) in params.stages.iter().zip(self.stages.iter()) {
-            let cfac = KnProjection::completeness_factor(st_p.layout.active_polys * R128_D);
+        for st_proof in &self.stages {
             b.stage_nodes_bytes += st_proof.u_z.wire_bytes();
             for u in &st_proof.aux_u_z {
                 b.stage_nodes_bytes += u.wire_bytes();
@@ -1198,7 +1209,7 @@ impl KestrelProof {
             } else {
                 st_proof.u_next.wire_bytes()
             };
-            b.stage_kn_bytes += kn_y_wire_bytes(cfac * st_p.layout.beta_next);
+            b.stage_kn_bytes += golomb_rice_i64_bytes(&st_proof.y_next);
             if !st_proof.y_w.is_empty() {
                 b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st_proof.y_w);
             }
@@ -1213,20 +1224,23 @@ impl KestrelProof {
         if let Some(sc0) = &self.flat_init_sc {
             b.tail_sc_bytes += sc0.wire_bytes();
         }
-        for (idx, trd) in self.tail_rounds.iter().enumerate() {
+        for trd in &self.tail_rounds {
             for u in &trd.chunk_nodes {
                 b.tail_nodes_bytes += u.wire_bytes();
+            }
+            if trd.z_hash.is_some() {
+                b.tail_z_bytes += 32;
             }
             b.tail_z_bytes += trd.chunk_zs.len() * R128_D * Q64Ext::WIRE_BYTES;
             if let Some(kn) = &trd.kn_reset {
                 if kn.next_hash.is_some() {
                     b.tail_nodes_bytes += 32;
                 }
-                b.tail_kn_bytes += kn_y_wire_bytes(11 * params.tail.round_betas[idx]);
+                b.tail_kn_bytes += golomb_rice_i64_bytes(&kn.y);
                 b.tail_sc_bytes += kn.sc.wire_bytes();
             }
         }
-        b.leaf_bytes = packed_signed_bytes(self.leaf.len(), params.tail.leaf_bits);
+        b.leaf_bytes = golomb_rice_i64_bytes(&self.leaf);
         b.total_opening_bytes = b.stage1_kn_bytes
             + b.stage_nodes_bytes
             + b.stage_kn_bytes

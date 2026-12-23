@@ -159,17 +159,10 @@ fn read_stage_yw_and_aux(
 impl KestrelProof {
     /// Write canonical proof body (without outer magic/version header, for embedding in composed proofs).
     pub fn write_body(&self, w: &mut ByteWriter) {
-        let is_compact = self.compact_tail.is_some()
-            || self.compact32_tail.is_some()
-            || self.ultra_tail.is_some();
         match (&self.stage1_y, &self.stage1_sc) {
             (Some(y1), Some(sc1)) => {
                 w.write_u8(1);
-                if is_compact {
-                    w.write_golomb_rice_i64_fixed(y1);
-                } else {
-                    w.write_packed_i64_fixed(y1);
-                }
+                w.write_golomb_rice_i64_fixed(y1);
                 sc1.write_to(w);
             }
             _ => w.write_u8(0),
@@ -236,7 +229,7 @@ impl KestrelProof {
             } else {
                 st.u_next.write_to(w);
             }
-            w.write_packed_i64_fixed(&st.y_next);
+            w.write_golomb_rice_i64_fixed(&st.y_next);
             write_stage_yw_and_aux(w, st);
             st.bridge_sc.write_to(w);
         }
@@ -250,6 +243,9 @@ impl KestrelProof {
             for u in &trd.chunk_nodes {
                 u.write_to(w);
             }
+            if let Some(zh) = &trd.z_hash {
+                w.write_bytes(zh);
+            }
             for poly in &trd.chunk_zs {
                 for coeff in poly {
                     coeff.write_to(w);
@@ -261,14 +257,14 @@ impl KestrelProof {
                     if let Some(nh) = &kn.next_hash {
                         w.write_bytes(nh);
                     }
-                    w.write_packed_i64_fixed(&kn.y);
+                    w.write_golomb_rice_i64_fixed(&kn.y);
                     kn.sc.write_to(w);
                 }
                 None => w.write_u8(0),
             }
         }
 
-        w.write_packed_i64_fixed(&self.leaf);
+        w.write_golomb_rice_i64_fixed(&self.leaf);
     }
 
     fn read_body_with_specs(
@@ -279,16 +275,11 @@ impl KestrelProof {
         stage1_mu: usize,
     ) -> Result<Self, VerifyError> {
         let kappa = tail_params.profile.kappa();
-        let is_compact = tail_params.tail_mode != TailMode::Fanned;
         let has_s1 = r.read_u8()?;
         let (stage1_y, stage1_sc) = match (has_s1, expect_stage1_kn) {
             (0, false) => (None, None),
             (1, true) => {
-                let y = if is_compact {
-                    r.read_golomb_rice_i64_fixed(KN_OUT)?
-                } else {
-                    r.read_packed_i64_fixed(KN_OUT)?
-                };
+                let y = r.read_golomb_rice_i64_fixed(KN_OUT)?;
                 let sc = SumcheckProofDeg2Q64::read_from(r, stage1_mu)?;
                 (Some(y), Some(sc))
             }
@@ -452,7 +443,7 @@ impl KestrelProof {
             } else {
                 (Q64SisNode::read_from(r, spec.next_kappa)?, None)
             };
-            let y_next = r.read_packed_i64_fixed(KN_OUT)?;
+            let y_next = r.read_golomb_rice_i64_fixed(KN_OUT)?;
             let (y_w_nonce, y_w, aux_y_w) = read_stage_yw_and_aux(r, spec)?;
             let bridge_sc = SumcheckProofDeg2Q64::read_from(r, spec.out_rounds)?;
             stages.push(KestrelStageProof {
@@ -485,12 +476,22 @@ impl KestrelProof {
         let mut tail_rounds = Vec::with_capacity(n_tail);
         let mut cur_polys = tail_params.tail.tree.n_polys;
         for (idx, &k) in tail_params.tail.arities.iter().enumerate() {
-            let mut chunk_nodes = Vec::with_capacity(k);
-            for _ in 0..k {
+            let is_last = idx + 1 == n_tail;
+            let n_chunks = if is_last { k.saturating_sub(1) } else { k };
+            let mut chunk_nodes = Vec::with_capacity(n_chunks);
+            for _ in 0..n_chunks {
                 chunk_nodes.push(Q64SisNode::read_from(r, kappa)?);
             }
-            let mut chunk_zs = Vec::with_capacity(k);
-            for _ in 0..k {
+            let z_hash = if is_last {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                Some(h)
+            } else {
+                None
+            };
+            let mut chunk_zs = Vec::with_capacity(n_chunks);
+            for _ in 0..n_chunks {
                 let mut poly = [Q64Ext::ZERO; R128_D];
                 for coeff in &mut poly {
                     *coeff = Q64Ext::read_from(r)?;
@@ -499,14 +500,14 @@ impl KestrelProof {
             }
             cur_polys /= k;
             let has_kn = r.read_u8()?;
-            let expect_kn = idx + 1 < n_tail;
+            let expect_kn = !is_last;
             let kn_reset = match (has_kn, expect_kn) {
                 (0, false) => None,
                 (1, true) => {
                     let hb = r.read_bytes(32)?;
                     let mut h = [0u8; 32];
                     h.copy_from_slice(hb);
-                    let y = r.read_packed_i64_fixed(KN_OUT)?;
+                    let y = r.read_golomb_rice_i64_fixed(KN_OUT)?;
                     let exp_rounds = (cur_polys * R128_D).trailing_zeros() as usize;
                     let sc = SumcheckProofDeg2Q64::read_from(r, exp_rounds)?;
                     Some(KestrelTailKnReset {
@@ -524,12 +525,13 @@ impl KestrelProof {
             };
             tail_rounds.push(KestrelTailRoundProof {
                 chunk_nodes,
+                z_hash,
                 chunk_zs,
                 kn_reset,
             });
         }
 
-        let leaf = r.read_packed_i64_fixed(tail_params.tail.leaf_polys * R128_D)?;
+        let leaf = r.read_golomb_rice_i64_fixed(tail_params.tail.leaf_polys * R128_D)?;
         Ok(Self {
             stage1_y,
             stage1_sc,

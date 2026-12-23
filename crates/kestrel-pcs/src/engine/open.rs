@@ -14,7 +14,7 @@ use crate::bridge::{
     absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
     build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
     decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
-    SparseOneHotWitness,
+    hash_z_polys_q64, SparseOneHotWitness,
 };
 use crate::gadget::reconstruct_w_folded_b8;
 use crate::params::{
@@ -803,27 +803,41 @@ pub(crate) fn open_remaining_stages_and_tail(
     let mut tail_rounds = Vec::with_capacity(params.tail.arities.len());
 
     for (rd_idx, &k) in params.tail.arities.iter().enumerate() {
+        let is_last = rd_idx + 1 == params.tail.arities.len();
         let log_k = k.trailing_zeros() as usize;
         let sub_polys = cur_polys / k;
         let chunk_scalars = sub_polys * R128_D;
 
         // 1. All `k` flat chunk commitments
-        let chunk_nodes: Vec<Q64SisNode> = pending_tail_nodes.take().unwrap_or_else(|| {
+        let all_chunk_nodes: Vec<Q64SisNode> = pending_tail_nodes.take().unwrap_or_else(|| {
             let mat = &params.tail.flat_round_mats[rd_idx];
             (0..k)
                 .map(|j| mat.commit_i64(&tail_w[j * chunk_scalars..(j + 1) * chunk_scalars]))
                 .collect()
         });
-        for u in &chunk_nodes {
-            u.absorb_into(b"tail_u", &mut tr);
-        }
 
         // 2. Compute chunk evaluation polys `Z_0 .. Z_{k-1}` at `r_poly_rest`
         let log_sub = sub_polys.trailing_zeros() as usize;
         let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
         debug_assert_eq!(cur_r.len(), R128_LOG_D + log_sub + log_k);
-        let chunk_zs = compute_stage_zs(&tail_w, sub_polys, k, r_poly_rest);
-        absorb_z_polys(b"tail_z", &chunk_zs, &mut tr);
+        let all_chunk_zs = compute_stage_zs(&tail_w, sub_polys, k, r_poly_rest);
+
+        // On the final round, omit u_0 and Z_0; verifier reconstructs both from `leaf` and checks SHAKE256 digests!
+        let (chunk_nodes, z_hash, chunk_zs) = if is_last {
+            let zh = hash_z_polys_q64(b"flat_tail_z", &all_chunk_zs);
+            tr.absorb_bytes(b"tail_z_hash", &zh);
+            (
+                all_chunk_nodes[1..].to_vec(),
+                Some(zh),
+                all_chunk_zs[1..].to_vec(),
+            )
+        } else {
+            for u in &all_chunk_nodes {
+                u.absorb_into(b"tail_u", &mut tr);
+            }
+            absorb_z_polys(b"tail_z", &all_chunk_zs, &mut tr);
+            (all_chunk_nodes, None, all_chunk_zs)
+        };
 
         // 3. Sample `k - 1` challenges `c_1 .. c_{k-1} in C_128` (`c_0 = 1`) and fold!
         let cs = Challenge128::sample_vec(&mut tr, b"tail_c", k - 1);
@@ -841,7 +855,6 @@ pub(crate) fn open_remaining_stages_and_tail(
         });
 
         // 4. If NOT final round, run Tail KN-reset + tiny linking sumcheck to refresh pure MLE `(cur_r, cur_claim)`!
-        let is_last = rd_idx + 1 == params.tail.arities.len();
         let kn_reset = if !is_last {
             let k_next = params.tail.arities[rd_idx + 1];
             let mat_next = &params.tail.flat_round_mats[rd_idx + 1];
@@ -894,6 +907,7 @@ pub(crate) fn open_remaining_stages_and_tail(
         cur_polys = sub_polys;
         tail_rounds.push(KestrelTailRoundProof {
             chunk_nodes,
+            z_hash,
             chunk_zs,
             kn_reset,
         });
