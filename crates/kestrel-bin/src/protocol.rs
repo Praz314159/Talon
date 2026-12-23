@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kestrel_pcs::{
-    commit_half, decompose_i64_b8, open_split, verify_split, KestrelHalfState, KestrelParams,
-    KestrelProfile, KestrelProof, Q64SisNode,
+    commit_half, core_svp_bits_generic, decompose_i64_b8, linf_norm_i64, open_split_with_seed,
+    verify_split_with_seed, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof,
+    Q64SisNode,
 };
 use talon_math::config::{num_threads, par_map_range, ProverConfig};
 use talon_math::field::f2_162::{
@@ -14,19 +15,20 @@ use talon_math::field::f2_162::{
 use talon_math::field::goldilocks::{gl_add_nc, gl_mul_nc, GlNtt2048, GL_N2048};
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small,
-    verify_deg2_q64, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64,
+    verify_deg2_q64, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64, Q64_P,
 };
-use talon_math::projections::kane_nelson::{
-    absorb_kn_y, dot_eta_y, kn_y_wire_bytes, l2_norm_sq_i64, KnProjection, KN_OUT,
+use talon_math::projections::bin1::{
+    Bin1Proj2Level, BIN1_2L_EXTRACTION_FACTOR, BIN1_2L_NORM_SQ_NUM, BIN1_OUT,
 };
+use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y};
 #[cfg(target_arch = "x86_64")]
 use talon_math::ring::s648::{has_avx512bw, unpack_s648_bytes_to_4_f2_162_avx512};
 use talon_math::ring::s648::{
     unpack_s648_bytes_to_4_f2_162, unpack_s648_to_4_r162_i64, Challenge162Signed, S648RnsNtt,
     S648_D, S648_PRIMES,
 };
-use talon_math::transcript::Transcript;
-use talon_math::wire::packed_signed_bytes;
+use talon_math::transcript::{Shake256, Transcript};
+use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
 
 use crate::error::VerifyError;
 use crate::exact64::ExactS648Mul64;
@@ -38,6 +40,34 @@ use crate::stage1::{
 pub const ELL_T: usize = 2;
 pub const ELL_W: usize = 1;
 const B8_BASE: u64 = 256;
+/// Verifier-enforced coefficient bound on Stage-1 RNS quotients `q_quot` (CRIT-4: prevents mod-`Q64_P` inversion forgery).
+pub const Q_QUOT_MAX: u64 = 1u64 << 42;
+/// Verifier-enforced coefficient bound on binary parity lifts `s_lift` (CRIT-4: prevents `i64` overflow & mod-`Q64_P` parity wrap).
+pub const S_LIFT_MAX: u64 = 1u64 << 48;
+/// Operator norm bound $T_3 = 20$ for weight-40 `Challenge162Signed` (Lemma 5.6).
+const STAGE1_T3_OP: u128 = 20;
+
+#[inline]
+fn is_canon_f2_162(x: F2_162) -> bool {
+    x.w[2] < (1u64 << 34)
+}
+
+#[inline]
+fn check_bin1_2l_norm(y: &[i64], beta: u128, err: &'static str) -> Result<(), VerifyError> {
+    let max_sq = beta
+        .checked_mul(beta)
+        .and_then(|b2| b2.checked_mul(BIN1_2L_NORM_SQ_NUM))
+        .ok_or(VerifyError::NormBoundExceeded(err))?;
+    let linf = linf_norm_i64(y) as u128;
+    if linf.checked_mul(linf).is_none_or(|l2| l2 > max_sq) {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    let norm_sq = checked_l2_norm_sq_i64(y).ok_or(VerifyError::NormBoundExceeded(err))?;
+    if norm_sq > max_sq {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    Ok(())
+}
 
 #[inline]
 fn extend_alpha_for_s648_adjoint(alpha: &[Q64Ext; S648_D]) -> Vec<Q64Ext> {
@@ -187,8 +217,33 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
         let stage2 =
             KestrelParams::setup_with_tail_mode(seed, layout.n2_scalars, profile, 2, None, tail_mode);
         let beta_t = (128.0 * (layout.t_len as f64).sqrt()).ceil() as u128;
-        let w_scale = (4.5 * (layout.m_s as f64).sqrt()).max(40.0);
+        // NP == 3 gives >12 bits of headroom for universal worst-case binary witnesses (`10.0 * sqrt(m_s)`);
+        // NP == 2 targets uniform random binary witnesses (`6.3 * sqrt(m_s)`) keeping `960 * beta_w < q_1`.
+        let w_scale = if NP >= 3 {
+            (10.0 * (layout.m_s as f64).sqrt()).max(40.0)
+        } else {
+            (6.3 * (layout.m_s as f64).sqrt()).max(40.0)
+        };
         let beta_w = (w_scale * (layout.w_len as f64).sqrt()).ceil() as u128;
+
+        // CRIT-4: unconditional no-wraparound guards for `q_quot` and `s_lift` mod `Q64_P`
+        let p_idx = prime_indices::<NP>();
+        let ef = BIN1_2L_EXTRACTION_FACTOR as f64;
+        for ps in 0..NP {
+            let p_u = S648_PRIMES[p_idx[ps]] as f64;
+            let max_aw = 2.0 * ((layout.r_s * S648_D) as f64).sqrt() * (p_u / 2.0) * ef * (beta_w as f64);
+            let max_tc = 2.0 * ((40 * layout.m_s) as f64).sqrt() * 257.0 * ef * (beta_t as f64);
+            assert!(
+                max_aw + max_tc + p_u * (Q_QUOT_MAX as f64) < (Q64_P as f64) / 2.0,
+                "KestrelBin: q_quot mod-Q64 wraparound guard failed"
+            );
+        }
+        let max_ew = 2.0 * (layout.w_len as f64).sqrt() * ef * (beta_w as f64);
+        assert!(
+            max_ew + 1.0 + 2.0 * (S_LIFT_MAX as f64) < (Q64_P as f64) / 2.0,
+            "KestrelBin: s_lift mod-Q64 parity wraparound guard failed"
+        );
+
         Self {
             layout,
             rns,
@@ -199,6 +254,57 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
             beta_t,
             beta_w,
         }
+    }
+
+    /// Deterministic 32-byte SHAKE256 digest binding the full public parameter set (MED-1).
+    pub fn params_digest(&self) -> [u8; 32] {
+        let mut sh = Shake256::new();
+        sh.absorb(b"KESTREL_BIN_PARAMS_V2:");
+        sh.absorb(&(KAPPA_S as u64).to_le_bytes());
+        sh.absorb(&(NP as u64).to_le_bytes());
+        sh.absorb(&(self.layout.mu_elems as u64).to_le_bytes());
+        sh.absorb(&(self.layout.r_s as u64).to_le_bytes());
+        sh.absorb(&(self.layout.m_s as u64).to_le_bytes());
+        sh.absorb(&self.beta_t.to_le_bytes());
+        sh.absorb(&self.beta_w.to_le_bytes());
+        sh.absorb(&Q_QUOT_MAX.to_le_bytes());
+        sh.absorb(&S_LIFT_MAX.to_le_bytes());
+        sh.absorb(&self.a1.seed_digest);
+        sh.absorb(&self.stage2.params_digest());
+        let mut out = [0u8; 32];
+        sh.squeeze(&mut out);
+        out
+    }
+
+    /// Stage-1 CRT modulus $q_1 = \prod_{u=1}^{\mathrm{NP}} p_u$.
+    #[inline]
+    pub fn stage1_modulus(&self) -> u128 {
+        let p_idx = prime_indices::<NP>();
+        let mut q = 1u128;
+        for ps in 0..NP {
+            q *= S648_PRIMES[p_idx[ps]] as u128;
+        }
+        q
+    }
+
+    /// Strictly extracted Stage-1 MSIS collision norm $8 T_3 S_{\mathrm{proj}} \beta_w = 960 \beta_w$.
+    #[inline]
+    pub fn stage1_extracted_msis_norm(&self) -> u128 {
+        8u128 * STAGE1_T3_OP * BIN1_2L_EXTRACTION_FACTOR * self.beta_w
+    }
+
+    /// Exact Stage-1 BKZ Core-SVP `(pq_bits, classical_bits)` under strict extraction (`(0.0, 0.0)` if $\beta_{\mathrm{ext}} \ge q_1$).
+    pub fn stage1_core_svp_bits(&self) -> (f64, f64) {
+        let q1 = self.stage1_modulus();
+        let beta_ext = self.stage1_extracted_msis_norm();
+        if beta_ext >= q1 {
+            return (0.0, 0.0);
+        }
+        core_svp_bits_generic(
+            KAPPA_S * S648_D,
+            (beta_ext.max(2) as f64).log2(),
+            (q1 as f64).log2(),
+        )
     }
 
     /// Total binary witness size in bits (`2^{mu_elems} * 162`).
@@ -229,8 +335,10 @@ pub struct KestrelBinProof<const KAPPA_S: usize, const NP: usize> {
     pub q_quot: [[[i64; S648_D]; KAPPA_S]; NP],
     pub s_lift: [i64; R162_D],
     pub u_right: Q64SisNode,
-    pub y_t_kn: Vec<i64>,
-    pub y_w_kn: Vec<i64>,
+    pub y_t_nonce: u16,
+    pub y_t_bin1: Vec<i64>,
+    pub y_w_nonce: u16,
+    pub y_w_bin1: Vec<i64>,
     pub bridge1_sc: SumcheckProofDeg2Q64,
     pub stage2_eval: Q64Ext,
     pub stage2_proof: KestrelProof,
@@ -247,12 +355,8 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         }
         total += packed_slice_est_bytes(&self.s_lift);
         total += self.u_right.wire_bytes();
-        total += kn_y_wire_bytes(
-            KnProjection::completeness_factor(params.layout.t_len) * params.beta_t,
-        );
-        total += kn_y_wire_bytes(
-            KnProjection::completeness_factor(params.layout.w_len) * params.beta_w,
-        );
+        total += 2 + golomb_rice_i64_bytes(&self.y_t_bin1);
+        total += 2 + golomb_rice_i64_bytes(&self.y_w_bin1);
         total += self.bridge1_sc.wire_bytes();
         total += Q64Ext::WIRE_BYTES;
         total += self.stage2_proof.wire_bytes(&params.stage2);
@@ -361,6 +465,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
 
     let to0 = Instant::now();
     let mut tr = Transcript::new(b"talon_kestrel_bin_split");
+    tr.absorb_bytes(b"kb_params_digest", &params.params_digest());
     state.commitment.u_left.absorb_into(b"kb_ul", &mut tr);
     for &ri in r_query {
         ri.absorb_into(b"kb_rq", &mut tr);
@@ -545,13 +650,27 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let u_right = right_stage2.root.clone();
     u_right.absorb_into(b"kb_ur", &mut tr);
 
-    let pi_t = KnProjection::sample(&mut tr, b"kb_pit", lay.t_len, lay.half_n2);
-    let y_t_kn = pi_t.apply_i64(&state.t_half);
-    absorb_kn_y(b"kb_yt", &y_t_kn, &mut tr);
+    let (pi_t, y_t_bin1) = Bin1Proj2Level::sample_and_apply_resampled(
+        &mut tr,
+        b"kb_pit",
+        &state.t_half,
+        lay.t_len,
+        lay.half_n2,
+        params.beta_t,
+    );
+    tr.absorb_bytes(b"kb_pit_nonce", &pi_t.nonce.to_le_bytes());
+    absorb_kn_y(b"kb_yt", &y_t_bin1, &mut tr);
 
-    let pi_w = KnProjection::sample(&mut tr, b"kb_piw", lay.w_len, lay.half_n2);
-    let y_w_kn = pi_w.apply_i64(&w_half);
-    absorb_kn_y(b"kb_yw", &y_w_kn, &mut tr);
+    let (pi_w, y_w_bin1) = Bin1Proj2Level::sample_and_apply_resampled(
+        &mut tr,
+        b"kb_piw",
+        &w_half,
+        lay.w_len,
+        lay.half_n2,
+        params.beta_w,
+    );
+    tr.absorb_bytes(b"kb_piw_nonce", &pi_w.nonce.to_le_bytes());
+    absorb_kn_y(b"kb_yw", &y_w_bin1, &mut tr);
 
     let mut w2 = Vec::with_capacity(lay.n2_scalars);
     w2.extend_from_slice(&state.t_half);
@@ -567,8 +686,8 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let alpha_e_vec = challenge_q64_ext_vec(&mut tr, b"kb_ae", R162_D);
     let mut alpha_e = [Q64Ext::ZERO; R162_D];
     alpha_e.copy_from_slice(&alpha_e_vec);
-    let eta_t = challenge_q64_ext_vec(&mut tr, b"kb_etat", KN_OUT);
-    let eta_w = challenge_q64_ext_vec(&mut tr, b"kb_etaw", KN_OUT);
+    let eta_t = challenge_q64_ext_vec(&mut tr, b"kb_etat", BIN1_OUT);
+    let eta_w = challenge_q64_ext_vec(&mut tr, b"kb_etaw", BIN1_OUT);
 
     let gamma_e = challenge_q64_ext(&mut tr, b"kb_ge");
     let gamma_knt = challenge_q64_ext(&mut tr, b"kb_gknt");
@@ -765,21 +884,23 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     });
     let tb2 = Instant::now();
 
-    pi_t.add_scaled_transpose_into(&mut l_vec[..lay.half_n2], &eta_t, gamma_knt);
-    pi_w.add_scaled_transpose_into(&mut l_vec[lay.w_offset..], &eta_w, gamma_knw);
+    pi_t.add_scaled_transpose_into_q64(&mut l_vec[..lay.half_n2], &eta_t, gamma_knt);
+    pi_w.add_scaled_transpose_into_q64(&mut l_vec[lay.w_offset..], &eta_w, gamma_knw);
     let to6 = Instant::now();
 
     let (bridge1_sc, r_b1) = prove_deg2_q64_small(&w2, l_vec, &mut tr, b"kb_b1");
     let stage2_eval = bridge1_sc.final_a;
+    let stage2_seed = tr.challenge_seed(b"kb_s2_seed");
     let to7 = Instant::now();
 
-    let stage2_proof = open_split(
+    let stage2_proof = open_split_with_seed(
         &params.stage2,
         &state.left_stage2,
         &right_stage2,
         &w2,
         &r_b1,
         stage2_eval,
+        &stage2_seed,
         &cfg,
     );
     let to8 = Instant::now();
@@ -803,8 +924,10 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         q_quot,
         s_lift,
         u_right,
-        y_t_kn,
-        y_w_kn,
+        y_t_nonce: pi_t.nonce,
+        y_t_bin1,
+        y_w_nonce: pi_w.nonce,
+        y_w_bin1,
         bridge1_sc,
         stage2_eval,
         stage2_proof,
@@ -824,14 +947,52 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     if r_query.len() != lay.mu_elems {
         return Err(VerifyError::InvalidDimension("r_query length mismatch"));
     }
-    if proof.z1.len() != lay.m_s {
-        return Err(VerifyError::InvalidDimension("z1 length mismatch"));
+    if !r_query.iter().all(|&ri| is_canon_f2_162(ri)) || !is_canon_f2_162(claim) {
+        return Err(VerifyError::InvalidDimension(
+            "non-canonical F2_162 query or claim",
+        ));
     }
-    if proof.y_t_kn.len() != KN_OUT || proof.y_w_kn.len() != KN_OUT {
-        return Err(VerifyError::InvalidDimension("KN projection length mismatch"));
+    if proof.z1.len() != lay.m_s || !proof.z1.iter().all(|&zj| is_canon_f2_162(zj)) {
+        return Err(VerifyError::InvalidDimension(
+            "z1 length or canonicality mismatch",
+        ));
+    }
+    if commitment.u_left.kappa() != params.stage2.profile.kappa()
+        || !commitment.u_left.is_canonical()
+        || proof.u_right.kappa() != params.stage2.profile.kappa()
+        || !proof.u_right.is_canonical()
+    {
+        return Err(VerifyError::InvalidDimension(
+            "commitment or u_right rank/canonicality mismatch",
+        ));
+    }
+    if proof.stage2_eval.c0 >= Q64_P || proof.stage2_eval.c1 >= Q64_P {
+        return Err(VerifyError::InvalidDimension("non-canonical stage2_eval"));
+    }
+    if proof.y_t_bin1.len() != BIN1_OUT || proof.y_w_bin1.len() != BIN1_OUT {
+        return Err(VerifyError::InvalidDimension(
+            "Bin1_2L projection length mismatch",
+        ));
+    }
+
+    // CRIT-4: enforce explicit bounds on `q_quot` and `s_lift` before absorbing or using them!
+    for ps in 0..NP {
+        for k in 0..KAPPA_S {
+            if linf_norm_i64(&proof.q_quot[ps][k]) > Q_QUOT_MAX {
+                return Err(VerifyError::NormBoundExceeded(
+                    "q_quot coefficient bound exceeded",
+                ));
+            }
+        }
+    }
+    if linf_norm_i64(&proof.s_lift) > S_LIFT_MAX {
+        return Err(VerifyError::NormBoundExceeded(
+            "s_lift coefficient bound exceeded",
+        ));
     }
 
     let mut tr = Transcript::new(b"talon_kestrel_bin_split");
+    tr.absorb_bytes(b"kb_params_digest", &params.params_digest());
     commitment.u_left.absorb_into(b"kb_ul", &mut tr);
     for &ri in r_query {
         ri.absorb_into(b"kb_rq", &mut tr);
@@ -855,21 +1016,37 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     tr.absorb_i64_slice(b"kb_s_lift", &proof.s_lift);
 
     proof.u_right.absorb_into(b"kb_ur", &mut tr);
-    let pi_t = KnProjection::sample(&mut tr, b"kb_pit", lay.t_len, lay.half_n2);
-    let cfac_t = KnProjection::completeness_factor(lay.t_len);
-    let bound_t = cfac_t * params.beta_t;
-    if l2_norm_sq_i64(&proof.y_t_kn) > bound_t * bound_t {
-        return Err(VerifyError::NormBoundExceeded("y_t_kn L2 norm exceeded"));
-    }
-    absorb_kn_y(b"kb_yt", &proof.y_t_kn, &mut tr);
+    let t_s1 = tr.challenge_seed(b"kb_pit");
+    let t_s2 = tr.challenge_seed(b"kb_pit");
+    let pi_t = Bin1Proj2Level::try_from_seed_and_nonce(
+        t_s1,
+        t_s2,
+        proof.y_t_nonce,
+        lay.t_len,
+        lay.half_n2,
+    )
+    .ok_or(VerifyError::NormBoundExceeded(
+        "y_t_bin1 nonce exceeds BIN1_MAX_NONCE",
+    ))?;
+    tr.absorb_bytes(b"kb_pit_nonce", &proof.y_t_nonce.to_le_bytes());
+    check_bin1_2l_norm(&proof.y_t_bin1, params.beta_t, "y_t_bin1 L2 norm exceeded")?;
+    absorb_kn_y(b"kb_yt", &proof.y_t_bin1, &mut tr);
 
-    let pi_w = KnProjection::sample(&mut tr, b"kb_piw", lay.w_len, lay.half_n2);
-    let cfac_w = KnProjection::completeness_factor(lay.w_len);
-    let bound_w = cfac_w * params.beta_w;
-    if l2_norm_sq_i64(&proof.y_w_kn) > bound_w * bound_w {
-        return Err(VerifyError::NormBoundExceeded("y_w_kn L2 norm exceeded"));
-    }
-    absorb_kn_y(b"kb_yw", &proof.y_w_kn, &mut tr);
+    let w_s1 = tr.challenge_seed(b"kb_piw");
+    let w_s2 = tr.challenge_seed(b"kb_piw");
+    let pi_w = Bin1Proj2Level::try_from_seed_and_nonce(
+        w_s1,
+        w_s2,
+        proof.y_w_nonce,
+        lay.w_len,
+        lay.half_n2,
+    )
+    .ok_or(VerifyError::NormBoundExceeded(
+        "y_w_bin1 nonce exceeds BIN1_MAX_NONCE",
+    ))?;
+    tr.absorb_bytes(b"kb_piw_nonce", &proof.y_w_nonce.to_le_bytes());
+    check_bin1_2l_norm(&proof.y_w_bin1, params.beta_w, "y_w_bin1 L2 norm exceeded")?;
+    absorb_kn_y(b"kb_yw", &proof.y_w_bin1, &mut tr);
 
     let n_ch = KAPPA_S * NP;
     let mut alpha_a = vec![[Q64Ext::ZERO; S648_D]; n_ch];
@@ -880,8 +1057,8 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     let alpha_e_vec = challenge_q64_ext_vec(&mut tr, b"kb_ae", R162_D);
     let mut alpha_e = [Q64Ext::ZERO; R162_D];
     alpha_e.copy_from_slice(&alpha_e_vec);
-    let eta_t = challenge_q64_ext_vec(&mut tr, b"kb_etat", KN_OUT);
-    let eta_w = challenge_q64_ext_vec(&mut tr, b"kb_etaw", KN_OUT);
+    let eta_t = challenge_q64_ext_vec(&mut tr, b"kb_etat", BIN1_OUT);
+    let eta_w = challenge_q64_ext_vec(&mut tr, b"kb_etaw", BIN1_OUT);
 
     let gamma_e = challenge_q64_ext(&mut tr, b"kb_ge");
     let gamma_knt = challenge_q64_ext(&mut tr, b"kb_gknt");
@@ -909,8 +1086,8 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
         }
     }
     rhs = rhs.add(gamma_e.mul(eval_rhs_acc.finalize()));
-    rhs = rhs.add(gamma_knt.mul(dot_eta_y(&eta_t, &proof.y_t_kn)));
-    rhs = rhs.add(gamma_knw.mul(dot_eta_y(&eta_w, &proof.y_w_kn)));
+    rhs = rhs.add(gamma_knt.mul(dot_eta_y(&eta_t, &proof.y_t_bin1)));
+    rhs = rhs.add(gamma_knw.mul(dot_eta_y(&eta_w, &proof.y_w_bin1)));
 
     let (r_b1, final_a, final_b) =
         verify_deg2_q64(rhs, lay.log_n2, &proof.bridge1_sc, &mut tr, b"kb_b1")
@@ -918,6 +1095,7 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     if final_a != proof.stage2_eval {
         return Err(VerifyError::Bridge1FinalEvalMismatch);
     }
+    let stage2_seed = tr.challenge_seed(b"kb_s2_seed");
 
     // Sublinear verifier evaluation of `L~(r_b1)`!
     let log_m = lay.log_m_s;
@@ -1071,13 +1249,14 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     }
 
     let cfg = ProverConfig::with_threads(num_threads());
-    verify_split(
+    verify_split_with_seed(
         &params.stage2,
         &commitment.u_left,
         &proof.u_right,
         &r_b1,
         proof.stage2_eval,
         &proof.stage2_proof,
+        &stage2_seed,
         &cfg,
     )?;
     Ok(())

@@ -5,7 +5,7 @@ use kestrel_pcs::{KestrelProof, Q64SisNode};
 use talon_math::error::WireError;
 use talon_math::field::f2_162::{F2_162, F2_162_WIRE_BYTES, R162_D};
 use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64};
-use talon_math::projections::kane_nelson::KN_OUT;
+use talon_math::projections::bin1::BIN1_OUT;
 use talon_math::ring::s648::S648_D;
 use talon_math::wire::{ByteReader, ByteWriter};
 
@@ -14,7 +14,7 @@ use crate::protocol::{KestrelBinCommitment, KestrelBinParams, KestrelBinProof};
 
 const WIRE_MAGIC_BIN_COMMIT: u8 = 0x42; // 'B'
 const WIRE_MAGIC_BIN_PROOF: u8 = 0x46; // 'F'
-const WIRE_VERSION: u8 = 0x01;
+const WIRE_VERSION: u8 = 0x02;
 
 impl KestrelBinCommitment {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -63,8 +63,10 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         }
         w.write_packed_i64_fixed(&self.s_lift);
         self.u_right.write_to(&mut w);
-        w.write_packed_i64_fixed(&self.y_t_kn);
-        w.write_packed_i64_fixed(&self.y_w_kn);
+        w.write_bytes(&self.y_t_nonce.to_le_bytes());
+        w.write_golomb_rice_i64_fixed(&self.y_t_bin1);
+        w.write_bytes(&self.y_w_nonce.to_le_bytes());
+        w.write_golomb_rice_i64_fixed(&self.y_w_bin1);
         self.bridge1_sc.write_to(&mut w);
         self.stage2_eval.write_to(&mut w);
         self.stage2_proof.write_body(&mut w);
@@ -116,8 +118,12 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         s_lift.copy_from_slice(&s_vec);
 
         let u_right = Q64SisNode::read_from(&mut r, kappa2)?;
-        let y_t_kn = r.read_packed_i64_fixed(KN_OUT)?;
-        let y_w_kn = r.read_packed_i64_fixed(KN_OUT)?;
+        let tn = r.read_bytes(2)?;
+        let y_t_nonce = u16::from_le_bytes([tn[0], tn[1]]);
+        let y_t_bin1 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+        let wn = r.read_bytes(2)?;
+        let y_w_nonce = u16::from_le_bytes([wn[0], wn[1]]);
+        let y_w_bin1 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
         let bridge1_sc = SumcheckProofDeg2Q64::read_from(&mut r, lay.log_n2)?;
         let stage2_eval = Q64Ext::read_from(&mut r)?;
         let stage2_proof = KestrelProof::read_body(&mut r, &params.stage2)?;
@@ -128,8 +134,10 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
             q_quot,
             s_lift,
             u_right,
-            y_t_kn,
-            y_w_kn,
+            y_t_nonce,
+            y_t_bin1,
+            y_w_nonce,
+            y_w_bin1,
             bridge1_sc,
             stage2_eval,
             stage2_proof,

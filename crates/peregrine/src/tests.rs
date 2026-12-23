@@ -169,3 +169,148 @@ fn test_lagrange_four_squares() {
             );
         }
     }
+
+    #[test]
+    fn test_peregrine_security_audit_regressions() {
+        use talon_math::field::q64::Q64_P;
+        use talon_math::projections::bin1::BIN1_MAX_NONCE;
+
+        let cfg = ProverConfig::auto();
+        let seed = [0xABu8; 32];
+
+        // CRIT-5: setup_128bit_pq must achieve >= 128b PQ Core-SVP for both Streaming and Epoch
+        for &n_check in &[256usize, 4096usize, 32_768usize] {
+            for tail in [TailMode::Fanned, TailMode::Tucked] {
+                let agg_pq = Peregrine::setup_128bit_pq(&seed, n_check, tail);
+                let (pq_s, _) = agg_pq.pcs_streaming.core_svp_bits();
+                let (pq_e, _) = agg_pq.pcs_epoch.core_svp_bits();
+                assert!(
+                    pq_s >= 128.0 && pq_e >= 128.0,
+                    "CRIT-5: N={n_check} tail={tail:?} must hit >=128b PQ (got streaming={pq_s:.1}, epoch={pq_e:.1})"
+                );
+            }
+        }
+
+        let n_sigs = 256;
+        let (pks, target, sigs) = make_valid_falcon_batch(n_sigs, 77);
+        let bitmask = vec![true; n_sigs];
+        let targets = vec![target; n_sigs];
+        let pks_i16: Vec<[i16; FALCON_N]> = pks
+            .iter()
+            .map(|pk| {
+                std::array::from_fn(|j| {
+                    let m = pk[j].rem_euclid(FALCON_Q);
+                    (if m > 6144 { m - FALCON_Q } else { m }) as i16
+                })
+            })
+            .collect();
+        let tc_i16: [i16; FALCON_N] = std::array::from_fn(|j| {
+            let m = target[j].rem_euclid(FALCON_Q);
+            (if m > 6144 { m - FALCON_Q } else { m }) as i16
+        });
+
+        let agg = Peregrine::setup_128bit_pq(&seed, n_sigs, TailMode::Tucked);
+        let proof_s = agg
+            .aggregate_streaming(&pks, &targets, &bitmask, &sigs, &cfg)
+            .expect("streaming aggregate");
+        let (proof_i16, _) = agg
+            .aggregate_streaming_i16(&pks_i16, StreamingTargets::Common(&tc_i16), &bitmask, &sigs, &cfg)
+            .expect("streaming_i16 aggregate");
+        let reg = agg.build_epoch_registry(&pks, &cfg);
+        let vk = Peregrine::epoch_verifier_key(&reg);
+        let proof_e = agg
+            .aggregate_epoch(&reg, &target, &bitmask, &sigs, &cfg)
+            .expect("epoch aggregate");
+
+        // CRIT-3: wrapping u128 sum-of-squares vectors in y0 rejected in all 3 verifiers
+        let wrap_min: Vec<i64> = (0..proof_s.y0.len())
+            .map(|i| if i < 4 { i64::MIN } else { 0 })
+            .collect();
+        let wrap_2p62: Vec<i64> = (0..proof_s.y0.len())
+            .map(|i| if i < 16 { 1i64 << 62 } else { 0 })
+            .collect();
+        for bad_y in [&wrap_min, &wrap_2p62] {
+            let mut ps = proof_s.clone();
+            ps.y0 = bad_y.clone();
+            assert!(agg.verify_streaming(&pks, &targets, &bitmask, &ps, &cfg).is_err());
+
+            let mut pi = proof_i16.clone();
+            pi.y0 = bad_y.clone();
+            assert!(agg
+                .verify_streaming_i16(&pks_i16, StreamingTargets::Common(&tc_i16), &bitmask, &pi, &cfg)
+                .is_err());
+
+            let mut pe = proof_e.clone();
+            pe.y0 = bad_y.clone();
+            assert!(agg.verify_epoch(&vk, &target, &bitmask, &pe, &cfg).is_err());
+        }
+
+        // HIGH-2: bin1_nonce = 128 rejected cleanly without panic across all 3 verifiers
+        let mut ps_n = proof_s.clone();
+        ps_n.bin1_nonce = BIN1_MAX_NONCE + 1;
+        assert!(agg.verify_streaming(&pks, &targets, &bitmask, &ps_n, &cfg).is_err());
+
+        let mut pi_n = proof_i16.clone();
+        pi_n.bin1_nonce = BIN1_MAX_NONCE + 1;
+        assert!(agg
+            .verify_streaming_i16(&pks_i16, StreamingTargets::Common(&tc_i16), &bitmask, &pi_n, &cfg)
+            .is_err());
+
+        let mut pe_n = proof_e.clone();
+        pe_n.bin1_nonce = BIN1_MAX_NONCE + 1;
+        assert!(agg.verify_epoch(&vk, &target, &bitmask, &pe_n, &cfg).is_err());
+
+        // CRIT-1: tampered u_z in Stage 0 fails in both Streaming and Epoch modes
+        let mut ps_uz = proof_s.clone();
+        ps_uz.pcs_proof.stages[0].u_z.polys[0][0] =
+            (ps_uz.pcs_proof.stages[0].u_z.polys[0][0] + 1) % Q64_P;
+        assert!(agg.verify_streaming(&pks, &targets, &bitmask, &ps_uz, &cfg).is_err());
+
+        let mut pe_uz = proof_e.clone();
+        pe_uz.pcs_proof.stages[0].u_z.polys[0][0] =
+            (pe_uz.pcs_proof.stages[0].u_z.polys[0][0] + 1) % Q64_P;
+        assert!(agg.verify_epoch(&vk, &target, &bitmask, &pe_uz, &cfg).is_err());
+
+        // HIGH-5: uncentered i16 public keys or targets outside [-6144, 6144] rejected at entry
+        for &bad_val in &[6145i16, -6145i16, i16::MAX, i16::MIN] {
+            let mut bad_pks = pks_i16.clone();
+            bad_pks[0][0] = bad_val;
+            assert!(
+                agg.aggregate_streaming_i16(&bad_pks, StreamingTargets::Common(&tc_i16), &bitmask, &sigs, &cfg)
+                    .is_err(),
+                "HIGH-5: aggregate_streaming_i16 must reject uncentered pk={bad_val}"
+            );
+            assert!(
+                agg.verify_streaming_i16(&bad_pks, StreamingTargets::Common(&tc_i16), &bitmask, &proof_i16, &cfg)
+                    .is_err(),
+                "HIGH-5: verify_streaming_i16 must reject uncentered pk={bad_val}"
+            );
+
+            let mut bad_tc = tc_i16;
+            bad_tc[0] = bad_val;
+            assert!(
+                agg.aggregate_streaming_i16(&pks_i16, StreamingTargets::Common(&bad_tc), &bitmask, &sigs, &cfg)
+                    .is_err(),
+                "HIGH-5: aggregate_streaming_i16 must reject uncentered common target={bad_val}"
+            );
+            assert!(
+                agg.verify_streaming_i16(&pks_i16, StreamingTargets::Common(&bad_tc), &bitmask, &proof_i16, &cfg)
+                    .is_err(),
+                "HIGH-5: verify_streaming_i16 must reject uncentered common target={bad_val}"
+            );
+
+            let mut bad_tcs = vec![tc_i16; n_sigs];
+            bad_tcs[n_sigs - 1][FALCON_N - 1] = bad_val;
+            assert!(
+                agg.verify_streaming_i16(
+                    &pks_i16,
+                    StreamingTargets::PerRecord(&bad_tcs),
+                    &bitmask,
+                    &proof_i16,
+                    &cfg
+                )
+                .is_err(),
+                "HIGH-5: verify_streaming_i16 must reject uncentered per-record target={bad_val}"
+            );
+        }
+    }

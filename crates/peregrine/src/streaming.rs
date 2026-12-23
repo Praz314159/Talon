@@ -6,8 +6,8 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb, Q64Ext,
     Q64ExtAcc,
 };
-use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_OUT};
-use talon_math::projections::kane_nelson::{absorb_kn_y, l2_norm_sq_i64};
+use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_OUT};
+use talon_math::projections::kane_nelson::absorb_kn_y;
 use talon_math::transcript::Transcript;
 
 use crate::error::VerifyError;
@@ -18,9 +18,49 @@ use crate::statement::{
     compute_unified_final_rhs, fast_streaming_i16_dot_masked,
 };
 use crate::{
-    FalconSignature, Peregrine, PeregrineProfile, StreamingProof, StreamingTargets, FALCON_BETA_SQ,
-    FALCON_N, FALCON_Q,
+    check_bin1_2l_norm, check_unified_sc_canonical, FalconSignature, Peregrine, PeregrineProfile,
+    StreamingProof, StreamingTargets, FALCON_BETA_SQ, FALCON_N, FALCON_Q,
 };
+
+fn validate_centered_i16_row(row: &[i16; FALCON_N]) -> Result<(), VerifyError> {
+    for &v in row {
+        if !(-6144..=6144).contains(&v) {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: i16 input out of centered [-6144, 6144] range",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_centered_i16_rows(rows: &[[i16; FALCON_N]]) -> Result<(), VerifyError> {
+    let n = rows.len();
+    let nt = num_threads().min(n).max(1);
+    let ch = n.div_ceil(nt);
+    let mut bad = vec![false; nt];
+    par_scope(|scope| {
+        for (tid, slot) in bad.iter_mut().enumerate() {
+            let start = tid * ch;
+            let end = (start + ch).min(n);
+            scope.spawn(move || {
+                for row in &rows[start..end] {
+                    for &v in row {
+                        if !(-6144..=6144).contains(&v) {
+                            *slot = true;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if bad.into_iter().any(|b| b) {
+        return Err(VerifyError::VerificationFailed(
+            "peregrine: i16 input out of centered [-6144, 6144] range",
+        ));
+    }
+    Ok(())
+}
 
 impl Peregrine {
     // =========================================================================
@@ -85,6 +125,7 @@ impl Peregrine {
 
             let t3 = std::time::Instant::now();
             let mut tr = Transcript::new(b"peregrine_v5_streaming");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(false));
             absorb_streaming_statement(&mut tr, pks, &targets_c, bitmask);
             st_w.commitment.root.absorb_into(b"comm_w", &mut tr);
             prof.stmt_hash_ms = t3.elapsed().as_secs_f64() * 1e3;
@@ -204,9 +245,18 @@ impl Peregrine {
                 "peregrine: streaming y0 length mismatch",
             ));
         }
-        if proof.sc_unified.rounds.len() != self.log_n + 9 {
+        if proof.sc_unified.rounds.len() != self.log_n + 9
+            || !check_unified_sc_canonical(&proof.sc_unified)
+        {
             return Err(VerifyError::VerificationFailed(
-                "peregrine: streaming sumcheck round count mismatch",
+                "peregrine: streaming sumcheck shape or canonicality mismatch",
+            ));
+        }
+        if proof.comm_w.root.kappa() != self.pcs_streaming.profile.kappa()
+            || !proof.comm_w.root.is_canonical()
+        {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: streaming commitment rank or canonicality mismatch",
             ));
         }
 
@@ -221,22 +271,26 @@ impl Peregrine {
             });
 
             let mut tr = Transcript::new(b"peregrine_v5_streaming");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(false));
             absorb_streaming_statement(&mut tr, pks, &targets_c, bitmask);
             proof.comm_w.root.absorb_into(b"comm_w", &mut tr);
 
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w);
+            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
+                seed1,
+                seed2,
+                proof.bin1_nonce,
+                m_w,
+                m_w,
+            )
+            .ok_or(VerifyError::VerificationFailed(
+                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+            ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
-            let max_sq =
-                BIN1_2L_NORM_SQ_NUM.saturating_mul(self.beta_0.saturating_mul(self.beta_0));
-            if l2_norm_sq_i64(&proof.y0) > max_sq {
-                return Err(VerifyError::VerificationFailed(
-                    "peregrine: Bin1^(2) norm bound exceeded",
-                ));
-            }
+            check_bin1_2l_norm(&proof.y0, self.beta_0)?;
 
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
@@ -458,6 +512,11 @@ impl Peregrine {
         }
 
         talon_math::config::with_threads(cfg.threads, || {
+            validate_centered_i16_rows(pks)?;
+            match targets {
+                StreamingTargets::Common(tc) => validate_centered_i16_row(tc)?,
+                StreamingTargets::PerRecord(tcs) => validate_centered_i16_rows(tcs)?,
+            }
             let mut prof = PeregrineProfile::default();
             let t0 = std::time::Instant::now();
             let h_ntt_gl: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
@@ -495,6 +554,7 @@ impl Peregrine {
 
             let t3 = std::time::Instant::now();
             let mut tr = Transcript::new(b"peregrine_v5_streaming_i16");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(false));
             absorb_streaming_statement_i16(&mut tr, pks, targets, bitmask);
             st_w.commitment.root.absorb_into(b"comm_w", &mut tr);
             prof.stmt_hash_ms = t3.elapsed().as_secs_f64() * 1e3;
@@ -615,30 +675,50 @@ impl Peregrine {
                 "peregrine: streaming_i16 targets length mismatch",
             ));
         }
-        if proof.y0.len() != BIN1_OUT || proof.sc_unified.rounds.len() != self.log_n + 9 {
+        if proof.y0.len() != BIN1_OUT
+            || proof.sc_unified.rounds.len() != self.log_n + 9
+            || !check_unified_sc_canonical(&proof.sc_unified)
+        {
             return Err(VerifyError::VerificationFailed(
-                "peregrine: streaming_i16 proof shape mismatch",
+                "peregrine: streaming_i16 proof shape or canonicality mismatch",
+            ));
+        }
+        if proof.comm_w.root.kappa() != self.pcs_streaming.profile.kappa()
+            || !proof.comm_w.root.is_canonical()
+        {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: streaming_i16 commitment rank or canonicality mismatch",
             ));
         }
 
         talon_math::config::with_threads(cfg.threads, || {
+            validate_centered_i16_rows(pks)?;
+            match targets {
+                StreamingTargets::Common(tc) => validate_centered_i16_row(tc)?,
+                StreamingTargets::PerRecord(tcs) => validate_centered_i16_rows(tcs)?,
+            }
+
             let mut tr = Transcript::new(b"peregrine_v5_streaming_i16");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(false));
             absorb_streaming_statement_i16(&mut tr, pks, targets, bitmask);
             proof.comm_w.root.absorb_into(b"comm_w", &mut tr);
 
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w);
+            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
+                seed1,
+                seed2,
+                proof.bin1_nonce,
+                m_w,
+                m_w,
+            )
+            .ok_or(VerifyError::VerificationFailed(
+                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+            ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
-            let max_sq =
-                BIN1_2L_NORM_SQ_NUM.saturating_mul(self.beta_0.saturating_mul(self.beta_0));
-            if l2_norm_sq_i64(&proof.y0) > max_sq {
-                return Err(VerifyError::VerificationFailed(
-                    "peregrine: Bin1^(2) norm bound exceeded",
-                ));
-            }
+            check_bin1_2l_norm(&proof.y0, self.beta_0)?;
 
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);

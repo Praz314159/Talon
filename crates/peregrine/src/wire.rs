@@ -129,8 +129,10 @@ impl StreamingProof {
         let y0 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
         let log_n = n_sigs.trailing_zeros() as usize;
         let sc_unified = read_unified_sc(&mut r, log_n + 9)?;
-        let pcs_proof = KestrelProof::read_body(&mut r, pcs_params)
-            .map_err(|_| WireError::InvalidTag(0xFE))?;
+        let pcs_proof = KestrelProof::read_body(&mut r, pcs_params).map_err(|e| match e {
+            kestrel_pcs::VerifyError::Wire(w) => w,
+            _ => WireError::InvalidTag(0xFE),
+        })?;
         r.finish()?;
         Ok(Self {
             comm_w,
@@ -180,8 +182,10 @@ impl EpochProof {
         let sc_unified = read_unified_sc(&mut r, log_n + 9)?;
         let v_htilde = Q64Ext::read_from(&mut r)?;
         let sc_offload = read_offload_sc(&mut r, 9)?;
-        let pcs_proof = KestrelProof::read_body(&mut r, pcs_params)
-            .map_err(|_| WireError::InvalidTag(0xFE))?;
+        let pcs_proof = KestrelProof::read_body(&mut r, pcs_params).map_err(|e| match e {
+            kestrel_pcs::VerifyError::Wire(w) => w,
+            _ => WireError::InvalidTag(0xFE),
+        })?;
         r.finish()?;
         Ok(Self {
             u_w,

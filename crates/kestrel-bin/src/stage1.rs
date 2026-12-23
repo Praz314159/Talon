@@ -11,7 +11,7 @@ use talon_math::ring::s648::{
     has_avx512bw, pack_4_f2_162_to_s648_bytes, Challenge162Signed, I16x8, I32x8, S648RnsNtt,
     S648_D, S648_N81, S648_PRIMES,
 };
-use talon_math::transcript::FastPrng;
+use talon_math::transcript::Shake256;
 
 use crate::exact64::pow_mod_u64;
 
@@ -60,6 +60,7 @@ pub const fn prime_indices<const NP: usize>() -> [usize; NP] {
 /// Stage-1 flat Module-SIS Ajtai key over $S_{648}$ with rank `KAPPA_S in {1, 2}` and `NP in {2, 3}` primes.
 pub struct S648Ajtai<const KAPPA_S: usize, const NP: usize> {
     pub r_s: usize,
+    pub seed_digest: [u8; 32],
     pub rns: Arc<S648RnsNtt>,
     /// Public coefficients `[ps][rho * KAPPA_S + k]` in `[-p/2, p/2]`.
     pub coeffs: [Vec<[i16; S648_D]>; NP],
@@ -72,7 +73,9 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
         assert!(KAPPA_S == 1 || KAPPA_S == 2, "KAPPA_S must be 1 or 2");
         assert!(NP == 2 || NP == 3, "NP must be 2 or 3");
         let p_idx = prime_indices::<NP>();
-        let mut prng = FastPrng::from_seed(seed, domain);
+        let mut xof = Shake256::from_seed_domain(seed, domain);
+        let mut seed_digest = [0u8; 32];
+        xof.squeeze(&mut seed_digest);
         let mut coeffs: [Vec<[i16; S648_D]>; NP] =
             std::array::from_fn(|_| vec![[0i16; S648_D]; r_s * KAPPA_S]);
         for ps in 0..NP {
@@ -82,7 +85,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
             for poly in &mut coeffs[ps] {
                 for c in poly.iter_mut() {
                     let v = loop {
-                        let r = prng.next_u64();
+                        let r = xof.squeeze_u64();
                         if r < lim {
                             break (r % p) as i64;
                         }
@@ -102,6 +105,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
         });
         Self {
             r_s,
+            seed_digest,
             rns,
             coeffs,
             ntt_mont,

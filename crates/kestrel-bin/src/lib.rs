@@ -25,7 +25,9 @@ pub use stage1::BinaryWitness;
 use talon_math::config::{with_threads, ProverConfig};
 use talon_math::field::f2_162::F2_162;
 
-/// 120-bit PQ preset ($\kappa_S = 2$, $2$ primes `[17497, 19441]`).
+/// Universal worst-case 180–197-bit PQ preset ($\kappa_S = 2$, $3$ primes `[9721, 17497, 19441]`).
+pub type KestrelBinV2StrictParams = KestrelBinParams<2, 3>;
+/// 115–140-bit PQ preset ($\kappa_S = 2$, $2$ primes `[17497, 19441]`).
 pub type KestrelBinV2Params = KestrelBinParams<2, 2>;
 /// 100-bit strict Rank-1 preset ($\kappa_S = 1$, $3$ primes `[9721, 17497, 19441]`).
 pub type KestrelBinR1StrictParams = KestrelBinParams<1, 3>;
@@ -157,9 +159,10 @@ mod tests {
 
     #[test]
     fn test_kestrel_bin_all_three_presets_wire_packed_and_forgery() {
-        run_full_preset_test::<2, 2>(); // V2 (120b PQ)
-        run_full_preset_test::<1, 3>(); // R1Strict (101b PQ)
-        run_full_preset_test::<1, 2>(); // R1Fast (100b PQ)
+        run_full_preset_test::<2, 3>(); // V2Strict (180b+ PQ universal)
+        run_full_preset_test::<2, 2>(); // V2 (115b+ PQ)
+        run_full_preset_test::<1, 3>(); // R1Strict
+        run_full_preset_test::<1, 2>(); // R1Fast
 
         // Also verify KestrelBin with TailMode::Tucked Stage 2-4 end-to-end (wire + tamper)
         let seed = [0x71u8; 32];
@@ -186,5 +189,135 @@ mod tests {
         let dec_u = KestrelBinProof::<2, 2>::from_bytes(&b_u, &p_ul).unwrap();
         verify(&p_ul, &st_u.commitment, &r_query, claim, &dec_u, &cfg).unwrap();
         assert!(verify(&p_ul, &st_u.commitment, &r_query, claim.add(F2_162::ONE), &dec_u, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_kestrel_bin_security_audit_regressions() {
+        use crate::protocol::{Q_QUOT_MAX, S_LIFT_MAX};
+        use talon_math::field::ext_field::mod_inv_const;
+        use talon_math::field::q64::Q64_P;
+        use talon_math::projections::bin1::BIN1_MAX_NONCE;
+
+        let seed = [0x88u8; 32];
+
+        // HIGH-1: Stage-1 strict extracted Core-SVP security bounds
+        let p_strict = KestrelBinV2StrictParams::setup(24, KestrelProfile::Profile160, &seed);
+        assert!(p_strict.stage1_extracted_msis_norm() < p_strict.stage1_modulus());
+        assert!(
+            p_strict.stage1_core_svp_bits().0 >= 180.0,
+            "V2Strict must achieve >= 180b PQ Stage-1 Core-SVP, got {:.1}",
+            p_strict.stage1_core_svp_bits().0
+        );
+        let p_v2 = KestrelBinV2Params::setup(24, KestrelProfile::Profile160, &seed);
+        assert!(p_v2.stage1_extracted_msis_norm() < p_v2.stage1_modulus());
+        assert!(
+            p_v2.stage1_core_svp_bits().0 >= 114.0,
+            "V2 must achieve >= 114b PQ Stage-1 Core-SVP, got {:.1}",
+            p_v2.stage1_core_svp_bits().0
+        );
+
+        // Setup small instance with all-zero witness for CRIT-3, CRIT-4, HIGH-2 forgery tests
+        let params = KestrelBinV2StrictParams::setup(12, KestrelProfile::Profile128, &seed);
+        let mut prng = FastPrng::from_seed(&seed, 2026);
+        let w_zero = vec![F2_162::ZERO; params.layout.n_elems];
+        let r_query: Vec<F2_162> = (0..params.layout.mu_elems)
+            .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+            .collect();
+        let cfg = ProverConfig::with_threads(2);
+        let st = commit(&params, BinaryWitness::F2Slice(&w_zero), &cfg);
+        let proof = open(
+            &params,
+            &st,
+            BinaryWitness::F2Slice(&w_zero),
+            &r_query,
+            F2_162::ZERO,
+            &cfg,
+        );
+        verify(&params, &st.commitment, &r_query, F2_162::ZERO, &proof, &cfg).unwrap();
+
+        // CRIT-4a: q_quot bound enforcement (direct overflow + mod-Q64 inversion quotient forgery)
+        let inv_p = mod_inv_const(17497, Q64_P);
+        let centered_inv = if inv_p > Q64_P / 2 {
+            (inv_p as i128 - Q64_P as i128) as i64
+        } else {
+            inv_p as i64
+        };
+        for &bad_q in &[
+            (Q_QUOT_MAX + 1) as i64,
+            -((Q_QUOT_MAX + 1) as i64),
+            centered_inv,
+            i64::MIN,
+        ] {
+            let mut p = proof.clone();
+            p.q_quot[0][0][0] = bad_q;
+            assert!(
+                matches!(
+                    verify(&params, &st.commitment, &r_query, F2_162::ZERO, &p, &cfg),
+                    Err(VerifyError::NormBoundExceeded(_))
+                ),
+                "CRIT-4: q_quot = {bad_q} must fail with NormBoundExceeded"
+            );
+        }
+
+        // CRIT-4b: s_lift bound enforcement (prevents 2*s_lift overflow & mod-Q64 parity wraparound)
+        for &bad_s in &[
+            (S_LIFT_MAX + 1) as i64,
+            -((S_LIFT_MAX + 1) as i64),
+            i64::MAX / 2,
+            i64::MIN,
+        ] {
+            let mut p = proof.clone();
+            p.s_lift[0] = bad_s;
+            assert!(
+                matches!(
+                    verify(&params, &st.commitment, &r_query, F2_162::ZERO, &p, &cfg),
+                    Err(VerifyError::NormBoundExceeded(_))
+                ),
+                "CRIT-4: s_lift = {bad_s} must fail with NormBoundExceeded"
+            );
+        }
+
+        // CRIT-3: u128 wrapping sum-of-squares forgery vectors (`4 * (i64::MIN)^2 = 2^128 == 0 mod 2^128`,
+        // `16 * (2^62)^2 = 2^128 == 0 mod 2^128`) in both y_t_bin1 and y_w_bin1
+        let wrap_min: Vec<i64> = (0..proof.y_t_bin1.len())
+            .map(|i| if i < 4 { i64::MIN } else { 0 })
+            .collect();
+        let wrap_2p62: Vec<i64> = (0..proof.y_t_bin1.len())
+            .map(|i| if i < 16 { 1i64 << 62 } else { 0 })
+            .collect();
+        for bad_y in [&wrap_min, &wrap_2p62] {
+            let mut pt = proof.clone();
+            pt.y_t_bin1 = bad_y.clone();
+            assert!(
+                matches!(
+                    verify(&params, &st.commitment, &r_query, F2_162::ZERO, &pt, &cfg),
+                    Err(VerifyError::NormBoundExceeded(_))
+                ),
+                "CRIT-3: wrapping y_t_bin1 must fail with NormBoundExceeded"
+            );
+            let mut pw = proof.clone();
+            pw.y_w_bin1 = bad_y.clone();
+            assert!(
+                matches!(
+                    verify(&params, &st.commitment, &r_query, F2_162::ZERO, &pw, &cfg),
+                    Err(VerifyError::NormBoundExceeded(_))
+                ),
+                "CRIT-3: wrapping y_w_bin1 must fail with NormBoundExceeded"
+            );
+        }
+
+        // HIGH-2: nonce cap enforcement (`BIN1_MAX_NONCE = 127`; nonce 128 rejected cleanly without panic)
+        let mut p_tn = proof.clone();
+        p_tn.y_t_nonce = BIN1_MAX_NONCE + 1;
+        assert!(matches!(
+            verify(&params, &st.commitment, &r_query, F2_162::ZERO, &p_tn, &cfg),
+            Err(VerifyError::NormBoundExceeded(_))
+        ));
+        let mut p_wn = proof.clone();
+        p_wn.y_w_nonce = BIN1_MAX_NONCE + 1;
+        assert!(matches!(
+            verify(&params, &st.commitment, &r_query, F2_162::ZERO, &p_wn, &cfg),
+            Err(VerifyError::NormBoundExceeded(_))
+        ));
     }
 }

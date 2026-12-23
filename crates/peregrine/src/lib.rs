@@ -25,13 +25,16 @@ mod tests;
 pub mod wire;
 
 use kestrel_pcs::{
-    KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode,
-    TailMode,
+    linf_norm_i64, KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile,
+    KestrelProof, Q64SisNode, TailMode,
 };
 use talon_math::config::{num_threads, par_scope};
 use talon_math::field::goldilocks::GlNttPlan;
-use talon_math::field::q64::{Q64Ext, SumcheckRoundDeg2Q64};
+use talon_math::field::q64::{Q64Ext, SumcheckRoundDeg2Q64, Q64_P};
+use talon_math::projections::bin1::BIN1_2L_NORM_SQ_NUM;
+use talon_math::projections::kane_nelson::checked_l2_norm_sq_i64;
 use talon_math::ring::ntt::NttPlan;
+use talon_math::transcript::Shake256;
 
 pub use error::VerifyError;
 use ntt_ring::{
@@ -118,13 +121,14 @@ pub struct FalconSignature {
 
 impl FalconSignature {
     pub fn verify_native(&self, rec: &FalconRecord, ntt12289: &NttPlan) -> bool {
-        let mut sq = 0u64;
+        let mut sq = 0i128;
         for j in 0..FALCON_N {
-            sq = sq.saturating_add((self.s1[j] * self.s1[j]) as u64);
-            sq = sq.saturating_add((self.s2[j] * self.s2[j]) as u64);
-        }
-        if sq > FALCON_BETA_SQ {
-            return false;
+            let a = self.s1[j] as i128;
+            let b = self.s2[j] as i128;
+            sq += a * a + b * b;
+            if sq > FALCON_BETA_SQ as i128 {
+                return false;
+            }
         }
         let h_i32: Vec<i32> = rec.pk_h.iter().map(|&x| x as i32).collect();
         let s2_i32: Vec<i32> = self.s2.iter().map(|&x| x as i32).collect();
@@ -137,6 +141,46 @@ impl FalconSignature {
         }
         true
     }
+}
+
+#[inline]
+pub(crate) fn is_canon_q64_ext(x: Q64Ext) -> bool {
+    x.c0 < Q64_P && x.c1 < Q64_P
+}
+
+pub(crate) fn check_unified_sc_canonical(sc: &UnifiedSumcheckProofQ64) -> bool {
+    is_canon_q64_ext(sc.final_s1)
+        && is_canon_q64_ext(sc.final_s2)
+        && is_canon_q64_ext(sc.final_k)
+        && is_canon_q64_ext(sc.final_e)
+        && sc
+            .rounds
+            .iter()
+            .all(|rd| is_canon_q64_ext(rd.g0) && is_canon_q64_ext(rd.g2) && is_canon_q64_ext(rd.g3))
+}
+
+pub(crate) fn check_bin1_2l_norm(y: &[i64], beta: u128) -> Result<(), VerifyError> {
+    let max_sq = beta
+        .checked_mul(beta)
+        .and_then(|b2| b2.checked_mul(BIN1_2L_NORM_SQ_NUM))
+        .ok_or(VerifyError::VerificationFailed(
+            "peregrine: Bin1^(2) norm bound overflow",
+        ))?;
+    let linf = linf_norm_i64(y) as u128;
+    if linf.checked_mul(linf).is_none_or(|l2| l2 > max_sq) {
+        return Err(VerifyError::VerificationFailed(
+            "peregrine: Bin1^(2) L_inf norm bound exceeded",
+        ));
+    }
+    let norm_sq = checked_l2_norm_sq_i64(y).ok_or(VerifyError::VerificationFailed(
+        "peregrine: Bin1^(2) norm sum overflow",
+    ))?;
+    if norm_sq > max_sq {
+        return Err(VerifyError::VerificationFailed(
+            "peregrine: Bin1^(2) norm bound exceeded",
+        ));
+    }
+    Ok(())
 }
 
 
@@ -243,20 +287,46 @@ impl Peregrine {
         profile: KestrelProfile,
         tail_mode: TailMode,
     ) -> Self {
-        assert!(n_sigs.is_power_of_two() && n_sigs >= 4);
+        assert!(
+            n_sigs.is_power_of_two() && n_sigs >= 4 && n_sigs <= (1usize << 25),
+            "Peregrine requires power-of-two n_sigs in 4..=2^25 (zero mod-Q64 wraparound)"
+        );
         let log_n = n_sigs.trailing_zeros() as usize;
         let m_w = 4 * n_sigs * FALCON_N;
         let m_epoch = 2 * m_w;
-        // Stage-0 `ell_w = 3` covers folded Falcon quotients `|k_i[j]| <= 12000` (`|z_0| < 2^23`).
-        let pcs_streaming =
-            KestrelParams::setup_with_tail_mode(seed, m_w, profile, 3, None, tail_mode);
-        let pcs_epoch =
-            KestrelParams::setup_with_tail_mode(seed, m_epoch, profile, 3, None, tail_mode);
         // Honest L2 norm headroom for `[S1 | S2 | K | E]`:
         // `||S1||^2 + ||S2||^2 + ||E||^2 = N * 34_034_726`, `||K||^2 <= N * 512 * 1800^2`.
-        // Even with `< 6x` Bin1^(2) slack, `(6 * beta_0)^2 < 2^52 << q_64` (12+ bits exact headroom!).
+        // Even with `< 6x` Bin1^(2) slack, `(6 * beta_0)^2 < q_64 / 2` for all `N <= 2^25`.
         let per_sig_sq: f64 = (FALCON_BETA_SQ as f64) + (FALCON_N as f64) * 2_000.0 * 2_000.0;
         let beta_0 = ((n_sigs as f64) * per_sig_sq).sqrt().ceil() as u128;
+
+        // Exact Stage-0 folded-witness bounds `beta_w` for Streaming (`[S1|S2|K|E]`) and Epoch (`[W | H]`),
+        // letting Stage-0 `A_0` auto-size `kappa_a_mat` cleanly for >= 128b PQ without 2x witness bloat!
+        let beta_w_streaming = (32.0f64.sqrt() * (beta_0 as f64) * 1.25).ceil() as u128;
+        let h_norm_sq = (n_sigs * FALCON_N) as f64 * (12_289.0 * 12_289.0 / 12.0) * 1.15;
+        let epoch_w_norm = ((beta_0 as f64) * (beta_0 as f64) + h_norm_sq).sqrt();
+        let beta_w_epoch = (32.0f64.sqrt() * epoch_w_norm * 1.25).ceil() as u128;
+
+        // Stage-0 `ell_w = 3` covers folded Falcon quotients `|k_i[j]| <= 12000` (`|z_0| < 2^23`),
+        // with direct linear `Bin1Proj256` `y_w` on `G_w(w_hat)` preventing gadget-reconstruction blowup.
+        let pcs_streaming = KestrelParams::setup_with_tail_mode_and_beta_w(
+            seed,
+            m_w,
+            profile,
+            3,
+            None,
+            tail_mode,
+            Some(beta_w_streaming),
+        );
+        let pcs_epoch = KestrelParams::setup_with_tail_mode_and_beta_w(
+            seed,
+            m_epoch,
+            profile,
+            3,
+            None,
+            tail_mode,
+            Some(beta_w_epoch),
+        );
 
         Self {
             n_sigs,
@@ -266,6 +336,26 @@ impl Peregrine {
             pcs_streaming,
             pcs_epoch,
         }
+    }
+
+    /// Deterministic 32-byte SHAKE256 digest binding all Peregrine + Kestrel public parameters (MED-1).
+    pub fn params_digest(&self, is_epoch: bool) -> [u8; 32] {
+        let mut sh = Shake256::new();
+        sh.absorb(b"PEREGRINE_V5_PARAMS_V2:");
+        sh.absorb(&[u8::from(is_epoch)]);
+        sh.absorb(&(self.n_sigs as u64).to_le_bytes());
+        sh.absorb(&self.beta_0.to_le_bytes());
+        sh.absorb(&FALCON_Q.to_le_bytes());
+        sh.absorb(&FALCON_BETA_SQ.to_le_bytes());
+        let pcs = if is_epoch {
+            &self.pcs_epoch
+        } else {
+            &self.pcs_streaming
+        };
+        sh.absorb(&pcs.params_digest());
+        let mut out = [0u8; 32];
+        sh.squeeze(&mut out);
+        out
     }
 
 
@@ -309,16 +399,17 @@ impl Peregrine {
                             *err_slot = true;
                             return;
                         };
-                        let mut sq = 0u64;
+                        let mut sq = 0i128;
                         for j in 0..FALCON_N {
-                            sq = sq.saturating_add((sig.s1[j] * sig.s1[j]) as u64);
-                            sq = sq.saturating_add((sig.s2[j] * sig.s2[j]) as u64);
+                            let a = sig.s1[j] as i128;
+                            let b = sig.s2[j] as i128;
+                            sq += a * a + b * b;
+                            if sq > FALCON_BETA_SQ as i128 {
+                                *err_slot = true;
+                                return;
+                            }
                         }
-                        if sq > FALCON_BETA_SQ {
-                            *err_slot = true;
-                            return;
-                        }
-                        let slack = lagrange_four_squares(FALCON_BETA_SQ - sq);
+                        let slack = lagrange_four_squares(FALCON_BETA_SQ - (sq as u64));
                         let Some(k_poly) = compute_falcon_quotient_gl(
                             ntt,
                             &h_ntt_gl[i],

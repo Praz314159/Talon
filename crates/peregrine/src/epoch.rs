@@ -6,8 +6,8 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb, Q64Ext,
     Q64ExtAcc, SumcheckRoundDeg2Q64,
 };
-use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_OUT};
-use talon_math::projections::kane_nelson::{absorb_kn_y, l2_norm_sq_i64};
+use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_OUT};
+use talon_math::projections::kane_nelson::absorb_kn_y;
 use talon_math::transcript::Transcript;
 
 use crate::error::VerifyError;
@@ -17,8 +17,9 @@ use crate::piop::{
 };
 use crate::statement::{absorb_epoch_statement, absorb_quad_finals, compute_unified_final_rhs};
 use crate::{
-    EpochProof, EpochRegistry, EpochVerifierKey, FalconSignature, OffloadBatchProofQ64, Peregrine,
-    FALCON_BETA_SQ, FALCON_N, FALCON_Q,
+    check_bin1_2l_norm, check_unified_sc_canonical, is_canon_q64_ext, EpochProof, EpochRegistry,
+    EpochVerifierKey, FalconSignature, OffloadBatchProofQ64, Peregrine, FALCON_BETA_SQ, FALCON_N,
+    FALCON_Q,
 };
 
 impl Peregrine {
@@ -103,6 +104,7 @@ impl Peregrine {
             let left_state = commit_half(&self.pcs_epoch, &w_left, cfg);
 
             let mut tr = Transcript::new(b"peregrine_v5_epoch");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(true));
             absorb_epoch_statement(&mut tr, &reg.epoch_pk_digest, &reg.right_state.root, &tc_centered, bitmask);
             left_state.root.absorb_into(b"u_w", &mut tr);
 
@@ -293,9 +295,29 @@ impl Peregrine {
                 "peregrine: epoch y0 length mismatch",
             ));
         }
-        if proof.sc_unified.rounds.len() != self.log_n + 9 || proof.sc_offload.rounds.len() != 9 {
+        if proof.sc_unified.rounds.len() != self.log_n + 9
+            || proof.sc_offload.rounds.len() != 9
+            || !check_unified_sc_canonical(&proof.sc_unified)
+            || !is_canon_q64_ext(proof.v_htilde)
+            || !is_canon_q64_ext(proof.sc_offload.final_w)
+            || !is_canon_q64_ext(proof.sc_offload.final_h)
+            || !proof
+                .sc_offload
+                .rounds
+                .iter()
+                .all(|rd| is_canon_q64_ext(rd.g0) && is_canon_q64_ext(rd.g2))
+        {
             return Err(VerifyError::VerificationFailed(
-                "peregrine: epoch sumcheck round count mismatch",
+                "peregrine: epoch sumcheck shape or canonicality mismatch",
+            ));
+        }
+        if vk.u_h.kappa() != self.pcs_epoch.profile.kappa()
+            || !vk.u_h.is_canonical()
+            || proof.u_w.kappa() != self.pcs_epoch.profile.kappa()
+            || !proof.u_w.is_canonical()
+        {
+            return Err(VerifyError::VerificationFailed(
+                "peregrine: epoch commitment rank or canonicality mismatch",
             ));
         }
 
@@ -307,22 +329,26 @@ impl Peregrine {
             }
 
             let mut tr = Transcript::new(b"peregrine_v5_epoch");
+            tr.absorb_bytes(b"p5_params_digest", &self.params_digest(true));
             absorb_epoch_statement(&mut tr, &vk.epoch_pk_digest, &vk.u_h, &tc_centered, bitmask);
             proof.u_w.absorb_into(b"u_w", &mut tr);
 
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w);
+            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
+                seed1,
+                seed2,
+                proof.bin1_nonce,
+                m_w,
+                m_w,
+            )
+            .ok_or(VerifyError::VerificationFailed(
+                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+            ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
-            let max_sq =
-                BIN1_2L_NORM_SQ_NUM.saturating_mul(self.beta_0.saturating_mul(self.beta_0));
-            if l2_norm_sq_i64(&proof.y0) > max_sq {
-                return Err(VerifyError::VerificationFailed(
-                    "peregrine: Bin1^(2) norm bound exceeded",
-                ));
-            }
+            check_bin1_2l_norm(&proof.y0, self.beta_0)?;
 
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
