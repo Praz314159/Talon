@@ -3,15 +3,12 @@
 use super::params::*;
 
 use talon_math::projections::bin1::BIN1_OUT;
-use talon_math::ring::r64_q32::{
-    Q32Ext4, SumcheckProofDeg2Q32,
-};
+use talon_math::ring::r64_q32::{Q32Ext4, SumcheckProofDeg2Q32};
 use talon_math::ring::r64_q36::R64_D;
 use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
 
 use crate::error::VerifyError;
 use crate::tail::Q32SisNode;
-
 
 // =============================================================================
 // 3. Proof Structures & Wire Codec
@@ -20,22 +17,33 @@ use crate::tail::Q32SisNode;
 #[derive(Clone)]
 pub struct Compact32PreCommit {
     pub u_init: Q32SisNode,
+    pub u_init_hash: Option<[u8; 32]>,
     pub stage0_t_hat: Vec<[i64; R64_D]>,
+    pub leaf_nodes: Option<Vec<Q32SisNode>>,
     pub y0_nonce: u16,
     pub y_0: Vec<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compact32StageProof {
+    /// Pre-challenge commitment `u_z = B_z * z_hat` absorbed strictly before `fold_c` (CRIT-1).
+    pub u_z: Q32SisNode,
+    /// Next-stage commitment `u_next` (empty on final stage where `u_next_hash` binds flat leaves).
     pub u_next: Q32SisNode,
+    /// 32-byte SHAKE256 digest binding all `leaf_arity` flat leaf chunk nodes on the final stage.
+    pub u_next_hash: Option<[u8; 32]>,
     pub y_nonce: u16,
     pub y_next: Vec<i64>,
+    /// Direct linear `Bin1` norm proof on reconstructed `w_folded = G_w(w_hat)` (CRIT-5).
+    pub y_w_nonce: u16,
+    pub y_w: Vec<i64>,
     pub bridge_sc: SumcheckProofDeg2Q32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compact32TailProof {
     pub u_init: Q32SisNode,
+    pub u_init_hash: Option<[u8; 32]>,
     pub y0_nonce: u16,
     pub y_0: Vec<i64>,
     pub limb_dots: Vec<i64>,
@@ -64,14 +72,26 @@ pub struct Compact32WireBreakdown {
 impl Compact32TailProof {
     pub fn wire_breakdown(&self) -> Compact32WireBreakdown {
         let mut b = Compact32WireBreakdown {
-            u_init_bytes: self.u_init.wire_bytes(),
+            u_init_bytes: if self.u_init_hash.is_some() {
+                32
+            } else {
+                self.u_init.wire_bytes()
+            },
             y0_bytes: 2 + golomb_rice_i64_bytes(&self.y_0),
             limb_bridge_bytes: golomb_rice_i64_bytes(&self.limb_dots) + self.limb_sc.wire_bytes(),
             ..Default::default()
         };
         for st in &self.stages {
-            b.stage_nodes_bytes += st.u_next.wire_bytes();
-            b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
+            b.stage_nodes_bytes += st.u_z.wire_bytes()
+                + if st.u_next_hash.is_some() {
+                    32
+                } else {
+                    st.u_next.wire_bytes()
+                };
+            b.stage_kn_bytes += 2
+                + golomb_rice_i64_bytes(&st.y_next)
+                + 2
+                + golomb_rice_i64_bytes(&st.y_w);
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
         }
         for u in &self.leaf_chunk_nodes {
@@ -92,15 +112,26 @@ impl Compact32TailProof {
     }
 
     pub fn write_to(&self, w: &mut ByteWriter) {
-        self.u_init.write_to(w);
+        if let Some(h) = &self.u_init_hash {
+            w.write_bytes(h);
+        } else {
+            self.u_init.write_to(w);
+        }
         w.write_bytes(&self.y0_nonce.to_le_bytes());
         w.write_golomb_rice_i64_fixed(&self.y_0);
         w.write_golomb_rice_i64_fixed(&self.limb_dots);
         self.limb_sc.write_to(w);
         for st in &self.stages {
-            st.u_next.write_to(w);
+            st.u_z.write_to(w);
+            if let Some(h) = &st.u_next_hash {
+                w.write_bytes(h);
+            } else {
+                st.u_next.write_to(w);
+            }
             w.write_bytes(&st.y_nonce.to_le_bytes());
             w.write_golomb_rice_i64_fixed(&st.y_next);
+            w.write_bytes(&st.y_w_nonce.to_le_bytes());
+            w.write_golomb_rice_i64_fixed(&st.y_w);
             st.bridge_sc.write_to(w);
         }
         for u in &self.leaf_chunk_nodes {
@@ -114,13 +145,18 @@ impl Compact32TailProof {
         w.write_golomb_rice_i64_fixed(&self.leaf);
     }
 
-    pub fn read_from(r: &mut ByteReader<'_>, params: &Compact32TailParams) -> Result<Self, VerifyError> {
-        let init_kappa = params
-            .stages
-            .first()
-            .map(|s| s.k2)
-            .unwrap_or(params.leaf_kappa);
-        let u_init = Q32SisNode::read_from(r, init_kappa)?;
+    pub fn read_from(
+        r: &mut ByteReader<'_>,
+        params: &Compact32TailParams,
+    ) -> Result<Self, VerifyError> {
+        let (u_init, u_init_hash) = if let Some(st0) = params.stages.first() {
+            (Q32SisNode::read_from(r, st0.k2)?, None)
+        } else {
+            let hb = r.read_bytes(32)?;
+            let mut h = [0u8; 32];
+            h.copy_from_slice(hb);
+            (Q32SisNode::zero(0), Some(h))
+        };
         let nb0 = r.read_bytes(2)?;
         let y0_nonce = u16::from_le_bytes([nb0[0], nb0[1]]);
         let y_0 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
@@ -131,27 +167,38 @@ impl Compact32TailProof {
 
         let mut stages = Vec::with_capacity(params.stages.len());
         for (idx, st_p) in params.stages.iter().enumerate() {
-            let next_kappa = if idx + 1 < params.stages.len() {
-                params.stages[idx + 1].k2
+            let u_z = Q32SisNode::read_from(r, st_p.k_z)?;
+            let is_last = idx + 1 == params.stages.len();
+            let (u_next, u_next_hash) = if is_last {
+                let hb = r.read_bytes(32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hb);
+                (Q32SisNode::zero(0), Some(h))
             } else {
-                params.leaf_kappa
+                (Q32SisNode::read_from(r, params.stages[idx + 1].k2)?, None)
             };
-            let u_next = Q32SisNode::read_from(r, next_kappa)?;
             let nb = r.read_bytes(2)?;
             let y_nonce = u16::from_le_bytes([nb[0], nb[1]]);
             let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+            let nbw = r.read_bytes(2)?;
+            let y_w_nonce = u16::from_le_bytes([nbw[0], nbw[1]]);
+            let y_w = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
             let mu_next = (st_p.out_polys * R64_D).trailing_zeros() as usize;
             let bridge_sc = SumcheckProofDeg2Q32::read_from(r, mu_next)?;
             stages.push(Compact32StageProof {
+                u_z,
                 u_next,
+                u_next_hash,
                 y_nonce,
                 y_next,
+                y_w_nonce,
+                y_w,
                 bridge_sc,
             });
         }
 
-        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity.saturating_sub(1));
-        for _ in 0..params.leaf_arity.saturating_sub(1) {
+        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity);
+        for _ in 0..params.leaf_arity {
             leaf_chunk_nodes.push(Q32SisNode::read_from(r, params.leaf_kappa)?);
         }
         let mut leaf_chunk_zs = Vec::with_capacity(params.leaf_arity);
@@ -166,6 +213,7 @@ impl Compact32TailProof {
 
         Ok(Self {
             u_init,
+            u_init_hash,
             y0_nonce,
             y_0,
             limb_dots,
@@ -177,4 +225,3 @@ impl Compact32TailProof {
         })
     }
 }
-

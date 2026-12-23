@@ -60,7 +60,7 @@ mod tests {
     fn test_q36_tree_ajtai_transpose_and_mle_exact() {
         let ntt = Arc::new(PartialNtt64Q36::new());
         let seed = [0x42u8; 32];
-        let tree = Q36TreeAjtai::setup(ntt, &seed, 7, 6, 128, 16);
+        let tree = Q36TreeAjtai::setup(ntt, &seed, 7, 6, 128);
         let mut prng = FastPrng::from_seed(&seed, 99);
         let w: Vec<i64> = (0..128 * R64_D)
             .map(|_| ((prng.next_u64() % 257) as i64) - 128)
@@ -176,8 +176,7 @@ mod tests {
         let _ = kn_0_v.eval_transpose_at_q36(&eta, &r0);
         let t_kn = tm1.elapsed().as_secs_f64() * 1000.0;
         let tm2 = std::time::Instant::now();
-        let sub_tree = params.leaf_tree.subtree(params.leaf_polys);
-        let _ = sub_tree.commit_i64(&dec.leaf);
+        let _ = params.leaf_mat.commit_i64(&dec.leaf);
         let t_leaf_cm = tm2.elapsed().as_secs_f64() * 1000.0;
         let tm3 = std::time::Instant::now();
         let st0 = &params.stages[0];

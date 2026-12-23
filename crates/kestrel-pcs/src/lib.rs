@@ -21,27 +21,26 @@ pub(crate) mod tail;
 pub(crate) mod tree_ajtai;
 pub mod wire;
 
-pub use bridge::SparseOneHotWitness;
+pub use bridge::{SparseOneHotWitness, ONE_HOT_ABSENT};
 pub use engine::{
     fused_effective_params, plan_fused_aux_slots, plan_fused_stage0, FusedAuxOpenItem,
     FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, KestrelHalfState,
 };
 pub use error::VerifyError;
 pub use gadget::{
-    decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8, gadget_b8_point_ext2,
-    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, KR_ELL_G, KR_GADGET_BASE,
-    KR_GADGET_BITS, KR_GADGET_HALF,
+    decompose_i32_poly_b8, decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8,
+    gadget_b8_point_ext2, gadget_b8_point_i32, gadget_b8_point_q64, gadget_decompose_q64_b8,
+    linf_norm_i64, KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF,
 };
 pub use params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,
     KestrelStageLayout, KestrelStageParams, KestrelStageProof, KestrelTailKnReset,
-    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, MatrixMode, PolyBlock,
-    TailMode,
+    KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, TailMode,
 };
 pub use tail::{
-    Compact32TailParams, Compact32TailProof, Compact32WireBreakdown, CompactTailParams,
-    CompactTailProof, CompactTailWireBreakdown, UltraTailParams, UltraTailProof,
-    UltraWireBreakdown,
+    core_svp_bits_generic, Compact32TailParams, Compact32TailProof, Compact32WireBreakdown,
+    CompactTailParams, CompactTailProof, CompactTailWireBreakdown, UltraTailParams,
+    UltraTailProof, UltraWireBreakdown,
 };
 pub use tree_ajtai::{Q64SisNode, Q64TreeAjtai};
 
@@ -426,8 +425,8 @@ mod tests {
         let main_m_len = 1usize << 18;
         let aux_m_len = 1usize << 18;
 
-        let hot_indices: Vec<Vec<u8>> = (0..num_cols)
-            .map(|c| (0..t_len).map(|t| ((c * 5 + t * 3) % k_len) as u8).collect())
+        let hot_indices: Vec<Vec<u16>> = (0..num_cols)
+            .map(|c| (0..t_len).map(|t| ((c * 5 + t * 3) % k_len) as u16).collect())
             .collect();
         let main_witness = SparseOneHotWitness {
             num_cols,

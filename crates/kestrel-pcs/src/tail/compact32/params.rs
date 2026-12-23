@@ -1,32 +1,32 @@
-//! `Compact32TailParams`, `Compact32StageParams`, `WSubBlock`, and Core-SVP sizing.
+//! `Compact32TailParams`, `Compact32StageParams`, `WSubBlock`, and strict Core-SVP sizing.
 
 use super::tree::*;
 use super::{C32_ELL_TH, C32_ELL_W};
 use std::sync::Arc;
 
 use talon_math::projections::bin1::BIN1_EXTRACTION_FACTOR;
-use talon_math::ring::r64_q32::{
-    PartialNtt64Q32, Q32_BITS, Q32_P,
-};
-use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND, R64_D};
+use talon_math::ring::r64_q32::{PartialNtt64Q32, Q32_BITS, Q32_P};
+use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND_F64, R64_D};
 
 use crate::params::KestrelProfile;
 use crate::tail::compact36::CompactPolyBlock;
 use crate::tail::core_svp_bits_generic;
 
-
 // =============================================================================
-// 2. Layout & Parameters for Compact32 (2T-ext + Bin1_256 + Balanced 4-Row Leaf)
+// 2. Layout & Parameters for Compact32 (Flat MSIS + Bin1_256 + Balanced 4-Row Leaf)
 // =============================================================================
 
-pub(crate) fn min_kappa_q32(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
-    for k in 4..=48 {
+pub(crate) fn min_kappa_q32(log2_beta: f64, min_cl: f64, min_pq: f64) -> Option<usize> {
+    if !log2_beta.is_finite() || log2_beta >= Q32_BITS as f64 {
+        return None;
+    }
+    for k in 4..=64 {
         let (pq, cl) = core_svp_bits_generic(k * R64_D, log2_beta, Q32_BITS as f64);
         if cl >= min_cl && pq >= min_pq {
-            return k;
+            return Some(k);
         }
     }
-    48
+    None
 }
 
 pub(crate) fn decompose_pow2_chunks(n: usize) -> Vec<(usize, usize)> {
@@ -61,6 +61,7 @@ pub struct Compact32StageParams {
     pub n_i: usize,
     pub k1: usize,
     pub k2: usize,
+    pub k_z: usize,
     pub row_chunks: Vec<(usize, usize)>,
     pub k1_chunks: Vec<(usize, usize)>,
     pub w_blocks: Vec<WSubBlock>,
@@ -72,10 +73,15 @@ pub struct Compact32StageParams {
     /// of stride `out_polys / leaf_arity`, so only `max_row_fill` columns per row are nonzero!
     pub max_row_fill: usize,
     pub beta_in: u128,
+    /// Enforced $\ell_2$ bound on reconstructed `w_folded = G_w(w_hat)` certified via `y_w`.
+    pub beta_w: u128,
     pub beta_next: u128,
     pub a_tree: Q32TreeAjtai,
     pub b_tree: Q32TreeAjtai,
+    /// Pre-challenge commitment matrix binding `z_hat` strictly before `fold_c` (CRIT-1).
+    pub b_z_tree: Q32TreeAjtai,
     pub t_tree_offsets: Vec<usize>,
+    pub z_tree_offsets: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -89,11 +95,12 @@ pub struct Compact32TailParams {
     pub max_limb_dot: u128,
     pub beta_0: u128,
     pub stages: Vec<Compact32StageParams>,
-    pub leaf_tree: Q32TreeAjtai,
+    /// Flat unstructured Ajtai matrix committing each of the `leaf_arity` chunks (`leaf_stride_polys` width).
+    pub leaf_mat: Q32TreeAjtai,
     pub leaf_arity: usize,
-    /// Power-of-2 chunk stride (`leaf_tree.n_polys / leaf_arity`, e.g. `256`).
+    /// Power-of-2 chunk stride (`cur_in_polys / leaf_arity`, e.g. `256`).
     pub leaf_stride_polys: usize,
-    /// Active nonzero polynomials per chunk (`<= leaf_stride_polys`, e.g. `200`!), serialized in proof!
+    /// Active nonzero polynomials per chunk (`<= leaf_stride_polys`), serialized in proof.
     pub leaf_active_polys: usize,
     pub leaf_kappa: usize,
     pub leaf_beta: u128,
@@ -117,17 +124,16 @@ impl Compact32TailParams {
         };
 
         let beta_0 = ((n_scalars as f64).sqrt() * init_rms * 1.25).ceil() as u128;
-        // Pick 5-bit limbs (26 total, [-16, 16]) when <= 262K scalars, or 4-bit limbs (32 total, [-8, 8])
-        // at 524K scalars so `3.35 * max_limb_dot < Q32_P / 2` with zero integer wraparound!
         let (limb_bits, limbs_per_coord, max_limb_dig) = if n_scalars > 262_144 {
             (4u32, 16usize, 8.0f64)
         } else {
             (5u32, 13usize, 16.0f64)
         };
-        let max_limb_dot = (max_limb_dig * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
-        debug_assert!(
+        let max_limb_dot =
+            (max_limb_dig * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
+        assert!(
             ((max_limb_dot as f64) * BIN1_EXTRACTION_FACTOR) < (Q32_P as f64) / 2.0,
-            "limb bridge would wrap mod Q32_P!"
+            "compact32 limb bridge would wrap mod Q32_P!"
         );
 
         let mut stages = Vec::new();
@@ -136,7 +142,6 @@ impl Compact32TailParams {
         let mut cur_rms = init_rms;
         let mut st_idx = 0usize;
 
-        // Reduce down to `<= 832` active polys (e.g. 4096 -> 1664 -> 988 -> 800, or 2048 -> 1088 -> 772!)
         while cur_active_polys > 832 && st_idx < 3 {
             let r_i = if cur_in_polys >= 4096 {
                 16usize
@@ -145,13 +150,16 @@ impl Compact32TailParams {
             };
             let n_i = cur_in_polys / r_i;
             let r_active = cur_active_polys.div_ceil(n_i);
-            let beta_in = (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.25).ceil() as u128;
+            let beta_in =
+                (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.25).ceil() as u128;
 
             let rms_z = cur_rms * (1.0 + ((r_active - 1) * Challenge64::L2_SQ) as f64).sqrt();
-            let beta_z = ((n_i * R64_D) as f64).sqrt() * rms_z * 1.25;
-            // 2-transcript relaxed tail extraction (Akita / Greyhound / LaBRADOR model): 2 * T * beta_z
-            let ext_a = 2.0 * (CHALLENGE64_OP_BOUND as f64) * beta_z;
-            let k1 = min_kappa_q32(ext_a.log2(), min_cl, min_pq);
+            let beta_w_f = ((n_i * R64_D) as f64).sqrt() * rms_z * 1.25;
+            let beta_w = beta_w_f.ceil() as u128;
+            // Strict MSIS extraction on A_i: 8 * op * ef_w * beta_w (certified directly via y_w!)
+            let ext_a = 8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * (beta_w as f64);
+            let k1 = min_kappa_q32(ext_a.log2(), min_cl, min_pq)
+                .expect("compact32: infeasible k1 for profile Core-SVP");
 
             let row_chunks = decompose_pow2_chunks(r_active);
             let k1_chunks = decompose_pow2_chunks(k1);
@@ -164,12 +172,11 @@ impl Compact32TailParams {
                 break;
             }
             let out_polys = active_next.next_power_of_two();
-            // Will this stage be the LAST compact 2-tier stage (feeding 1T-LEAF)?
             let feeds_leaf = active_next <= 832 || st_idx + 1 == 3;
 
             #[derive(Clone, Copy)]
             enum BlkItem {
-                W(usize, usize), // (col_start, col_len)
+                W(usize, usize),
                 T(usize, usize),
                 Z(usize),
             }
@@ -179,13 +186,11 @@ impl Compact32TailParams {
             let mut z_blocks = Vec::new();
             let max_row_fill: usize;
 
-            if feeds_leaf && out_polys >= 512 {
-                // Balanced 4-row packing inside `4 × (out_polys / 4)` so every chunk has <= ~200 active polys!
+            let (final_row_chunks, did_break) = if feeds_leaf && out_polys >= 512 {
                 let n_rows = 4usize;
                 let row_stride = out_polys / n_rows;
-                let max_blk = row_stride / 2; // split any block > row_stride/2 so greedy balancing is super tight!
+                let max_blk = row_stride / 2;
                 let mut items: Vec<(usize, BlkItem)> = Vec::new();
-                // Split `w_hat` (`n_i * 2` polys) into power-of-2 pieces <= max_blk
                 let piece_w_sz = w_total_polys.min(max_blk);
                 let piece_cols = piece_w_sz / C32_ELL_W;
                 let mut col_c = 0usize;
@@ -193,23 +198,18 @@ impl Compact32TailParams {
                     items.push((piece_w_sz, BlkItem::W(col_c, piece_cols)));
                     col_c += piece_cols;
                 }
-                // Keep each (rc, kc) T block and Z block <= max_blk by subdividing row_chunks / k1_chunks?
-                // Even simpler: collect T and Z blocks (for R2, max T block is 8*8*4=256 > 128, so split row_chunks
-                // cleanly if `sz > max_blk` — actually if we allow `max_blk = row_stride` on T/Z or split `row_chunks`
-                // into halves whenever `r_len >= 2` and `r_len * k_len * 4 > row_stride/2`!).
+                let max_k_len = k1_chunks.iter().map(|&(_, kl)| kl).max().unwrap_or(1);
+                let max_rl_cap = (row_stride / (max_k_len * C32_ELL_TH)).max(1);
                 let mut split_row_chunks = Vec::new();
                 for &(rs, rl) in &row_chunks {
-                    // Subdivide into chunks of size at most 4 so `4 * 8 * 4 = 128 <= row_stride/2`!
-                    let max_rl = 4usize.min(rl);
+                    let step = rl.min(max_rl_cap);
                     let mut c = rs;
                     while c < rs + rl {
-                        split_row_chunks.push((c, max_rl));
-                        c += max_rl;
+                        split_row_chunks.push((c, step));
+                        c += step;
                     }
                 }
-                // Replace `row_chunks` with `split_row_chunks` for balanced placement
-                let row_chunks_bal = split_row_chunks;
-                for (rc_idx, &(_, r_len)) in row_chunks_bal.iter().enumerate() {
+                for (rc_idx, &(_, r_len)) in split_row_chunks.iter().enumerate() {
                     for (kc_idx, &(_, k_len)) in k1_chunks.iter().enumerate() {
                         items.push((r_len * k_len * C32_ELL_TH, BlkItem::T(rc_idx, kc_idx)));
                     }
@@ -219,8 +219,6 @@ impl Compact32TailParams {
 
                 let mut row_fills = [0usize; 4];
                 for (sz, kind) in items {
-                    // Pick the row with smallest fill (aligned to `sz` — since items are descending pow2,
-                    // `row_fills[r]` is ALWAYS a multiple of `sz`!).
                     let best_r = (0..n_rows).min_by_key(|&r| row_fills[r]).unwrap();
                     debug_assert_eq!(row_fills[best_r] % sz, 0);
                     let off = best_r * row_stride + row_fills[best_r];
@@ -241,68 +239,12 @@ impl Compact32TailParams {
                     }
                 }
                 max_row_fill = *row_fills.iter().max().unwrap();
-
-                // Pack t_blocks contiguously inside b_tree (sorted descending by block size for exact alignment!)
-                t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
-                let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
-                let mut t_cur = 0usize;
-                for (_, _, blk) in &t_blocks {
-                    debug_assert_eq!(t_cur % blk.size, 0);
-                    t_tree_offsets.push(t_cur);
-                    t_cur += blk.size;
-                }
-                let t_tree_polys = t_cur.next_power_of_two();
-
-                let rms_next = 128.0 / 3.0f64.sqrt();
-                let beta_next = (((active_next * R64_D) as f64).sqrt() * rms_next * 1.25).ceil() as u128;
-                let beta_t_hat = ((t_total_polys * R64_D) as f64).sqrt() * rms_next * 1.25;
-                let ext_b = 2.0 * BIN1_EXTRACTION_FACTOR * beta_t_hat;
-                let k2 = min_kappa_q32(ext_b.log2(), min_cl, min_pq);
-
-                let a_tree = Q32TreeAjtai::setup(
-                    Arc::clone(&ntt),
-                    seed,
-                    0xC32A_0000 + (st_idx as u64) * 2,
-                    k1,
-                    n_i,
-                    32usize.min(n_i),
+                assert!(
+                    max_row_fill <= row_stride,
+                    "compact32: balanced 4-row packing overflowed row_stride"
                 );
-                let b_tree = Q32TreeAjtai::setup(
-                    Arc::clone(&ntt),
-                    seed,
-                    0xC32A_0000 + (st_idx as u64) * 2 + 1,
-                    k2,
-                    t_tree_polys,
-                    32usize.min(t_tree_polys),
-                );
-
-                stages.push(Compact32StageParams {
-                    in_polys: cur_in_polys,
-                    r_i,
-                    r_active,
-                    n_i,
-                    k1,
-                    k2,
-                    row_chunks: row_chunks_bal,
-                    k1_chunks,
-                    w_blocks,
-                    t_blocks,
-                    z_blocks,
-                    active_polys: active_next,
-                    out_polys,
-                    max_row_fill,
-                    beta_in,
-                    beta_next,
-                    a_tree,
-                    b_tree,
-                    t_tree_offsets,
-                });
-
-                cur_in_polys = out_polys;
-                cur_rms = rms_next;
-                break;
+                (split_row_chunks, true)
             } else {
-                // Contiguous prefix packing (descending power-of-2 blocks starting at offset 0)
                 let mut items: Vec<(usize, BlkItem)> = Vec::new();
                 items.push((w_total_polys, BlkItem::W(0, n_i)));
                 for (rc_idx, &(_, r_len)) in row_chunks.iter().enumerate() {
@@ -333,87 +275,128 @@ impl Compact32TailParams {
                     }
                 }
                 max_row_fill = cursor;
+                (row_chunks, false)
+            };
 
-                t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
-                let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
-                let mut t_cur = 0usize;
-                for (_, _, blk) in &t_blocks {
-                    debug_assert_eq!(t_cur % blk.size, 0);
-                    t_tree_offsets.push(t_cur);
-                    t_cur += blk.size;
-                }
-                let t_tree_polys = t_cur.next_power_of_two();
+            // Pack t_blocks contiguously inside b_tree (sorted descending by block size)
+            t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
+            let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
+            let mut t_cur = 0usize;
+            for (_, _, blk) in &t_blocks {
+                debug_assert_eq!(t_cur % blk.size, 0);
+                t_tree_offsets.push(t_cur);
+                t_cur += blk.size;
+            }
+            let t_tree_polys = t_cur.next_power_of_two();
 
-                let rms_next = 128.0 / 3.0f64.sqrt();
-                let beta_next = (((active_next * R64_D) as f64).sqrt() * rms_next * 1.25).ceil() as u128;
-                let beta_t_hat = ((t_total_polys * R64_D) as f64).sqrt() * rms_next * 1.25;
-                let ext_b = 2.0 * BIN1_EXTRACTION_FACTOR * beta_t_hat;
-                let k2 = min_kappa_q32(ext_b.log2(), min_cl, min_pq);
+            // Pack z_blocks contiguously inside b_z_tree (sorted descending by block size)
+            z_blocks.sort_by_key(|b| std::cmp::Reverse(b.1.size));
+            let mut z_tree_offsets = Vec::with_capacity(z_blocks.len());
+            let mut z_cur = 0usize;
+            for (_, blk) in &z_blocks {
+                debug_assert_eq!(z_cur % blk.size, 0);
+                z_tree_offsets.push(z_cur);
+                z_cur += blk.size;
+            }
+            let z_tree_polys = z_cur.next_power_of_two();
 
-                let a_tree = Q32TreeAjtai::setup(
-                    Arc::clone(&ntt),
-                    seed,
-                    0xC32A_0000 + (st_idx as u64) * 2,
-                    k1,
-                    n_i,
-                    32usize.min(n_i),
-                );
-                let b_tree = Q32TreeAjtai::setup(
-                    Arc::clone(&ntt),
-                    seed,
-                    0xC32A_0000 + (st_idx as u64) * 2 + 1,
-                    k2,
-                    t_tree_polys,
-                    32usize.min(t_tree_polys),
-                );
+            let rms_next = 128.0 / 3.0f64.sqrt();
+            let beta_next =
+                (((active_next * R64_D) as f64).sqrt() * rms_next * 1.25).ceil() as u128;
+            // Unconditional Lemma 4.4 no-wrap check on G_w(w_hat) mod Q32_P!
+            let gw_op = (1.0 + 256.0 * 256.0f64).sqrt();
+            assert!(
+                gw_op * BIN1_EXTRACTION_FACTOR * (beta_next as f64) < (Q32_P as f64) / 2.0,
+                "compact32 stage {st_idx}: G_w(w_hat) could wrap mod Q32_P!"
+            );
+            // Strictly size b_tree (k2) and b_z_tree (k_z) on verifier-enforced `2 * ef * beta_next`!
+            let ext_b = 2.0 * BIN1_EXTRACTION_FACTOR * (beta_next as f64);
+            let k2 = min_kappa_q32(ext_b.log2(), min_cl, min_pq)
+                .expect("compact32: infeasible k2 for profile Core-SVP");
+            let k_z = k2;
 
-                stages.push(Compact32StageParams {
-                    in_polys: cur_in_polys,
-                    r_i,
-                    r_active,
-                    n_i,
-                    k1,
-                    k2,
-                    row_chunks,
-                    k1_chunks,
-                    w_blocks,
-                    t_blocks,
-                    z_blocks,
-                    active_polys: active_next,
-                    out_polys,
-                    max_row_fill,
-                    beta_in,
-                    beta_next,
-                    a_tree,
-                    b_tree,
-                    t_tree_offsets,
-                });
+            let a_tree = Q32TreeAjtai::setup(
+                Arc::clone(&ntt),
+                seed,
+                0xC32A_0000 + (st_idx as u64) * 3,
+                k1,
+                n_i,
+            );
+            let b_tree = Q32TreeAjtai::setup(
+                Arc::clone(&ntt),
+                seed,
+                0xC32A_0000 + (st_idx as u64) * 3 + 1,
+                k2,
+                t_tree_polys,
+            );
+            let b_z_tree = Q32TreeAjtai::setup(
+                Arc::clone(&ntt),
+                seed,
+                0xC32A_0000 + (st_idx as u64) * 3 + 2,
+                k_z,
+                z_tree_polys,
+            );
 
-                cur_in_polys = out_polys;
-                cur_active_polys = active_next;
-                cur_rms = rms_next;
-                st_idx += 1;
+            stages.push(Compact32StageParams {
+                in_polys: cur_in_polys,
+                r_i,
+                r_active,
+                n_i,
+                k1,
+                k2,
+                k_z,
+                row_chunks: final_row_chunks,
+                k1_chunks,
+                w_blocks,
+                t_blocks,
+                z_blocks,
+                active_polys: active_next,
+                out_polys,
+                max_row_fill,
+                beta_in,
+                beta_w,
+                beta_next,
+                a_tree,
+                b_tree,
+                b_z_tree,
+                t_tree_offsets,
+                z_tree_offsets,
+            });
+
+            cur_in_polys = out_polys;
+            cur_active_polys = active_next;
+            cur_rms = rms_next;
+            st_idx += 1;
+            if did_break {
+                break;
             }
         }
 
-        // Final 1-tier Tree-Ajtai Leaf (`4` rows of stride `leaf_stride_polys`, only `leaf_active_polys` nonzero!)
-        let leaf_arity = if cur_in_polys >= 512 { 4 } else if cur_in_polys >= 128 { 2 } else { 1 };
+        // Final 1-tier Flat Unstructured Leaf (`leaf_arity` chunks committed under flat `leaf_mat`)
+        let leaf_arity = if cur_in_polys >= 512 {
+            4
+        } else if cur_in_polys >= 128 {
+            2
+        } else {
+            1
+        };
         let leaf_stride_polys = cur_in_polys / leaf_arity;
         let leaf_active_polys = stages
             .last()
             .map(|s| s.max_row_fill.min(leaf_stride_polys))
             .unwrap_or(leaf_stride_polys);
         let rms_leaf = cur_rms * (1.0 + ((leaf_arity - 1) * Challenge64::L2_SQ) as f64).sqrt();
-        let leaf_beta = (((leaf_active_polys * R64_D) as f64).sqrt() * rms_leaf * 1.35).ceil() as u128;
-        let ext_leaf = 2.0 * (CHALLENGE64_OP_BOUND as f64) * (leaf_beta as f64);
-        let leaf_kappa = min_kappa_q32(ext_leaf.log2(), min_cl, min_pq);
-        let leaf_tree = Q32TreeAjtai::setup(
+        let leaf_beta =
+            (((leaf_active_polys * R64_D) as f64).sqrt() * rms_leaf * 1.35).ceil() as u128;
+        let ext_leaf = 8.0 * CHALLENGE64_OP_BOUND_F64 * (leaf_beta as f64);
+        let leaf_kappa = min_kappa_q32(ext_leaf.log2(), min_cl, min_pq)
+            .expect("compact32: infeasible leaf_kappa for profile Core-SVP");
+        let leaf_mat = Q32TreeAjtai::setup(
             Arc::clone(&ntt),
             seed,
             0xC32F_0000,
             leaf_kappa,
-            cur_in_polys,
-            32usize.min(leaf_stride_polys),
+            leaf_stride_polys,
         );
 
         Self {
@@ -425,7 +408,7 @@ impl Compact32TailParams {
             max_limb_dot,
             beta_0,
             stages,
-            leaf_tree,
+            leaf_mat,
             leaf_arity,
             leaf_stride_polys,
             leaf_active_polys,
@@ -438,24 +421,24 @@ impl Compact32TailParams {
         let mut min_pq = f64::INFINITY;
         let mut min_cl = f64::INFINITY;
         for st in &self.stages {
-            let rms_in = 128.0 / 3.0f64.sqrt();
-            let rms_z = rms_in * (1.0 + ((st.r_active - 1) * Challenge64::L2_SQ) as f64).sqrt();
-            let beta_z = ((st.n_i * R64_D) as f64).sqrt() * rms_z * 1.25;
-            let ext_a = 2.0 * (CHALLENGE64_OP_BOUND as f64) * beta_z;
+            let ext_a =
+                8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * (st.beta_w as f64);
             let (pq_a, cl_a) = core_svp_bits_generic(st.k1 * R64_D, ext_a.log2(), Q32_BITS as f64);
             min_pq = min_pq.min(pq_a);
             min_cl = min_cl.min(cl_a);
 
-            let t_total_polys: usize = st.r_active * st.k1 * C32_ELL_TH;
-            let beta_t = ((t_total_polys * R64_D) as f64).sqrt() * rms_in * 1.25;
-            let ext_b = 2.0 * BIN1_EXTRACTION_FACTOR * beta_t;
+            let ext_b = 2.0 * BIN1_EXTRACTION_FACTOR * (st.beta_next as f64);
             let (pq_b, cl_b) = core_svp_bits_generic(st.k2 * R64_D, ext_b.log2(), Q32_BITS as f64);
             min_pq = min_pq.min(pq_b);
             min_cl = min_cl.min(cl_b);
+
+            let (pq_z, cl_z) = core_svp_bits_generic(st.k_z * R64_D, ext_b.log2(), Q32_BITS as f64);
+            min_pq = min_pq.min(pq_z);
+            min_cl = min_cl.min(cl_z);
         }
-        let ext_leaf = 2.0 * (CHALLENGE64_OP_BOUND as f64) * (self.leaf_beta as f64);
-        let (pq_l, cl_l) = core_svp_bits_generic(self.leaf_kappa * R64_D, ext_leaf.log2(), Q32_BITS as f64);
+        let ext_leaf = 8.0 * CHALLENGE64_OP_BOUND_F64 * (self.leaf_beta as f64);
+        let (pq_l, cl_l) =
+            core_svp_bits_generic(self.leaf_kappa * R64_D, ext_leaf.log2(), Q32_BITS as f64);
         (min_pq.min(pq_l), min_cl.min(cl_l))
     }
 }
-

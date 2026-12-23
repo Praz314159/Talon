@@ -215,24 +215,39 @@ mod tests {
 
         let mut cur_u = proof.u_init.clone();
         for (idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
+            st_proof.u_z.absorb_into(b"c32_uz", &mut tr);
             let cs = Challenge64::sample_vec(&mut tr, b"c32_fold_c", st.r_active.saturating_sub(1));
-            st_proof.u_next.absorb_into(b"c32_u_next", &mut tr);
+            if let Some(h) = st_proof.u_next_hash {
+                tr.absorb_bytes(b"c32_u_next_hash", &h);
+            } else {
+                st_proof.u_next.absorb_into(b"c32_u_next", &mut tr);
+            }
             let bin1_len = if idx + 1 < params.stages.len() { st.active_polys * R64_D } else { st.out_polys * R64_D };
             let seed_n = tr.challenge_seed(b"c32_bn");
             let bin1_next = Bin1Proj256::from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len);
             tr.absorb_bytes(b"c32_nn", &st_proof.y_nonce.to_le_bytes());
             absorb_kn_y(b"c32_yn", &st_proof.y_next, &mut tr);
+            let seed_w = tr.challenge_seed(b"c32_bw");
+            let bin1_w = Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
+            tr.absorb_bytes(b"c32_nw", &st_proof.y_w_nonce.to_le_bytes());
+            absorb_kn_y(b"c32_yw", &st_proof.y_w, &mut tr);
             let eta_next = challenge_q32_ext4_vec(&mut tr, b"c32_eta_n", BIN1_OUT);
+            let eta_w = challenge_q32_ext4_vec(&mut tr, b"c32_eta_w", BIN1_OUT);
             let alpha_b = challenge_q32_ext4_vec(&mut tr, b"c32_ab", st.k2 * R64_D);
+            let alpha_bz = challenge_q32_ext4_vec(&mut tr, b"c32_abz", st.k_z * R64_D);
             let alpha_a = challenge_q32_ext4_vec(&mut tr, b"c32_aa", st.k1 * R64_D);
             let alpha_z = challenge_q32_ext4_vec(&mut tr, b"c32_az", R64_D);
             let gamma = challenge_q32_ext4(&mut tr, b"c32_gam");
             let g2 = gamma.mul(gamma);
             let g3 = g2.mul(gamma);
             let g4 = g3.mul(gamma);
+            let g5 = g4.mul(gamma);
+            let g6 = g5.mul(gamma);
             let rhs = cur_u.dot_q32_ext4(&alpha_b)
                 .add(g3.mul(cur_claim))
-                .add(g4.mul(dot_eta_y_bin1_q32(&eta_next, &st_proof.y_next)));
+                .add(g4.mul(dot_eta_y_bin1_q32(&eta_next, &st_proof.y_next)))
+                .add(g5.mul(st_proof.u_z.dot_q32_ext4(&alpha_bz)))
+                .add(g6.mul(dot_eta_y_bin1_q32(&eta_w, &st_proof.y_w)));
             let mu_next = (st.out_polys * R64_D).trailing_zeros() as usize;
             let (r_next, final_a, _final_b) =
                 verify_deg2_q32(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"c32_sc").unwrap();
@@ -272,7 +287,7 @@ mod tests {
             let bn_ms = t_bn.elapsed().as_secs_f64() * 1e3;
 
             let t_br = Instant::now();
-            let _ = eval_c32_bridge_linear_at(st, &cs, &cur_r, &r_next, &alpha_b, &alpha_a, &alpha_z, &bin1_next, &eta_next, gamma);
+            let _ = eval_c32_bridge_linear_at(st, &cs, &cur_r, &r_next, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &bin1_next, &eta_next, &bin1_w, &eta_w, gamma);
             let br_ms = t_br.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "  Stage R{idx}: total_bridge={br_ms:.2}ms | b_tree({} blks, k2={})={bt_ms:.2}ms, a_tree({} blks, k1={})={at_ms:.2}ms, bin1(n={})={bn_ms:.2}ms",
@@ -284,8 +299,7 @@ mod tests {
         }
 
         let t_lf = Instant::now();
-        let sub_tree = params.leaf_tree.subtree(params.leaf_stride_polys);
-        let _ = sub_tree.commit_i64(&proof.leaf);
+        let _ = params.leaf_mat.commit_i64(&proof.leaf);
         let lf_cm_ms = t_lf.elapsed().as_secs_f64() * 1e3;
         let t_lz = Instant::now();
         let log_sub = params.leaf_stride_polys.trailing_zeros() as usize;

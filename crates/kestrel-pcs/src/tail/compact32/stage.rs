@@ -133,12 +133,13 @@ pub(crate) fn fold_and_decompose_w_q32(
     n_i: usize,
     r_active: usize,
     cs: &[Challenge64],
-) -> Vec<i64> {
+) -> (Vec<i64>, Vec<i64>) {
     debug_assert_eq!(cs.len(), r_active.saturating_sub(1));
     let row_scalars = n_i * R64_D;
+    let mut w_folded = vec![0i64; row_scalars];
     let mut out = vec![0i64; n_i * C32_ELL_W * R64_D];
 
-    let process_col = |j: usize, dst: &mut [i64]| {
+    let fold_col = |j: usize, dst: &mut [i64]| {
         let mut folded = [0i64; R64_D];
         if j * R64_D + R64_D <= w.len() {
             folded.copy_from_slice(&w[j * R64_D..(j + 1) * R64_D]);
@@ -149,8 +150,22 @@ pub(crate) fn fold_and_decompose_w_q32(
                 cs[row - 1].mac_i64(&mut folded, &w[off..off + R64_D]);
             }
         }
+        dst.copy_from_slice(&folded);
+    };
+
+    if n_i >= 32 && num_threads() > 1 {
+        par_for_chunks_mut(&mut w_folded, R64_D, fold_col);
+    } else {
+        for j in 0..n_i {
+            fold_col(j, &mut w_folded[j * R64_D..(j + 1) * R64_D]);
+        }
+    }
+
+    for j in 0..n_i {
+        let src = &w_folded[j * R64_D..(j + 1) * R64_D];
+        let dst = &mut out[j * C32_ELL_W * R64_D..(j + 1) * C32_ELL_W * R64_D];
         for c in 0..R64_D {
-            let mut rem = folded[c];
+            let mut rem = src[c];
             let mut d0 = rem & 255;
             if d0 >= 128 {
                 d0 -= 256;
@@ -159,16 +174,36 @@ pub(crate) fn fold_and_decompose_w_q32(
             dst[c] = d0;
             dst[R64_D + c] = rem;
         }
-    };
+    }
+    (out, w_folded)
+}
 
-    if n_i >= 32 && num_threads() > 1 {
-        par_for_chunks_mut(&mut out, C32_ELL_W * R64_D, process_col);
-    } else {
-        for j in 0..n_i {
-            process_col(j, &mut out[j * C32_ELL_W * R64_D..(j + 1) * C32_ELL_W * R64_D]);
+/// Pack decomposed `zs` into `b_z_tree` order and compute pre-challenge commitment `u_z = B_z * z_hat`.
+pub(crate) fn commit_c32_stage_z(
+    st: &Compact32StageParams,
+    zs: &[[Q32Ext4; R64_D]],
+) -> (Q32SisNode, Vec<i64>) {
+    let mut z_buf = vec![0i64; st.b_z_tree.n_polys * R64_D];
+    for (blk_idx, &(rc_idx, _blk)) in st.z_blocks.iter().enumerate() {
+        let (r_start, r_len) = st.row_chunks[rc_idx];
+        let tree_off = st.z_tree_offsets[blk_idx];
+        for r_rel in 0..r_len {
+            let row = r_start + r_rel;
+            for lane in 0..4 {
+                for c in 0..R64_D {
+                    let mut digs = [0i64; C32_ELL_TH];
+                    gadget_decompose_q32_b8(zs[row][c].c[lane], &mut digs);
+                    for d in 0..C32_ELL_TH {
+                        let p_rel = (r_rel * 4 + lane) * C32_ELL_TH + d;
+                        let dst = (tree_off + p_rel) * R64_D + c;
+                        z_buf[dst] = digs[d];
+                    }
+                }
+            }
         }
     }
-    out
+    let u_z = st.b_z_tree.commit_i64(&z_buf);
+    (u_z, z_buf)
 }
 
 #[inline]
@@ -210,10 +245,13 @@ pub(crate) fn build_c32_bridge_linear_vec(
     cs: &[Challenge64],
     cur_r: &[Q32Ext4],
     alpha_b: &[Q32Ext4],
+    alpha_bz: &[Q32Ext4],
     alpha_a: &[Q32Ext4],
     alpha_z: &[Q32Ext4],
     bin1_next: &Bin1Proj256,
     eta_next: &[Q32Ext4],
+    bin1_w: &Bin1Proj256,
+    eta_w: &[Q32Ext4],
     gamma: Q32Ext4,
 ) -> Vec<Q32Ext4> {
     let n_scalars = st.out_polys * R64_D;
@@ -221,6 +259,8 @@ pub(crate) fn build_c32_bridge_linear_vec(
     let g2 = gamma.mul(gamma);
     let g3 = g2.mul(gamma);
     let g4 = g3.mul(gamma);
+    let g5 = g4.mul(gamma);
+    let g6 = g5.mul(gamma);
 
     let log_n = st.n_i.trailing_zeros() as usize;
     let log_r = st.r_i.trailing_zeros() as usize;
@@ -242,8 +282,10 @@ pub(crate) fn build_c32_bridge_linear_vec(
         }
     }
 
-    // 2a & 3a. w_blocks contribution
+    // 2a, 3a & 6. w_blocks contribution (A_i, Z_i, and direct Bin1_w on G_w(w_hat) at g6)
     let a_trans = st.a_tree.expand_transpose_q32(alpha_a);
+    let mut pi_w_trans = vec![Q32Ext4::ZERO; st.n_i * R64_D];
+    bin1_w.add_scaled_transpose_into_q32(&mut pi_w_trans, eta_w, g6);
     for wb in &st.w_blocks {
         let w_off = wb.blk.offset * R64_D;
         for j_rel in 0..wb.col_len {
@@ -256,7 +298,10 @@ pub(crate) fn build_c32_bridge_linear_vec(
                 let s_z = g2_eq.scale(pw);
                 let dst = w_off + (j_rel * C32_ELL_W + d) * R64_D;
                 for c in 0..R64_D {
-                    let v = a_trans[src + c].mul(s_a).add(alpha_z[c].mul(s_z));
+                    let v = a_trans[src + c]
+                        .mul(s_a)
+                        .add(alpha_z[c].mul(s_z))
+                        .add(pi_w_trans[src + c].scale(pw));
                     l_vec[dst + c] = l_vec[dst + c].add(v);
                 }
             }
@@ -301,7 +346,17 @@ pub(crate) fn build_c32_bridge_linear_vec(
         }
     }
 
-    // 3b & 4. z_blocks contribution
+    // 3b, 4 & 5 (B_z * z_hat == u_z at g5). z_blocks contribution
+    let bz_trans = st.b_z_tree.expand_transpose_q32(alpha_bz);
+    for (blk_idx, &(_, blk)) in st.z_blocks.iter().enumerate() {
+        let src_off = st.z_tree_offsets[blk_idx] * R64_D;
+        let dst_off = blk.offset * R64_D;
+        let len = blk.size * R64_D;
+        for i in 0..len {
+            l_vec[dst_off + i] = l_vec[dst_off + i].add(g5.mul(bz_trans[src_off + i]));
+        }
+    }
+
     let alpha_z_poly: [Q32Ext4; R64_D] = std::array::from_fn(|c| alpha_z[c]);
     let u_pows = [
         Q32Ext4 { c: [1, 0, 0, 0] },
@@ -339,7 +394,7 @@ pub(crate) fn build_c32_bridge_linear_vec(
         }
     }
 
-    // 5. Term gamma^4 * (J_next^T eta_next)
+    // 4b. Term gamma^4 * (J_next^T eta_next)
     bin1_next.add_scaled_transpose_into_q32(&mut l_vec, eta_next, g4);
     l_vec
 }
@@ -351,15 +406,20 @@ pub(crate) fn eval_c32_bridge_linear_at(
     cur_r: &[Q32Ext4],
     r_next: &[Q32Ext4],
     alpha_b: &[Q32Ext4],
+    alpha_bz: &[Q32Ext4],
     alpha_a: &[Q32Ext4],
     alpha_z: &[Q32Ext4],
     bin1_next: &Bin1Proj256,
     eta_next: &[Q32Ext4],
+    bin1_w: &Bin1Proj256,
+    eta_w: &[Q32Ext4],
     gamma: Q32Ext4,
 ) -> Q32Ext4 {
     let g2 = gamma.mul(gamma);
     let g3 = g2.mul(gamma);
     let g4 = g3.mul(gamma);
+    let g5 = g4.mul(gamma);
+    let g6 = g5.mul(gamma);
 
     let r_next_coef = &r_next[..R64_LOG_D];
     let r_next_poly = &r_next[R64_LOG_D..];
@@ -373,10 +433,8 @@ pub(crate) fn eval_c32_bridge_linear_at(
     let r_row = &cur_r[R64_LOG_D + log_n..R64_LOG_D + log_n + log_r];
     let eq_row = build_eq_table_q32_lsb(r_row);
 
-    // Run B(t_hat), A(w_hat) + algebraic terms, and Bin1_256 IN PARALLEL via par_join3!
     let (term_b, term_rest, term_bin1) = par_join3(
         || {
-            // 1. Batched single-walk B(t_hat) across all t_blocks!
             let b_blocks: Vec<(usize, usize, Q32Ext4)> = st
                 .t_blocks
                 .iter()
@@ -386,12 +444,25 @@ pub(crate) fn eval_c32_bridge_linear_at(
                     (st.t_tree_offsets[blk_idx], blk.size, pref)
                 })
                 .collect();
-            st.b_tree
-                .eval_transpose_blocks_q32(alpha_b, &eq_next_coef, r_next_poly, &b_blocks)
+            let b_val = st
+                .b_tree
+                .eval_transpose_blocks_q32(alpha_b, &eq_next_coef, r_next_poly, &b_blocks);
+            let bz_blocks: Vec<(usize, usize, Q32Ext4)> = st
+                .z_blocks
+                .iter()
+                .enumerate()
+                .map(|(blk_idx, &(_, blk))| {
+                    let pref = block_prefix_eq_q32(blk, r_next_poly);
+                    (st.z_tree_offsets[blk_idx], blk.size, pref)
+                })
+                .collect();
+            let bz_val = st
+                .b_z_tree
+                .eval_transpose_blocks_q32(alpha_bz, &eq_next_coef, r_next_poly, &bz_blocks);
+            b_val.add(g5.mul(bz_val))
         },
         || {
             let mut sub_tot = Q32Ext4::ZERO;
-            // 2a & 3a. Batched single-walk A(w_hat) across all w_blocks + az_dot term
             let mut az_dot = Q32Ext4::ZERO;
             for c in 0..R64_D {
                 az_dot = az_dot.add(alpha_z[c].mul(eq_next_coef[c]));
@@ -416,6 +487,12 @@ pub(crate) fn eval_c32_bridge_linear_at(
                 let w_pref = pref.mul(g_b8_2);
                 a_blocks.push((wb.col_start, wb.col_len, w_pref.mul(gamma)));
                 sub_tot = sub_tot.add(w_pref.mul(g2).mul(eq_c).mul(az_dot));
+
+                let mut r_w = Vec::with_capacity(R64_LOG_D + log_n);
+                r_w.extend_from_slice(r_next_coef);
+                r_w.extend_from_slice(&r_col_pt);
+                let bw_val = bin1_w.eval_transpose_at_q32(eta_w, &r_w);
+                sub_tot = sub_tot.add(w_pref.mul(g6).mul(bw_val));
             }
             sub_tot = sub_tot.add(st.a_tree.eval_transpose_blocks_q32(
                 alpha_a,
@@ -435,7 +512,6 @@ pub(crate) fn eval_c32_bridge_linear_at(
                 .map(|k| std::array::from_fn(|j| alpha_a[k * R64_D + j]))
                 .collect();
 
-            // 2b. t_blocks
             let g_b8_4 = gadget_b8_4_point_q32(&r_next_poly[..C32_LOG_ELL_TH]);
             for &(rc_idx, kc_idx, blk) in &st.t_blocks {
                 let (r_start, r_len) = st.row_chunks[rc_idx];
@@ -472,7 +548,6 @@ pub(crate) fn eval_c32_bridge_linear_at(
                 sub_tot = sub_tot.add(gamma.neg().mul(pref).mul(g_b8_4).mul(blk_sum));
             }
 
-            // 3b & 4. z_blocks
             let alpha_z_poly: [Q32Ext4; R64_D] = std::array::from_fn(|c| alpha_z[c]);
             let eq_lane = build_eq_table_q32_lsb(&r_next_poly[C32_LOG_ELL_TH..C32_LOG_ELL_TH + 2]);
             let u_pows = [
@@ -517,30 +592,6 @@ pub(crate) fn eval_c32_bridge_linear_at(
     );
 
     term_b.add(term_rest).add(term_bin1)
-}
-
-pub(crate) fn write_decomposed_zs_q32_into(
-    st: &Compact32StageParams,
-    zs: &[[Q32Ext4; R64_D]],
-    s_next: &mut [i64],
-) {
-    for &(rc_idx, blk) in &st.z_blocks {
-        let (r_start, r_len) = st.row_chunks[rc_idx];
-        for r_rel in 0..r_len {
-            let row = r_start + r_rel;
-            for lane in 0..4 {
-                for c in 0..R64_D {
-                    let mut digs = [0i64; C32_ELL_TH];
-                    gadget_decompose_q32_b8(zs[row][c].c[lane], &mut digs);
-                    for d in 0..C32_ELL_TH {
-                        let p_rel = (r_rel * 4 + lane) * C32_ELL_TH + d;
-                        let dst = (blk.offset + p_rel) * R64_D + c;
-                        s_next[dst] = digs[d];
-                    }
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn build_limb_linear_vec(

@@ -2,8 +2,12 @@
 
 use talon_math::config::{par_for_chunks_mut, par_map_range};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, q_inv, q_mul, q_neg, q_to_centered_i64, Q64Ext, Q64ExtAcc, R128_D,
+    build_eq_table_q64_lsb, q_inv, q_mul, q_neg, q_to_centered_i64, Q64Ext, Q64ExtAcc, Q64_P,
+    R128_D,
 };
+use talon_math::projections::kane_nelson::checked_l2_norm_sq_i64;
+
+use crate::error::VerifyError;
 
 
 /// Balanced base-2^8 gadget decomposition parameters (`ell_g = 8` digits cover all centered mod-`q` values).
@@ -225,6 +229,82 @@ pub(crate) fn eval_eq_bits_q64(r_high: &[Q64Ext], mut idx: usize) -> Q64Ext {
     acc
 }
 
+/// Constant 2-coordinate LSB gadget evaluation point `(r_0, r_1)` and scale factor `C_32`
+/// such that for any 4-limb base-`2^8` decomposed signed 32-bit polynomial `w[l * L + i] = d_l(f[i])`
+/// (`l = 0..4`): `w~(r_poly || [r_0, r_1]) == C_32 * f~(r_poly)`.
+pub const fn gadget_b8_point_i32() -> ([Q64Ext; 2], Q64Ext) {
+    let inv0 = q_inv((1u64 << 8) + 1);
+    let inv1 = q_inv((1u64 << 16) + 1);
+    let r0 = Q64Ext::from_base(q_mul(1u64 << 8, inv0));
+    let r1 = Q64Ext::from_base(q_mul(1u64 << 16, inv1));
+    let c = Q64Ext::from_base(q_mul(inv0, inv1));
+    ([r0, r1], c)
+}
+
+/// Decompose a signed 32-bit polynomial of length `L` into `4 * L` signed bytes in `[-128, 128]`
+/// laid out limb-major `w[l * L + i] = d_l(vals[i])` (`l = 0..4`), exact over `Z` for every `i32`!
+///
+/// Enables standalone 32-bit witnesses to run at `stage1_ell_w = 2` with >= 128-bit PQ MSIS
+/// (matching `BaseFieldB8` in `jolt-kestrel` and eliminating `ell_w = 6` norm blowup).
+pub fn decompose_i32_poly_b8(vals: &[i32]) -> Vec<i64> {
+    let len = vals.len();
+    let mut w = vec![0i64; 4 * len];
+    if len >= 16_384 {
+        let n_chunks = 64usize.min(len / 4096).max(1);
+        let chunk_sz = len.div_ceil(n_chunks);
+        let chunks: Vec<[Vec<i64>; 4]> = par_map_range(n_chunks, |ci| {
+            let start = ci * chunk_sz;
+            let end = (start + chunk_sz).min(len);
+            let cnt = end.saturating_sub(start);
+            let mut limbs: [Vec<i64>; 4] = std::array::from_fn(|_| vec![0i64; cnt]);
+            let mut d = [0i64; 4];
+            for i in 0..cnt {
+                decompose_i64_b8(vals[start + i] as i64, 4, &mut d);
+                for l in 0..4 {
+                    limbs[l][i] = d[l];
+                }
+            }
+            limbs
+        });
+        par_for_chunks_mut(&mut w, len, |l, dst| {
+            let mut off = 0usize;
+            for ch in &chunks {
+                let sl = &ch[l];
+                dst[off..off + sl.len()].copy_from_slice(sl);
+                off += sl.len();
+            }
+        });
+    } else {
+        let mut d = [0i64; 4];
+        for (i, &v) in vals.iter().enumerate() {
+            decompose_i64_b8(v as i64, 4, &mut d);
+            for l in 0..4 {
+                w[l * len + i] = d[l];
+            }
+        }
+    }
+    w
+}
+
+/// Reconstruct `w_folded = G_w(w_hat) = sum_{l=0}^{ell_w-1} 256^l * w_hat[l]` (`r_i * 128` scalars)
+/// from limb-major `w_hat` using exact `i128` accumulation.
+pub(crate) fn reconstruct_w_folded_b8(w_hat: &[i64], r_i: usize, ell_w: usize) -> Vec<i64> {
+    let r_scalars = r_i * R128_D;
+    debug_assert!(ell_w >= 1 && ell_w <= KR_ELL_G && w_hat.len() >= ell_w * r_scalars);
+    if ell_w == 1 {
+        return w_hat[..r_scalars].to_vec();
+    }
+    let mut out = vec![0i64; r_scalars];
+    for idx in 0..r_scalars {
+        let mut acc = 0i128;
+        for l in 0..ell_w {
+            acc += (w_hat[l * r_scalars + idx] as i128) * (B8_POWS_U64[l] as i128);
+        }
+        out[idx] = i64::try_from(acc).expect("reconstruct_w_folded_b8: folded scalar overflowed i64");
+    }
+    out
+}
+
 /// Compute exact max absolute value `max_i |v[i]|`.
 #[inline]
 pub fn linf_norm_i64(v: &[i64]) -> u64 {
@@ -236,5 +316,54 @@ pub fn linf_norm_i64(v: &[i64]) -> u64 {
         }
     }
     mx
+}
+
+/// Check `x` has strictly canonical coordinates `< Q64_P`.
+#[inline]
+pub(crate) fn is_canon_q64_ext(x: Q64Ext) -> bool {
+    x.c0 < Q64_P && x.c1 < Q64_P
+}
+
+/// Strict checked `L_inf` + `L_2` verifier norm guard (`||v||_2 <= max_l2`, zero `u128` wraparound).
+#[inline]
+pub(crate) fn check_l2_and_linf_bound(
+    v: &[i64],
+    max_l2: u128,
+    err: &'static str,
+) -> Result<(), VerifyError> {
+    if (linf_norm_i64(v) as u128) > max_l2 {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    let max_sq = max_l2
+        .checked_mul(max_l2)
+        .ok_or(VerifyError::NormBoundExceeded(err))?;
+    let norm_sq = checked_l2_norm_sq_i64(v).ok_or(VerifyError::NormBoundExceeded(err))?;
+    if norm_sq > max_sq {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    Ok(())
+}
+
+/// Strict checked `Bin1` verifier norm guard (`||y||_2^2 <= mult_num * beta^2`, zero `u128` wraparound).
+#[inline]
+pub(crate) fn check_bin1_norm(
+    y: &[i64],
+    beta: u128,
+    mult_num: u128,
+    err: &'static str,
+) -> Result<(), VerifyError> {
+    let max_sq = beta
+        .checked_mul(beta)
+        .and_then(|b2| b2.checked_mul(mult_num))
+        .ok_or(VerifyError::NormBoundExceeded(err))?;
+    let linf = linf_norm_i64(y) as u128;
+    if linf.checked_mul(linf).is_none_or(|l2| l2 > max_sq) {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    let norm_sq = checked_l2_norm_sq_i64(y).ok_or(VerifyError::NormBoundExceeded(err))?;
+    if norm_sq > max_sq {
+        return Err(VerifyError::NormBoundExceeded(err));
+    }
+    Ok(())
 }
 

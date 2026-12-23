@@ -26,6 +26,17 @@ pub(crate) const MAX_TOTAL_LIMBS: usize = 32;
 /// `n_sis = kappa * d`, extracted norm `2^{log2_beta}`, and modulus `2^{log2_q}`,
 /// using an exact 12-step binary search over block size `b in [50, 2500]`.
 pub fn core_svp_bits_generic(n_sis: usize, log2_beta: f64, log2_q: f64) -> (f64, f64) {
+    if n_sis == 0
+        || !log2_beta.is_finite()
+        || !log2_q.is_finite()
+        || log2_q <= 0.0
+        || log2_beta >= log2_q
+    {
+        return (0.0, 0.0);
+    }
+    if log2_beta <= 0.0 {
+        return (662.5, 730.0);
+    }
     let target = (log2_beta * log2_beta) / (4.0 * (n_sis as f64) * log2_q);
     let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
     let log2_delta = |b: usize| -> f64 {
@@ -70,6 +81,14 @@ impl Q32SisNode {
     #[inline]
     pub fn kappa(&self) -> usize {
         self.polys.len()
+    }
+
+    /// Return `true` iff every coefficient is strictly canonical (`< Q32_P`).
+    #[inline]
+    pub fn is_canonical(&self) -> bool {
+        self.polys
+            .iter()
+            .all(|p| p.iter().all(|&c| c < Q32_P))
     }
 
     /// Exact canonical wire size: `kappa * 64 * 4 = kappa * 256` bytes.

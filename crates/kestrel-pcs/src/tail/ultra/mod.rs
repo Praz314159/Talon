@@ -214,7 +214,7 @@ mod tests {
         let st0 = &params.stages[0];
         let mu0 = 3 + ((st0.in_r_stride * st0.in_n_stride).trailing_zeros() as usize);
         let t_lsc = Instant::now();
-        let (mut cur_r, mut cur_claim, _) =
+        let (mut cur_r, _cur_claim, _) =
             verify_deg2_k0(rhs0, mu0, &proof.limb_sc, &mut tr, b"u32_lsc").unwrap();
         let lsc_ms = t_lsc.elapsed().as_secs_f64() * 1e3;
 
@@ -245,7 +245,17 @@ mod tests {
 
         let mut cur_u = proof.u_init.clone();
         for (idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
-            let _cs = Challenge64::sample_vec(&mut tr, b"u32_fc", st.r_i.saturating_sub(1));
+            absorb_r64_polys(b"u32_zs", &st_proof.zs, &mut tr);
+            let cs = Challenge64::sample_vec(&mut tr, b"u32_fc", st.r_i.saturating_sub(1));
+            let mut z_folded = st_proof.zs[0];
+            for row in 1..st.r_i {
+                talon_math::ring::r64_q32::challenge64_mac_q32(
+                    &cs[row - 1],
+                    &mut z_folded,
+                    &st_proof.zs[row],
+                );
+            }
+            let z_folded_slots = ntt.r64_to_k0_slots(&z_folded);
             if let Some(h) = st_proof.u_next_hash {
                 tr.absorb_bytes(b"u32_un_hash", &h);
             } else {
@@ -256,35 +266,49 @@ mod tests {
             let bin1_next = Bin1Proj256::from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len);
             tr.absorb_bytes(b"u32_nn", &st_proof.y_nonce.to_le_bytes());
             absorb_kn_y(b"u32_yn", &st_proof.y_next, &mut tr);
+            let seed_w = tr.challenge_seed(b"u32_bw");
+            let _bin1_w = Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
+            tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
+            absorb_kn_y(b"u32_yw", &st_proof.y_w, &mut tr);
             let eta4_v = challenge_base_u32_matrix(&mut tr, b"u32_eta4_n", BIN1_OUT);
             let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
                 std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
+            let eta4_wv = challenge_base_u32_matrix(&mut tr, b"u32_eta4_w", BIN1_OUT);
+            let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
+                std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]));
             absorb_lifts_hi(b"u32_pln", &st_proof.lifts_hi, &mut tr);
             let betas_v = challenge_q32_ext8_vec(&mut tr, b"u32_betn", ULTRA_LIFTS);
             let betas_next: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
             let alpha_b = challenge_k0_polys(&mut tr, b"u32_ab", st.k2);
             let alpha_a = challenge_k0_polys(&mut tr, b"u32_aa", st.k1);
-            let _alpha_z = challenge_k0_polys(&mut tr, b"u32_az", 1)[0];
+            let alpha_z = challenge_k0_polys(&mut tr, b"u32_az", 1)[0];
             let gamma = challenge_q32_ext8(&mut tr, b"u32_gam");
             let g2 = gamma.mul(gamma);
             let g3 = g2.mul(gamma);
-            let g4 = g3.mul(gamma);
-            let mut rhs = g3.mul(cur_claim);
+            let mut rhs = Q32Ext8::ZERO;
             for row in 0..st.k2 {
                 let u_slots = ntt.r64_to_k0_slots(&cur_u.polys[row]);
                 for s in 0..R64_SLOTS {
                     rhs = rhs.add(alpha_b[row][s].mul(u_slots[s]));
                 }
             }
+            let mut z_rhs = Q32Ext8::ZERO;
+            for s in 0..R64_SLOTS {
+                z_rhs = z_rhs.add(alpha_z[s].mul(z_folded_slots[s]));
+            }
+            rhs = rhs.add(g2.mul(z_rhs));
             let mut lift_sum = Q32Ext8::ZERO;
             for b in 0..ULTRA_LIFTS {
-                let ct = dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next);
+                let ct = q32_add(
+                    dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next),
+                    dot_u32_i64_mod_q32(&eta4_w[b], &st_proof.y_w),
+                );
                 let mut p_c = [0u32; R64_SLOT_DEG];
                 p_c[0] = ct;
                 p_c[1..R64_SLOT_DEG].copy_from_slice(&st_proof.lifts_hi[b]);
                 lift_sum = lift_sum.add(betas_next[b].mul(Q32Ext8 { c: p_c }));
             }
-            rhs = rhs.add(g4.mul(lift_sum));
+            rhs = rhs.add(g3.mul(lift_sum));
             let mu_next = 3 + ((st.next_r_stride * st.next_n_stride).trailing_zeros() as usize);
             let (r_next, final_a, _) =
                 verify_deg2_k0(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"u32_sc").unwrap();
@@ -317,9 +341,8 @@ mod tests {
                 st.r_i, st.n_i, st.t_polys, st.active_next
             );
             cur_u = st_proof.u_next.clone();
-            let _ = cur_r;
+            let _ = (cur_r, final_a);
             cur_r = r_next;
-            cur_claim = final_a;
         }
         let t_lf = Instant::now();
         let _ = params.leaf_a.commit_i64(&proof.leaf);

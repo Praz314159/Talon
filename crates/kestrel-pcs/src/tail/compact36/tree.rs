@@ -1,22 +1,17 @@
-//! `Q36SisNode` and `Q36TreeAjtai` over $R_{64, q_{36}} = \Z_{q_{36}}[X]/(X^{64} + 1)$.
+//! `Q36SisNode`, flat unstructured `Q36TreeAjtai` over $R_{64, q_{36}} = \Z_{q_{36}}[X]/(X^{64} + 1)$,
+//! and SHAKE256 leaf commitment digests.
 
 use std::sync::Arc;
 
-use talon_math::config::{num_threads, par_for_chunks_mut, par_map_range};
+use talon_math::config::{num_threads, par_map_range};
 use talon_math::error::WireError;
 use talon_math::ring::r64_q36::{
-    build_eq_table_q36_lsb, negacyclic_adjoint_poly_q36, q36_add, q36_from_i64, q36_sub,
-    PartialNtt64Q36, Q36Ext4, SlotAcc64,
-    Q36_BITS, Q36_P, R64_D, R64_LOG_D,
+    build_eq_table_q36_lsb, negacyclic_adjoint_poly_q36, q36_add, q36_from_i64, q36_mul,
+    q36_reduce128, q36_sub, PartialNtt64Q36, Q36Ext4, SlotAcc64, Q36_BITS, Q36_P, R64_D,
+    R64_LOG_D,
 };
-use talon_math::transcript::{FastPrng, Transcript};
+use talon_math::transcript::{Shake256, Transcript};
 use talon_math::wire::{ByteReader, ByteWriter};
-
-
-
-// =============================================================================
-// 1. Q36SisNode & Q36TreeAjtai over R_64 = Z_{q_{36}}[X]/(X^64 + 1)
-// =============================================================================
 
 /// Commitment node in $R_{64}^\kappa$ (`kappa * 64` canonical residues mod $q_{36}$).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +29,12 @@ impl Q36SisNode {
     #[inline]
     pub fn kappa(&self) -> usize {
         self.polys.len()
+    }
+
+    /// Return `true` iff every coefficient is strictly canonical (`< Q36_P`).
+    #[inline]
+    pub fn is_canonical(&self) -> bool {
+        self.polys.iter().all(|p| p.iter().all(|&c| c < Q36_P))
     }
 
     /// Exact canonical packed byte size: `kappa * 64 * 36 / 8 = kappa * 288` bytes.
@@ -112,349 +113,354 @@ impl Q36SisNode {
     }
 }
 
-/// Binary Tree-Ajtai commitment map over $R_{64} = \Z_{q_{36}}[X]/(X^{64}+1)$
-/// (`combine(left, right) = M_{lvl, 0} * left + right`).
+/// Domain-separated SHAKE256 digest binding a sequence of `Q36SisNode` leaf chunk commitments (ROM).
+pub fn hash_q36_nodes(label: &[u8], nodes: &[Q36SisNode]) -> [u8; 32] {
+    let mut sh = Shake256::new();
+    sh.absorb(b"KESTREL_Q36_NODES_V1:");
+    sh.absorb(&(label.len() as u64).to_le_bytes());
+    sh.absorb(label);
+    sh.absorb(&(nodes.len() as u64).to_le_bytes());
+    for node in nodes {
+        sh.absorb(&(node.kappa() as u64).to_le_bytes());
+        for poly in &node.polys {
+            for &c in poly {
+                sh.absorb(&c.to_le_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    sh.squeeze(&mut out);
+    out
+}
+
+/// Flat unstructured Module-SIS commitment map over $R_{64} = \Z_{q_{36}}[X]/(X^{64}+1)$
+/// (pure flat $\mathsf{MSIS}$, zero Tree-vSIS levels).
 #[derive(Clone)]
 pub struct Q36TreeAjtai {
     pub ntt: Arc<PartialNtt64Q36>,
     pub kappa: usize,
     pub n_polys: usize,
-    pub leaf_polys: usize,
-    pub tree_depth: usize,
-    /// `leaf_a[row * leaf_polys + col]` in 8-slot NTT domain.
-    pub leaf_a_ntt: Vec<[u64; R64_D]>,
-    /// `leaf_a_adj[row * leaf_polys + col]` = adjoint `M_leaf^*` in 8-slot NTT domain.
-    pub leaf_a_adj_ntt: Vec<[u64; R64_D]>,
-    /// `m0[lvl][row * kappa + col]` in 8-slot NTT domain.
-    pub m0_ntt: Vec<Vec<[u64; R64_D]>>,
-    /// `m0_adj[lvl][row * kappa + col]` = adjoint `M_{lvl,0}^*` in 8-slot NTT domain.
-    pub m0_adj_ntt: Vec<Vec<[u64; R64_D]>>,
+    /// `a_ntt[row * n_polys + col]` in 8-slot NTT domain.
+    pub a_ntt: Vec<[u64; R64_D]>,
+    /// `a_adj_ntt[row * n_polys + col]` = adjoint `A^*` in 8-slot NTT domain.
+    pub a_adj_ntt: Vec<[u64; R64_D]>,
 }
 
 impl Q36TreeAjtai {
+    /// Setup a flat unstructured uniform Module-SIS matrix sampled from 256-bit SHAKE256 XOF.
     pub fn setup(
         ntt: Arc<PartialNtt64Q36>,
         seed: &[u8; 32],
         domain_id: u64,
         kappa: usize,
         n_polys: usize,
-        max_leaf_polys: usize,
     ) -> Self {
-        assert!(n_polys.is_power_of_two() && n_polys >= 1);
-        let leaf_polys = max_leaf_polys.min(n_polys).next_power_of_two().min(n_polys);
-        let n_leaves = n_polys / leaf_polys;
-        let tree_depth = n_leaves.trailing_zeros() as usize;
+        assert!(n_polys >= 1 && kappa >= 1);
 
-        let mut prng = FastPrng::from_seed(seed, domain_id);
-        let sample_poly = |prng: &mut FastPrng| -> [u64; R64_D] {
+        let mut xof = Shake256::from_seed_domain(seed, domain_id);
+        let mask36 = (1u64 << 36) - 1;
+        let total = kappa * n_polys;
+        let mut raw = Vec::with_capacity(total);
+        for _ in 0..total {
             let mut p = [0u64; R64_D];
             for c in &mut p {
                 loop {
-                    let v = prng.next_u64() & ((1u64 << 36) - 1);
+                    let v = xof.squeeze_u64() & mask36;
                     if v < Q36_P {
                         *c = v;
                         break;
                     }
                 }
             }
-            p
-        };
-
-        let mut leaf_a_ntt = Vec::with_capacity(kappa * leaf_polys);
-        let mut leaf_a_adj_ntt = Vec::with_capacity(kappa * leaf_polys);
-        for _ in 0..(kappa * leaf_polys) {
-            let coeff = sample_poly(&mut prng);
-            let mut fwd = coeff;
-            ntt.forward(&mut fwd);
-            let mut adj = negacyclic_adjoint_poly_q36(&coeff);
-            ntt.forward(&mut adj);
-            leaf_a_ntt.push(fwd);
-            leaf_a_adj_ntt.push(adj);
+            raw.push(p);
         }
 
-        let mut m0_ntt = Vec::with_capacity(tree_depth);
-        let mut m0_adj_ntt = Vec::with_capacity(tree_depth);
-        for _ in 0..tree_depth {
-            let mut m = Vec::with_capacity(kappa * kappa);
-            let mut ma = Vec::with_capacity(kappa * kappa);
-            for _ in 0..(kappa * kappa) {
-                let coeff = sample_poly(&mut prng);
-                let mut fwd = coeff;
+        let pairs: Vec<([u64; R64_D], [u64; R64_D])> = if total >= 128 && num_threads() > 1 {
+            par_map_range(total, |idx| {
+                let mut fwd = raw[idx];
+                let mut adj = negacyclic_adjoint_poly_q36(&fwd);
                 ntt.forward(&mut fwd);
-                let mut adj = negacyclic_adjoint_poly_q36(&coeff);
                 ntt.forward(&mut adj);
-                m.push(fwd);
-                ma.push(adj);
-            }
-            m0_ntt.push(m);
-            m0_adj_ntt.push(ma);
+                (fwd, adj)
+            })
+        } else {
+            raw.into_iter()
+                .map(|mut fwd| {
+                    let mut adj = negacyclic_adjoint_poly_q36(&fwd);
+                    ntt.forward(&mut fwd);
+                    ntt.forward(&mut adj);
+                    (fwd, adj)
+                })
+                .collect()
+        };
+
+        let mut a_ntt = Vec::with_capacity(total);
+        let mut a_adj_ntt = Vec::with_capacity(total);
+        for (f, a) in pairs {
+            a_ntt.push(f);
+            a_adj_ntt.push(a);
         }
 
         Self {
             ntt,
             kappa,
             n_polys,
-            leaf_polys,
-            tree_depth,
-            leaf_a_ntt,
-            leaf_a_adj_ntt,
-            m0_ntt,
-            m0_adj_ntt,
+            a_ntt,
+            a_adj_ntt,
         }
-    }
-
-    /// Return the subtree committing `sub_n_polys` polynomials (sharing the same leaf and lower levels).
-    pub fn subtree(&self, sub_n_polys: usize) -> Self {
-        assert!(sub_n_polys.is_power_of_two() && sub_n_polys >= self.leaf_polys && sub_n_polys <= self.n_polys);
-        let sub_depth = (sub_n_polys / self.leaf_polys).trailing_zeros() as usize;
-        Self {
-            ntt: Arc::clone(&self.ntt),
-            kappa: self.kappa,
-            n_polys: sub_n_polys,
-            leaf_polys: self.leaf_polys,
-            tree_depth: sub_depth,
-            leaf_a_ntt: self.leaf_a_ntt.clone(),
-            leaf_a_adj_ntt: self.leaf_a_adj_ntt.clone(),
-            m0_ntt: self.m0_ntt[..sub_depth].to_vec(),
-            m0_adj_ntt: self.m0_adj_ntt[..sub_depth].to_vec(),
-        }
-    }
-
-    #[inline]
-    pub fn apply_m0_node(&self, lvl: usize, x: &Q36SisNode) -> Q36SisNode {
-        let k = self.kappa;
-        let m = &self.m0_ntt[lvl];
-        let mut x_ntt = x.polys.clone();
-        for p in &mut x_ntt {
-            self.ntt.forward(p);
-        }
-        let mut out = vec![[0u64; R64_D]; k];
-        for r in 0..k {
-            let mut acc = SlotAcc64::default();
-            let base = r * k;
-            for c in 0..k {
-                acc.mac(&m[base + c], &x_ntt[c]);
-            }
-            let mut poly = acc.finish(&self.ntt);
-            self.ntt.inverse(&mut poly);
-            out[r] = poly;
-        }
-        Q36SisNode { polys: out }
-    }
-
-    #[inline]
-    pub fn combine_nodes(&self, lvl: usize, left: &Q36SisNode, right: &Q36SisNode) -> Q36SisNode {
-        self.apply_m0_node(lvl, left).add(right)
-    }
-
-    /// Commit one leaf slice of `<= leaf_polys * 64` signed integers (zero-padded if shorter).
-    pub fn commit_leaf_i64(&self, leaf: &[i64]) -> Q36SisNode {
-        let lp = self.leaf_polys;
-        let k = self.kappa;
-        let active_p = leaf.len().div_ceil(R64_D);
-        let active_p = active_p.min(lp);
-        if active_p == 0 || leaf.iter().all(|&v| v == 0) {
-            return Q36SisNode::zero(k);
-        }
-        let mut w_ntt = Vec::with_capacity(active_p);
-        for j in 0..active_p {
-            let mut poly = [0u64; R64_D];
-            let lo = j * R64_D;
-            let hi = (lo + R64_D).min(leaf.len());
-            for t in lo..hi {
-                poly[t - lo] = q36_from_i64(leaf[t]);
-            }
-            self.ntt.forward(&mut poly);
-            w_ntt.push(poly);
-        }
-        let mut out = vec![[0u64; R64_D]; k];
-        for r in 0..k {
-            let mut acc = SlotAcc64::default();
-            let base = r * lp;
-            for j in 0..active_p {
-                acc.mac(&self.leaf_a_ntt[base + j], &w_ntt[j]);
-            }
-            let mut poly = acc.finish(&self.ntt);
-            self.ntt.inverse(&mut poly);
-            out[r] = poly;
-        }
-        Q36SisNode { polys: out }
     }
 
     /// Commit `w` (up to `n_polys * 64` signed integers, zero-padded to `n_polys * 64`).
     pub fn commit_i64(&self, w: &[i64]) -> Q36SisNode {
-        let leaf_scalars = self.leaf_polys * R64_D;
-        let n_leaves = self.n_polys / self.leaf_polys;
-        let mut cur: Vec<Q36SisNode> = if n_leaves >= 4 && num_threads() > 1 {
-            par_map_range(n_leaves, |l| {
-                let lo = l * leaf_scalars;
-                if lo >= w.len() {
-                    Q36SisNode::zero(self.kappa)
-                } else {
-                    let hi = (lo + leaf_scalars).min(w.len());
-                    self.commit_leaf_i64(&w[lo..hi])
+        let np = self.n_polys;
+        let k = self.kappa;
+        let active_p = w.len().div_ceil(R64_D).min(np);
+        if active_p == 0 || w.iter().all(|&v| v == 0) {
+            return Q36SisNode::zero(k);
+        }
+        let w_ntt: Vec<[u64; R64_D]> = if active_p >= 64 && num_threads() > 1 {
+            par_map_range(active_p, |j| {
+                let mut poly = [0u64; R64_D];
+                let lo = j * R64_D;
+                let hi = (lo + R64_D).min(w.len());
+                for t in lo..hi {
+                    poly[t - lo] = q36_from_i64(w[t]);
                 }
+                self.ntt.forward(&mut poly);
+                poly
             })
         } else {
-            (0..n_leaves)
-                .map(|l| {
-                    let lo = l * leaf_scalars;
-                    if lo >= w.len() {
-                        Q36SisNode::zero(self.kappa)
-                    } else {
-                        let hi = (lo + leaf_scalars).min(w.len());
-                        self.commit_leaf_i64(&w[lo..hi])
+            (0..active_p)
+                .map(|j| {
+                    let mut poly = [0u64; R64_D];
+                    let lo = j * R64_D;
+                    let hi = (lo + R64_D).min(w.len());
+                    for t in lo..hi {
+                        poly[t - lo] = q36_from_i64(w[t]);
                     }
+                    self.ntt.forward(&mut poly);
+                    poly
                 })
                 .collect()
         };
-        for lvl in 0..self.tree_depth {
-            let next_len = cur.len() / 2;
-            cur = if next_len >= 4 && num_threads() > 1 {
-                par_map_range(next_len, |i| {
-                    self.combine_nodes(lvl, &cur[2 * i], &cur[2 * i + 1])
-                })
-            } else {
-                (0..next_len)
-                    .map(|i| self.combine_nodes(lvl, &cur[2 * i], &cur[2 * i + 1]))
-                    .collect()
-            };
-        }
-        cur.into_iter().next().unwrap()
+
+        let commit_row = |r: usize| -> [u64; R64_D] {
+            let mut acc = SlotAcc64::default();
+            let base = r * np;
+            for j in 0..active_p {
+                acc.mac(&self.a_ntt[base + j], &w_ntt[j]);
+            }
+            let mut poly = acc.finish(&self.ntt);
+            self.ntt.inverse(&mut poly);
+            poly
+        };
+        let polys: Vec<[u64; R64_D]> = if k >= 4 && active_p >= 64 && num_threads() > 1 {
+            par_map_range(k, commit_row)
+        } else {
+            (0..k).map(commit_row).collect()
+        };
+        Q36SisNode { polys }
     }
 
-    /// Apply `M_{lvl, 0}^*` to a vector of `kappa` polynomials in $\F_{q_{36}^4}[X]/(X^{64}+1)$.
-    fn apply_m0_adj_ext4(&self, lvl: usize, v: &[[Q36Ext4; R64_D]]) -> Vec<[Q36Ext4; R64_D]> {
-        let k = self.kappa;
-        let ma = &self.m0_adj_ntt[lvl];
-        // Pre-transform all 4 lanes of v[0..k] into 8-slot NTT domain
-        let mut v_ntt = vec![[[0u64; R64_D]; 4]; k];
-        for row in 0..k {
-            for lane in 0..4 {
-                for j in 0..R64_D {
-                    v_ntt[row][lane][j] = v[row][j].c[lane];
-                }
-                self.ntt.forward(&mut v_ntt[row][lane]);
-            }
-        }
-        let mut out = vec![[Q36Ext4::ZERO; R64_D]; k];
-        for col in 0..k {
-            for lane in 0..4 {
-                let mut acc = SlotAcc64::default();
-                for row in 0..k {
-                    acc.mac(&ma[row * k + col], &v_ntt[row][lane]);
-                }
-                let mut poly = acc.finish(&self.ntt);
-                self.ntt.inverse(&mut poly);
-                for j in 0..R64_D {
-                    out[col][j].c[lane] = poly[j];
-                }
-            }
-        }
-        out
-    }
-
-    /// Apply `M_leaf^*` to `v` (`kappa` polys in $\F_{q_{36}^4}[X]/(X^{64}+1)$), returning `leaf_polys` polys.
-    fn apply_leaf_adj_ext4(&self, v: &[[Q36Ext4; R64_D]]) -> Vec<[Q36Ext4; R64_D]> {
-        let k = self.kappa;
-        let lp = self.leaf_polys;
-        let mut v_ntt = vec![[[0u64; R64_D]; 4]; k];
-        for row in 0..k {
-            for lane in 0..4 {
-                for j in 0..R64_D {
-                    v_ntt[row][lane][j] = v[row][j].c[lane];
-                }
-                self.ntt.forward(&mut v_ntt[row][lane]);
-            }
-        }
-        let mut out = vec![[Q36Ext4::ZERO; R64_D]; lp];
-        for col in 0..lp {
-            for lane in 0..4 {
-                let mut acc = SlotAcc64::default();
-                for row in 0..k {
-                    acc.mac(&self.leaf_a_adj_ntt[row * lp + col], &v_ntt[row][lane]);
-                }
-                let mut poly = acc.finish(&self.ntt);
-                self.ntt.inverse(&mut poly);
-                for j in 0..R64_D {
-                    out[col][j].c[lane] = poly[j];
-                }
-            }
-        }
-        out
-    }
-
-    /// Prover: expand full transpose vector $\bm B^\top \bm \alpha \in \F_{q_{36}^4}^{n_{\mathrm{polys}} \cdot 64}$.
+    /// Prover: expand full transpose vector $\bm A^\top \bm \alpha \in \F_{q_{36}^4}^{n_{\mathrm{polys}} \cdot 64}$.
     pub fn expand_transpose_q36(&self, alpha_flat: &[Q36Ext4]) -> Vec<Q36Ext4> {
+        let k = self.kappa;
+        let np = self.n_polys;
+        debug_assert_eq!(alpha_flat.len(), k * R64_D);
+        let mut v_ntt = vec![[[0u64; R64_D]; 4]; k];
+        for row in 0..k {
+            for lane in 0..4 {
+                for j in 0..R64_D {
+                    v_ntt[row][lane][j] = alpha_flat[row * R64_D + j].c[lane];
+                }
+                self.ntt.forward(&mut v_ntt[row][lane]);
+            }
+        }
+        let expand_col = |col: usize| -> [Q36Ext4; R64_D] {
+            let mut out = [Q36Ext4::ZERO; R64_D];
+            for lane in 0..4 {
+                let mut acc = SlotAcc64::default();
+                for row in 0..k {
+                    acc.mac(&self.a_adj_ntt[row * np + col], &v_ntt[row][lane]);
+                }
+                let mut poly = acc.finish(&self.ntt);
+                self.ntt.inverse(&mut poly);
+                for j in 0..R64_D {
+                    out[j].c[lane] = poly[j];
+                }
+            }
+            out
+        };
+        let polys: Vec<[Q36Ext4; R64_D]> = if np >= 64 && num_threads() > 1 {
+            par_map_range(np, expand_col)
+        } else {
+            (0..np).map(expand_col).collect()
+        };
+        let mut out = Vec::with_capacity(np * R64_D);
+        for p in polys {
+            out.extend_from_slice(&p);
+        }
+        out
+    }
+
+    /// Fast factored evaluation over $\F_{q_{36}}[u]/(u^4 - 5)$:
+    /// combines `B_row = sum_j eq_col[j] * A_{row,j}^adj` in NTT domain FIRST!
+    fn eval_adj_dot_q36(
+        &self,
+        v: &[[Q36Ext4; R64_D]],
+        eq_col: &[Q36Ext4],
+        eq_coef: &[Q36Ext4; R64_D],
+    ) -> Q36Ext4 {
+        let k = self.kappa;
+        let np = self.n_polys;
+        debug_assert_eq!(eq_col.len(), np);
+
+        let mut active_cols = Vec::with_capacity(np);
+        for (j, &ec) in eq_col.iter().enumerate() {
+            if ec != Q36Ext4::ZERO {
+                active_cols.push((j, ec));
+            }
+        }
+        if active_cols.is_empty() {
+            return Q36Ext4::ZERO;
+        }
+
+        let eval_row = |row: usize| -> [Q36Ext4; R64_D] {
+            let mut v_ntt = [[0u64; R64_D]; 4];
+            let mut v5_ntt = [[0u64; R64_D]; 4];
+            for lane in 0..4 {
+                for t in 0..R64_D {
+                    v_ntt[lane][t] = v[row][t].c[lane];
+                }
+                self.ntt.forward(&mut v_ntt[lane]);
+                if lane > 0 {
+                    for t in 0..R64_D {
+                        v5_ntt[lane][t] = q36_mul(v_ntt[lane][t], 5);
+                    }
+                }
+            }
+
+            let mut b_acc = [[0u128; R64_D]; 4];
+            let base = row * np;
+            for &(j, ec) in &active_cols {
+                let a_poly = &self.a_adj_ntt[base + j];
+                let e0 = ec.c[0] as u128;
+                let e1 = ec.c[1] as u128;
+                let e2 = ec.c[2] as u128;
+                let e3 = ec.c[3] as u128;
+                for t in 0..R64_D {
+                    let av = a_poly[t] as u128;
+                    b_acc[0][t] += av * e0;
+                    b_acc[1][t] += av * e1;
+                    b_acc[2][t] += av * e2;
+                    b_acc[3][t] += av * e3;
+                }
+            }
+            let mut b_ntt = [[0u64; R64_D]; 4];
+            for lane in 0..4 {
+                for t in 0..R64_D {
+                    b_ntt[lane][t] = q36_reduce128(b_acc[lane][t]);
+                }
+            }
+
+            // Multiply B_row * v[row] over F_{q_{36}}[u]/(u^4 - 5)
+            let mut acc0 = SlotAcc64::default();
+            let mut acc1 = SlotAcc64::default();
+            let mut acc2 = SlotAcc64::default();
+            let mut acc3 = SlotAcc64::default();
+
+            acc0.mac(&b_ntt[0], &v_ntt[0]);
+            acc0.mac(&b_ntt[1], &v5_ntt[3]);
+            acc0.mac(&b_ntt[2], &v5_ntt[2]);
+            acc0.mac(&b_ntt[3], &v5_ntt[1]);
+
+            acc1.mac(&b_ntt[0], &v_ntt[1]);
+            acc1.mac(&b_ntt[1], &v_ntt[0]);
+            acc1.mac(&b_ntt[2], &v5_ntt[3]);
+            acc1.mac(&b_ntt[3], &v5_ntt[2]);
+
+            acc2.mac(&b_ntt[0], &v_ntt[2]);
+            acc2.mac(&b_ntt[1], &v_ntt[1]);
+            acc2.mac(&b_ntt[2], &v_ntt[0]);
+            acc2.mac(&b_ntt[3], &v5_ntt[3]);
+
+            acc3.mac(&b_ntt[0], &v_ntt[3]);
+            acc3.mac(&b_ntt[1], &v_ntt[2]);
+            acc3.mac(&b_ntt[2], &v_ntt[1]);
+            acc3.mac(&b_ntt[3], &v_ntt[0]);
+
+            let mut p0 = acc0.finish(&self.ntt);
+            let mut p1 = acc1.finish(&self.ntt);
+            let mut p2 = acc2.finish(&self.ntt);
+            let mut p3 = acc3.finish(&self.ntt);
+            self.ntt.inverse(&mut p0);
+            self.ntt.inverse(&mut p1);
+            self.ntt.inverse(&mut p2);
+            self.ntt.inverse(&mut p3);
+            std::array::from_fn(|c| Q36Ext4 {
+                c: [p0[c], p1[c], p2[c], p3[c]],
+            })
+        };
+
+        let row_polys: Vec<[Q36Ext4; R64_D]> = if k >= 4 && active_cols.len() >= 64 && num_threads() > 1 {
+            par_map_range(k, eval_row)
+        } else {
+            (0..k).map(eval_row).collect()
+        };
+
+        let mut tot = Q36Ext4::ZERO;
+        for poly in &row_polys {
+            for c in 0..R64_D {
+                tot = tot.add(poly[c].mul(eq_coef[c]));
+            }
+        }
+        tot
+    }
+
+    /// Flat batched multi-block evaluation.
+    pub fn eval_transpose_blocks_q36(
+        &self,
+        alpha_flat: &[Q36Ext4],
+        eq_coef: &[Q36Ext4; R64_D],
+        r_poly_base: &[Q36Ext4],
+        blocks: &[(usize, usize, Q36Ext4)],
+    ) -> Q36Ext4 {
+        if blocks.is_empty() {
+            return Q36Ext4::ZERO;
+        }
         let k = self.kappa;
         debug_assert_eq!(alpha_flat.len(), k * R64_D);
         let mut root = vec![[Q36Ext4::ZERO; R64_D]; k];
-        for r in 0..k {
-            root[r].copy_from_slice(&alpha_flat[r * R64_D..(r + 1) * R64_D]);
+        for row in 0..k {
+            root[row].copy_from_slice(&alpha_flat[row * R64_D..(row + 1) * R64_D]);
         }
-        let mut nodes = vec![root];
-        for lvl in (0..self.tree_depth).rev() {
-            let mut next = Vec::with_capacity(nodes.len() * 2);
-            for v in nodes {
-                let left = self.apply_m0_adj_ext4(lvl, &v);
-                next.push(left);
-                next.push(v); // right branch is identity!
-            }
-            nodes = next;
-        }
-        let n_leaves = nodes.len();
-        let leaf_scalars = self.leaf_polys * R64_D;
-        let mut out = vec![Q36Ext4::ZERO; self.n_polys * R64_D];
-        if n_leaves >= 4 && num_threads() > 1 {
-            par_for_chunks_mut(&mut out, leaf_scalars, |l, dst| {
-                let lp_polys = self.apply_leaf_adj_ext4(&nodes[l]);
-                for (j, poly) in lp_polys.iter().enumerate() {
-                    dst[j * R64_D..(j + 1) * R64_D].copy_from_slice(poly);
-                }
-            });
-        } else {
-            for (l, node) in nodes.iter().enumerate() {
-                let lp_polys = self.apply_leaf_adj_ext4(node);
-                let base = l * leaf_scalars;
-                for (j, poly) in lp_polys.iter().enumerate() {
-                    out[base + j * R64_D..base + (j + 1) * R64_D].copy_from_slice(poly);
-                }
+        let mut eq_col = vec![Q36Ext4::ZERO; self.n_polys];
+        for &(off, sz, w) in blocks {
+            debug_assert!(sz.is_power_of_two() && off + sz <= self.n_polys);
+            let log_sz = sz.trailing_zeros() as usize;
+            let sub_eq = build_eq_table_q36_lsb(&r_poly_base[..log_sz]);
+            for j in 0..sz {
+                eq_col[off + j] = eq_col[off + j].add(w.mul(sub_eq[j]));
             }
         }
-        out
+        self.eval_adj_dot_q36(&root, &eq_col, eq_coef)
     }
 
-    /// Verifier: evaluate $\widetilde{\bm B^\top \bm \alpha}(\bm r)$ in $O(\kappa^2 \log n_{\mathrm{polys}})$ operations!
+    /// Verifier: evaluate $\widetilde{\bm A^\top \bm \alpha}(\bm r)$ in flat factored form.
     pub fn eval_transpose_at_q36(&self, alpha_flat: &[Q36Ext4], r: &[Q36Ext4]) -> Q36Ext4 {
         let k = self.kappa;
-        let log_leaf = self.leaf_polys.trailing_zeros() as usize;
+        let log_np = self.n_polys.trailing_zeros() as usize;
+        debug_assert!(self.n_polys.is_power_of_two());
         debug_assert_eq!(alpha_flat.len(), k * R64_D);
-        debug_assert_eq!(r.len(), R64_LOG_D + log_leaf + self.tree_depth);
+        debug_assert_eq!(r.len(), R64_LOG_D + log_np);
 
-        let mut v = vec![[Q36Ext4::ZERO; R64_D]; k];
+        let mut root = vec![[Q36Ext4::ZERO; R64_D]; k];
         for row in 0..k {
-            v[row].copy_from_slice(&alpha_flat[row * R64_D..(row + 1) * R64_D]);
+            root[row].copy_from_slice(&alpha_flat[row * R64_D..(row + 1) * R64_D]);
         }
-        for lvl in (0..self.tree_depth).rev() {
-            let rb = r[R64_LOG_D + log_leaf + lvl];
-            let one_m = Q36Ext4::ONE.sub(rb);
-            let left = self.apply_m0_adj_ext4(lvl, &v);
-            for row in 0..k {
-                for j in 0..R64_D {
-                    v[row][j] = one_m.mul(left[row][j]).add(rb.mul(v[row][j]));
-                }
-            }
-        }
-        let lp_polys = self.apply_leaf_adj_ext4(&v);
-        let eq_leaf = build_eq_table_q36_lsb(&r[..R64_LOG_D + log_leaf]);
-        let mut acc = Q36Ext4::ZERO;
-        for (j, poly) in lp_polys.iter().enumerate() {
-            let base = j * R64_D;
-            for c in 0..R64_D {
-                acc = acc.add(poly[c].mul(eq_leaf[base + c]));
-            }
-        }
-        acc
+        let eq_coef_vec = build_eq_table_q36_lsb(&r[..R64_LOG_D]);
+        let eq_coef: [Q36Ext4; R64_D] = std::array::from_fn(|i| eq_coef_vec[i]);
+        let eq_col = build_eq_table_q36_lsb(&r[R64_LOG_D..]);
+        self.eval_adj_dot_q36(&root, &eq_col, &eq_coef)
     }
 }
-

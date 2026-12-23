@@ -6,7 +6,7 @@ use talon_math::field::q64::{
     build_eq_table_q64_lsb, eval_eq_q64_lsb, q_add, q_reduce128, Challenge128,
     DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
 };
-use talon_math::projections::bin1::Bin1Proj2Level;
+use talon_math::projections::bin1::{Bin1Proj256, Bin1Proj2Level};
 use talon_math::projections::kane_nelson::KnProjection;
 use talon_math::transcript::{Shake256, Transcript};
 
@@ -17,39 +17,82 @@ use crate::gadget::{
 use crate::params::KestrelStageParams;
 #[cfg(target_arch = "x86_64")]
 use crate::tree_ajtai::shared_ifma_ntt;
-use crate::tree_ajtai::{Q64SisNode, Q64TreeAjtai};
+use crate::tree_ajtai::Q64SisNode;
 #[cfg(target_arch = "x86_64")]
 use talon_math::ring::ifma_ntt::{ifma_p_to_centered_i64, reduce_ifma_acc};
 
-// =============================================================================
-// 6. Core Helpers for 2-Tier Stage Commit, Fold, Bridge Sumcheck, and Tail
-// =============================================================================
+/// Sentinel value in [`SparseOneHotWitness::hot_indices`] denoting an all-zero `(c, t)` row.
+pub const ONE_HOT_ABSENT: u16 = u16::MAX;
 
 /// Compact streaming representation of `num_cols` one-hot binary polynomials of arity
 /// `log2(t_len) + log2(k_len)` (flat index `(c << (log_t + log_k)) | (t << log_k) | k`),
 /// implicitly zero-padded to `m_len >= num_cols * t_len * k_len`.
 ///
 /// For each column `c in 0..num_cols` and cycle `t in 0..t_len`, `hot_indices[c][t]` holds
-/// the hot address `k < k_len`, or `u8::MAX` if that `(c, t)` row is all-zero.
+/// the hot address `k < k_len`, or [`ONE_HOT_ABSENT`] (`u16::MAX`) if that `(c, t)` row is all-zero.
 #[derive(Clone, Debug)]
 pub struct SparseOneHotWitness {
     pub num_cols: usize,
     pub t_len: usize,
     pub k_len: usize,
-    pub hot_indices: Vec<Vec<u8>>,
+    pub hot_indices: Vec<Vec<u16>>,
 }
 
 impl SparseOneHotWitness {
+    /// Validate shape invariants and bounds on every hot index (`hk == ONE_HOT_ABSENT || hk < k_len`).
+    pub fn validate(&self, m_len: usize) {
+        assert!(
+            self.t_len.is_power_of_two() && self.k_len.is_power_of_two(),
+            "SparseOneHotWitness: t_len and k_len must be powers of two"
+        );
+        assert!(
+            self.k_len <= (ONE_HOT_ABSENT as usize),
+            "SparseOneHotWitness: k_len ({}) exceeds u16::MAX sentinel capacity",
+            self.k_len
+        );
+        assert_eq!(
+            self.hot_indices.len(),
+            self.num_cols,
+            "SparseOneHotWitness: hot_indices.len() != num_cols"
+        );
+        let poly_len = self
+            .t_len
+            .checked_mul(self.k_len)
+            .expect("SparseOneHotWitness: t_len * k_len overflow");
+        let total = self
+            .num_cols
+            .checked_mul(poly_len)
+            .expect("SparseOneHotWitness: num_cols * t_len * k_len overflow");
+        assert!(
+            total <= m_len,
+            "SparseOneHotWitness: witness size ({total}) exceeds m_len ({m_len})"
+        );
+        for (c, row) in self.hot_indices.iter().enumerate() {
+            assert_eq!(
+                row.len(),
+                self.t_len,
+                "SparseOneHotWitness: hot_indices[{c}].len() != t_len"
+            );
+            for (t, &hk) in row.iter().enumerate() {
+                assert!(
+                    hk == ONE_HOT_ABSENT || (hk as usize) < self.k_len,
+                    "SparseOneHotWitness: hot_indices[{c}][{t}] = {hk} >= k_len ({})",
+                    self.k_len
+                );
+            }
+        }
+    }
+
     /// Materialize the dense `i64` witness of length `m_len` (used only for small `m_len` or tests).
     pub fn to_dense_i64(&self, m_len: usize) -> Vec<i64> {
+        self.validate(m_len);
         let poly_len = self.t_len * self.k_len;
-        assert!(self.num_cols * poly_len <= m_len);
         let mut w = vec![0i64; m_len];
         for c in 0..self.num_cols {
             let base = c * poly_len;
             let row = &self.hot_indices[c];
             for (t, &hk) in row.iter().enumerate() {
-                if hk != u8::MAX {
+                if hk != ONE_HOT_ABSENT {
                     w[base + t * self.k_len + (hk as usize)] = 1;
                 }
             }
@@ -68,117 +111,42 @@ pub(crate) fn commit_2tier_stage_one_hot(
     let col_scalars = lay.r_i * R128_D;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
+    witness.validate(lay.in_polys * R128_D);
     let poly_scalars = witness.t_len * witness.k_len;
-    assert!(witness.t_len.is_power_of_two() && witness.k_len.is_power_of_two());
-    assert!(witness.k_len <= 256);
-    assert!(witness.num_cols * poly_scalars <= lay.in_polys * R128_D);
     let log_t = witness.t_len.trailing_zeros() as usize;
     let log_k = witness.k_len.trailing_zeros() as usize;
     let log_poly = poly_scalars.trailing_zeros() as usize;
     let t_mask = witness.t_len - 1;
 
-    let leaf_len = st.a_tree.leaf_polys * R128_D;
-    let n_leaves = st.a_tree.n_polys / st.a_tree.leaf_polys;
     let kappa = st.a_tree.kappa;
-
     let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
         .div_euclid(col_scalars)
         .min(lay.m_i);
 
-    let col_nodes: Vec<Q64SisNode> = if let Some(key) = st.a_tree.flat_stream_key() {
-        // L2-hot `rho`-tiled zero-NTT sparse one-hot commit for 0-byte `FlatStream` `a_tree`
-        const ONE_HOT_TILE: usize = 64;
-        let tile_polys = ONE_HOT_TILE.min(lay.r_i);
-        let tile_len = tile_polys * R128_D;
-        let n_tiles = lay.r_i / tile_polys;
-        let mut nodes = vec![Q64SisNode::zero(kappa); active_m];
-        for ti in 0..n_tiles {
-            let rho_base = ti * tile_polys;
-            let a_tile_ext: Vec<[u64; 2 * R128_D]> = par_map_range(kappa * tile_polys, |idx| {
-                let k = idx / tile_polys;
-                let dj = idx % tile_polys;
-                key.gen_poly_ext(k, rho_base + dj)
-            });
-            let tile_ref = &a_tile_ext;
-            let tile_contribs: Vec<Q64SisNode> = par_map_range(active_m, |j| {
+    let key = st.a_tree.flat_stream_key();
+    const ONE_HOT_TILE: usize = 256;
+    let tile_polys = ONE_HOT_TILE.min(lay.r_i);
+    let tile_len = tile_polys * R128_D;
+    let n_tiles = lay.r_i / tile_polys;
+    let mut col_nodes = vec![Q64SisNode::zero(kappa); active_m];
+    for ti in 0..n_tiles {
+        let rho_base = ti * tile_polys;
+        let a_tile_ext: Vec<[u64; 2 * R128_D]> = par_map_range(kappa * tile_polys, |idx| {
+            let k = idx / tile_polys;
+            let dj = idx % tile_polys;
+            key.gen_poly_ext(k, rho_base + dj)
+        });
+        let tile_ref = &a_tile_ext;
+        let chunk_cols = (active_m / (num_threads().max(1) * 2)).clamp(1, 8);
+        par_for_chunks_mut(&mut col_nodes, chunk_cols, |ci, dst_nodes| {
+            let mut ops: Vec<(u16, u8)> = Vec::with_capacity((tile_len >> log_k).max(1));
+            #[cfg(target_arch = "x86_64")]
+            let mut tmp = [0u64; R128_D];
+            for (dj_col, dst_node) in dst_nodes.iter_mut().enumerate() {
+                let j = ci * chunk_cols + dj_col;
                 let leaf_start = j * col_scalars + rho_base * R128_D;
                 let leaf_end = leaf_start + tile_len;
                 if (leaf_start >> log_poly) >= witness.num_cols {
-                    return Q64SisNode::zero(kappa);
-                }
-                let mut ops: Vec<(u16, u8)> = Vec::with_capacity((tile_len >> log_k).max(1));
-                let cyc_start = leaf_start >> log_k;
-                let cyc_end = (leaf_end - 1) >> log_k;
-                for cyc_abs in cyc_start..=cyc_end {
-                    let c = cyc_abs >> log_t;
-                    if c >= witness.num_cols {
-                        break;
-                    }
-                    let t = cyc_abs & t_mask;
-                    let hk = witness.hot_indices[c][t];
-                    if hk != u8::MAX {
-                        let pos_abs = (cyc_abs << log_k) | (hk as usize);
-                        if pos_abs >= leaf_start && pos_abs < leaf_end {
-                            let local = pos_abs - leaf_start;
-                            let poly_idx = (local >> R128_LOG_D) as u16;
-                            let pos = local & (R128_D - 1);
-                            ops.push((poly_idx, (R128_D - pos) as u8));
-                        }
-                    }
-                }
-                if ops.is_empty() {
-                    return Q64SisNode::zero(kappa);
-                }
-                let mut out = Q64SisNode::zero(kappa);
-                #[cfg(target_arch = "x86_64")]
-                if talon_math::arch::avx512::has_avx512_q64() {
-                    for k in 0..kappa {
-                        let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
-                        unsafe {
-                            talon_math::arch::avx512::x86::q64_sparse_leaf_acc_avx512(
-                                row_table,
-                                &ops,
-                                &mut out.polys[k],
-                            );
-                        }
-                    }
-                    return out;
-                }
-                for k in 0..kappa {
-                    let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
-                    let mut acc = [0u128; R128_D];
-                    for &(poly_idx, off) in &ops {
-                        let src = &row_table[poly_idx as usize][off as usize..off as usize + R128_D];
-                        for i in 0..R128_D {
-                            acc[i] += src[i] as u128;
-                        }
-                    }
-                    for i in 0..R128_D {
-                        out.polys[k][i] = q_reduce128(acc[i]);
-                    }
-                }
-                out
-            });
-            for (j, contrib) in tile_contribs.into_iter().enumerate() {
-                for k in 0..kappa {
-                    for i in 0..R128_D {
-                        nodes[j].polys[k][i] = q_add(nodes[j].polys[k][i], contrib.polys[k][i]);
-                    }
-                }
-            }
-        }
-        nodes
-    } else {
-        par_map_range(active_m, |j| {
-            let start_idx = j * col_scalars;
-            let mut ops: Vec<(u16, u8)> = Vec::with_capacity((leaf_len >> log_k).max(1));
-            let mut level: Vec<Q64SisNode> = Vec::with_capacity(n_leaves);
-
-            for li in 0..n_leaves {
-                let leaf_start = start_idx + li * leaf_len;
-                let leaf_end = leaf_start + leaf_len;
-                if (leaf_start >> log_poly) >= witness.num_cols {
-                    level.push(Q64SisNode::zero(kappa));
                     continue;
                 }
                 ops.clear();
@@ -191,7 +159,7 @@ pub(crate) fn commit_2tier_stage_one_hot(
                     }
                     let t = cyc_abs & t_mask;
                     let hk = witness.hot_indices[c][t];
-                    if hk != u8::MAX {
+                    if hk != ONE_HOT_ABSENT {
                         let pos_abs = (cyc_abs << log_k) | (hk as usize);
                         if pos_abs >= leaf_start && pos_abs < leaf_end {
                             let local = pos_abs - leaf_start;
@@ -201,19 +169,43 @@ pub(crate) fn commit_2tier_stage_one_hot(
                         }
                     }
                 }
-                level.push(st.a_tree.commit_leaf_one_hot_ops(&ops));
-            }
-            for lvl in 0..st.a_tree.depth {
-                let half = level.len() / 2;
-                let mut next = Vec::with_capacity(half);
-                for i in 0..half {
-                    next.push(st.a_tree.combine_nodes(lvl, &level[2 * i], &level[2 * i + 1]));
+                if ops.is_empty() {
+                    continue;
                 }
-                level = next;
+                #[cfg(target_arch = "x86_64")]
+                if talon_math::arch::avx512::has_avx512_q64() {
+                    for k in 0..kappa {
+                        let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
+                        unsafe {
+                            talon_math::arch::avx512::x86::q64_sparse_leaf_acc_avx512(
+                                row_table, &ops, &mut tmp,
+                            );
+                        }
+                        let dst = &mut dst_node.polys[k];
+                        for i in 0..R128_D {
+                            dst[i] = q_add(dst[i], tmp[i]);
+                        }
+                    }
+                    continue;
+                }
+                for k in 0..kappa {
+                    let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
+                    let mut acc = [0u128; R128_D];
+                    for &(poly_idx, off) in &ops {
+                        let src =
+                            &row_table[poly_idx as usize][off as usize..off as usize + R128_D];
+                        for i in 0..R128_D {
+                            acc[i] += src[i] as u128;
+                        }
+                    }
+                    let dst = &mut dst_node.polys[k];
+                    for i in 0..R128_D {
+                        dst[i] = q_add(dst[i], q_reduce128(acc[i]));
+                    }
+                }
             }
-            level.into_iter().next().unwrap()
-        })
-    };
+        });
+    }
 
     let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(active_m, |j| {
         let node = &col_nodes[j];
@@ -263,6 +255,7 @@ pub(crate) fn compute_stage_zs_one_hot(
     m_i: usize,
     r_poly: &[Q64Ext],
 ) -> Vec<[Q64Ext; R128_D]> {
+    witness.validate(r_i * m_i * R128_D);
     let eq_poly = build_eq_table_q64_lsb(r_poly);
     debug_assert_eq!(eq_poly.len(), r_i);
     let col_scalars = r_i * R128_D;
@@ -287,7 +280,7 @@ pub(crate) fn compute_stage_zs_one_hot(
             }
             let t = cyc_abs & t_mask;
             let hk = witness.hot_indices[c][t];
-            if hk != u8::MAX {
+            if hk != ONE_HOT_ABSENT {
                 let pos_abs = (cyc_abs << log_k) | (hk as usize);
                 if pos_abs >= start_idx && pos_abs < end_idx {
                     let local = pos_abs - start_idx;
@@ -318,6 +311,7 @@ pub(crate) fn fold_and_decompose_w_one_hot(
     ell_w: usize,
     ell_w_pad: usize,
 ) -> Vec<i64> {
+    witness.validate(r_i * m_i * R128_D);
     let col_scalars = r_i * R128_D;
     let poly_scalars = witness.t_len * witness.k_len;
     let log_t = witness.t_len.trailing_zeros() as usize;
@@ -326,6 +320,10 @@ pub(crate) fn fold_and_decompose_w_one_hot(
     let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
         .div_euclid(col_scalars)
         .min(m_i);
+    assert!(
+        active_m <= (u16::MAX as usize),
+        "fold_and_decompose_w_one_hot: active_m exceeds u16 column index capacity"
+    );
 
     // Prebuild doubled `[-c_j || +c_j]` `i32` tables (`active_m * 1 KiB`, L2-resident!)
     let mut cs_ext = vec![[0i32; 2 * R128_D]; active_m];
@@ -339,7 +337,6 @@ pub(crate) fn fold_and_decompose_w_one_hot(
         }
     }
 
-    // Tile rows in blocks of `TILE = 64` so each column read streams 512 contiguous bytes from `hot_indices`!
     const TILE: usize = 64;
     let tile_rows = TILE.min(r_i);
     let n_tiles = r_i / tile_rows;
@@ -363,7 +360,7 @@ pub(crate) fn fold_and_decompose_w_one_hot(
                 }
                 let t = cyc_abs & t_mask;
                 let hk = witness.hot_indices[c][t];
-                if hk != u8::MAX {
+                if hk != ONE_HOT_ABSENT {
                     let pos_abs = (cyc_abs << log_k) | (hk as usize);
                     if pos_abs >= block_start && pos_abs < block_end {
                         let local = pos_abs - block_start;
@@ -889,7 +886,9 @@ pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
     z_hat
 }
 
-/// Build the Stage `i` Bridge linear vector (Terms 1–4, excluding KN Term 5) over `F_{q^2}^{out_polys * 128}`.
+/// Build the Stage `i` Bridge linear vector (Terms 0–5: `B`, `A`, `Z`, `claim`, `B_z` at `g4`,
+/// and optional direct `Bin1_w * G_w(w_hat)` at `g5`, excluding `W_{i+1}` Term 6 at `g6`)
+/// over `F_{q^2}^{out_polys * 128}`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bridge_linear_vec_core(
     st: &KestrelStageParams,
@@ -897,8 +896,10 @@ pub(crate) fn build_bridge_linear_vec_core(
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     gamma: Q64Ext,
 ) -> Vec<Q64Ext> {
     let lay = &st.layout;
@@ -908,6 +909,8 @@ pub(crate) fn build_bridge_linear_vec_core(
     let g1 = gamma;
     let g2 = g1.mul(gamma);
     let g3 = g2.mul(gamma);
+    let g4 = g3.mul(gamma);
+    let g5 = g4.mul(gamma);
 
     let log_r = lay.r_i.trailing_zeros() as usize;
     let r_coeff = &r_cur[..R128_LOG_D];
@@ -917,27 +920,38 @@ pub(crate) fn build_bridge_linear_vec_core(
     let eq_poly = build_eq_table_q64_lsb(r_poly);
     let eq_col = build_eq_table_q64_lsb(r_col);
 
-    // ---- 1. `w_block`: Term 2 (`g1 * A_i^T alpha_a`) + Term 3 (`g2 * eq(r_poly) (x) alpha_z`) ----
+    // ---- 1. `w_block`: Term 1 (`g1 * A_i^T alpha_a`) + Term 2 (`g2 * eq(r_poly) (x) alpha_z`) + Term 5 (`g5 * Pi_w^T eta_w`) ----
     let a_t_alpha = st.a_tree.expand_transpose_q64(alpha_a);
-    let w_off = lay.w_block.offset * R128_D;
     let r_scalars = lay.r_i * R128_D;
+    let pi_w_t: Option<Vec<Q64Ext>> = bin1_w.map(|(bw, eta_w)| {
+        let mut buf = vec![Q64Ext::ZERO; r_scalars];
+        bw.add_scaled_transpose_into_q64(&mut buf, eta_w, g5);
+        buf
+    });
+    let w_off = lay.w_block.offset * R128_D;
     for l in 0..lay.ell_w {
         let pow_l = B8_POWS_U64[l];
         let g1_pow = g1.scale_base(pow_l);
         let g2_pow = g2.scale_base(pow_l);
         let dst = &mut l_vec[w_off + l * r_scalars..w_off + (l + 1) * r_scalars];
+        let pi_ref = pi_w_t.as_deref();
         par_for_chunks_mut(dst, R128_D, |rho, row| {
             let e_rho = eq_poly[rho].mul(g2_pow);
             let a_row = &a_t_alpha[rho * R128_D..(rho + 1) * R128_D];
+            let pw_row = pi_ref.map(|v| &v[rho * R128_D..(rho + 1) * R128_D]);
             for coeff in 0..R128_D {
-                row[coeff] = row[coeff]
+                let mut acc = row[coeff]
                     .add(a_row[coeff].mul(g1_pow))
                     .add(e_rho.mul(alpha_z[coeff]));
+                if let Some(pr) = pw_row {
+                    acc = acc.add(pr[coeff].scale_base(pow_l));
+                }
+                row[coeff] = acc;
             }
         });
     }
 
-    // ---- 2a. `t_block` (`k = 0..kappa_a`): Term 1 (`B_a^T alpha_b`) + Term 2 (`-g1 * G * c_i^adj alpha_a`) ----
+    // ---- 2a. `t_block` (`k = 0..kappa_a`): Term 0 (`B_a^T alpha_b`) + Term 1 (`-g1 * G * c_i^adj alpha_a`) ----
     let b_t_alpha = match alpha_b_right {
         Some(abr) => st.b_tree.expand_transpose_split_q64(alpha_b, abr),
         None => st.b_tree.expand_transpose_q64(alpha_b),
@@ -989,9 +1003,13 @@ pub(crate) fn build_bridge_linear_vec_core(
         });
     }
 
-    // ---- 3. `z_block`: Term 3 (`-g2 * c_i^adj alpha_z`) + Term 4 (`g3 * eq(r_col) (x) eq(r_coeff)`) ----
+    // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + Term 4 (`g4 * B_z^T alpha_bz`) ----
+    let bz_t_alpha = st.b_z_tree.expand_transpose_q64(alpha_bz);
     let z_off = lay.z_block.offset * R128_D;
     let z_scalars = lay.z_block.size * R128_D;
+    for i in 0..z_scalars {
+        l_vec[z_off + i] = l_vec[z_off + i].add(g4.mul(bz_t_alpha[i]));
+    }
     let col_z_scalars = 2 * KR_ELL_G * R128_D;
     let neg_g2 = g2.neg();
     let u_ext = Q64Ext { c0: 0, c1: 1 };
@@ -1025,8 +1043,10 @@ pub(crate) fn build_bridge_linear_vec(
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     kn: &KnProjection,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1037,14 +1057,17 @@ pub(crate) fn build_bridge_linear_vec(
         r_cur,
         alpha_b,
         alpha_b_right,
+        alpha_bz,
         alpha_a,
         alpha_z,
+        bin1_w,
         gamma,
     );
     let g2 = gamma.mul(gamma);
-    let g4 = g2.mul(g2);
-    // ---- 4. Term 5: `g4 * Pi_{i+1}^T eta_{i+1}` across active prefix ----
-    kn.add_scaled_transpose_into(&mut l_vec, eta_next, g4);
+    let g3 = g2.mul(gamma);
+    let g6 = g3.mul(g3);
+    // ---- 4. Term 6: `g6 * Pi_{i+1}^T eta_{i+1}` across active prefix ----
+    kn.add_scaled_transpose_into(&mut l_vec, eta_next, g6);
     l_vec
 }
 
@@ -1055,8 +1078,10 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     bin1: &Bin1Proj2Level,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1067,17 +1092,20 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
         r_cur,
         alpha_b,
         alpha_b_right,
+        alpha_bz,
         alpha_a,
         alpha_z,
+        bin1_w,
         gamma,
     );
     let g2 = gamma.mul(gamma);
-    let g4 = g2.mul(g2);
-    bin1.add_scaled_transpose_into_q64(&mut l_vec, eta_next, g4);
+    let g3 = g2.mul(gamma);
+    let g6 = g3.mul(g3);
+    bin1.add_scaled_transpose_into_q64(&mut l_vec, eta_next, g6);
     l_vec
 }
 
-/// Verifier-side $O(\log N)$ evaluation of Bridge `i` Terms 1–4 (excluding KN Term 5).
+/// Verifier-side evaluation of Bridge `i` Terms 0–5 (excluding `W_{i+1}` projection Term 6 at `g6`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bridge_linear_at_core(
     st: &KestrelStageParams,
@@ -1086,14 +1114,18 @@ pub(crate) fn eval_bridge_linear_at_core(
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     gamma: Q64Ext,
 ) -> Q64Ext {
     let lay = &st.layout;
     let g1 = gamma;
     let g2 = g1.mul(gamma);
     let g3 = g2.mul(gamma);
+    let g4 = g3.mul(gamma);
+    let g5 = g4.mul(gamma);
 
     let r_next_coeff = &r_next[..R128_LOG_D];
     let r_next_poly = &r_next[R128_LOG_D..];
@@ -1106,7 +1138,6 @@ pub(crate) fn eval_bridge_linear_at_core(
     let r_cur_poly = &r_cur[R128_LOG_D..R128_LOG_D + log_r];
     let r_cur_col = &r_cur[R128_LOG_D + log_r..];
 
-    // Helper: compute `<c_comb * eq(r_next_coeff), target>` using AVX-512 negacyclic conv-dot!
     let eval_combined_c_adj = |r_j: &[Q64Ext], target: &[Q64Ext]| -> Q64Ext {
         let eq_j = build_eq_table_q64_lsb(r_j);
         let mut c_comb = [Q64Ext::ZERO; R128_D];
@@ -1126,7 +1157,6 @@ pub(crate) fn eval_bridge_linear_at_core(
         negacyclic_conv_dot_q64ext(&c_comb, &eq_next_coeff, &eq_nc_c0, &eq_nc_c1, target_arr)
     };
 
-    // Run independent `w_block` (`a_tree`), `t_block` (`b_tree`), and `tb_block + z_block` in parallel!
     let eval_w_block = || -> Q64Ext {
         let b = lay.w_block.log_size;
         let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.w_block.offset >> b);
@@ -1146,9 +1176,12 @@ pub(crate) fn eval_bridge_linear_at_core(
         }
         let z_eval = eq_rho.mul(az_dot.finalize());
 
-        blk_eq
-            .mul(limb_w)
-            .mul(g1.mul(a_eval).add(g2.mul(z_eval)))
+        let mut inner = g1.mul(a_eval).add(g2.mul(z_eval));
+        if let Some((bw, eta_w)) = bin1_w {
+            let pw_eval = bw.eval_transpose_at_q64(eta_w, &r_a);
+            inner = inner.add(g5.mul(pw_eval));
+        }
+        blk_eq.mul(limb_w).mul(inner)
     };
 
     let eval_t_block = || -> Q64Ext {
@@ -1224,6 +1257,11 @@ pub(crate) fn eval_bridge_linear_at_core(
             let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
             debug_assert_eq!(r_j.len(), log_m);
 
+            let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
+            r_bz.extend_from_slice(r_next_coeff);
+            r_bz.extend_from_slice(&r_next_poly[..b]);
+            let bz_eval = st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz);
+
             let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
             let u_ext = Q64Ext { c0: 0, c1: 1 };
             let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
@@ -1232,10 +1270,10 @@ pub(crate) fn eval_bridge_linear_at_core(
             let t4_eval =
                 eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
 
-            let z_contrib = blk_eq
-                .mul(gad_l)
-                .mul(s_weight)
-                .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval)));
+            let z_contrib = blk_eq.mul(
+                g4.mul(bz_eval)
+                    .add(gad_l.mul(s_weight).mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval)))),
+            );
             sub_tot = sub_tot.add(z_contrib);
         }
         sub_tot
@@ -1245,7 +1283,7 @@ pub(crate) fn eval_bridge_linear_at_core(
     w_c.add(t_c).add(tbz_c)
 }
 
-/// Verifier-side $O(\log N)$ + KN evaluation of `L_i~(r_next)` for Bridge `i` sumcheck!
+/// Verifier-side evaluation of `L_i~(r_next)` for Bridge `i` sumcheck (KN)!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bridge_linear_at(
     st: &KestrelStageParams,
@@ -1254,8 +1292,10 @@ pub(crate) fn eval_bridge_linear_at(
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     kn: &KnProjection,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1269,16 +1309,19 @@ pub(crate) fn eval_bridge_linear_at(
                 r_next,
                 alpha_b,
                 alpha_b_right,
+                alpha_bz,
                 alpha_a,
                 alpha_z,
+                bin1_w,
                 gamma,
             )
         },
         || kn.eval_transpose_at_q64(eta_next, r_next),
     );
     let g2 = gamma.mul(gamma);
-    let g4 = g2.mul(g2);
-    core.add(g4.mul(kn_eval))
+    let g3 = g2.mul(gamma);
+    let g6 = g3.mul(g3);
+    core.add(g6.mul(kn_eval))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,8 +1332,10 @@ pub(crate) fn eval_bridge_linear_at_bin1_2l(
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
     alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
+    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
     bin1: &Bin1Proj2Level,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1304,41 +1349,19 @@ pub(crate) fn eval_bridge_linear_at_bin1_2l(
                 r_next,
                 alpha_b,
                 alpha_b_right,
+                alpha_bz,
                 alpha_a,
                 alpha_z,
+                bin1_w,
                 gamma,
             )
         },
         || bin1.eval_transpose_at_q64(eta_next, r_next),
     );
     let g2 = gamma.mul(gamma);
-    let g4 = g2.mul(g2);
-    core.add(g4.mul(b_eval))
-}
-
-/// Derive the last chunk node `u_{k-1}` from parent `u_cur` and `u_0..u_{k-2}` in a `k`-way (`k in {2, 4}`) Tree-Ajtai fold!
-pub(crate) fn derive_last_tail_node(
-    tree: &Q64TreeAjtai,
-    cur_depth: usize,
-    u_cur: &Q64SisNode,
-    chunk_nodes: &[Q64SisNode],
-    k: usize,
-) -> Q64SisNode {
-    match k {
-        2 => {
-            debug_assert_eq!(chunk_nodes.len(), 1);
-            let m0_u0 = tree.apply_m0_node(cur_depth - 1, &chunk_nodes[0]);
-            u_cur.sub(&m0_u0)
-        }
-        4 => {
-            debug_assert_eq!(chunk_nodes.len(), 3);
-            let u_left = tree.combine_nodes(cur_depth - 2, &chunk_nodes[0], &chunk_nodes[1]);
-            let m0_left = tree.apply_m0_node(cur_depth - 1, &u_left);
-            let m0_u2 = tree.apply_m0_node(cur_depth - 2, &chunk_nodes[2]);
-            u_cur.sub(&m0_left).sub(&m0_u2)
-        }
-        _ => panic!("unsupported tail arity {}", k),
-    }
+    let g3 = g2.mul(gamma);
+    let g6 = g3.mul(g3);
+    core.add(g6.mul(b_eval))
 }
 
 /// Fold `k` nodes `u_0 + sum_{j=1}^{k-1} c_j * u_j (mod q)`.

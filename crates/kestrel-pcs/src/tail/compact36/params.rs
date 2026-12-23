@@ -1,4 +1,4 @@
-//! `CompactTailParams`, `CompactStageParams`, `CompactPolyBlock`, and Core-SVP sizing.
+//! `CompactTailParams`, `CompactStageParams`, `CompactPolyBlock`, and strict Core-SVP sizing.
 
 use super::tree::*;
 use super::{CT_ELL_TH, CT_ELL_W};
@@ -6,28 +6,27 @@ use std::sync::Arc;
 
 use talon_math::projections::kane_nelson::KN_SOUNDNESS_FACTOR;
 use talon_math::ring::r64_q36::{
-    Challenge64,
-    PartialNtt64Q36, CHALLENGE64_OP_BOUND,
-    Q36_BITS, Q36_P, R64_D,
+    Challenge64, PartialNtt64Q36, CHALLENGE64_OP_BOUND, Q36_BITS, Q36_P, R64_D,
 };
 
 use crate::params::KestrelProfile;
 use crate::tail::core_svp_bits_generic;
 
-
 // =============================================================================
-// 2. Core-SVP Security Calculator & Compact Tail Layout
+// 2. Core-SVP Security Calculator & Compact36 Tail Layout
 // =============================================================================
 
-/// Exact BKZ Core-SVP `(pq_bits, classical_bits)` for MSIS dimension `n_sis`, `log2_beta`, `log2_q`.
-pub(crate) fn min_kappa_q36(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
-    for k in 4..=48 {
+pub(crate) fn min_kappa_q36(log2_beta: f64, min_cl: f64, min_pq: f64) -> Option<usize> {
+    if !log2_beta.is_finite() || log2_beta >= Q36_BITS as f64 {
+        return None;
+    }
+    for k in 4..=64 {
         let (pq, cl) = core_svp_bits_generic(k * R64_D, log2_beta, Q36_BITS as f64);
         if cl >= min_cl && pq >= min_pq {
-            return k;
+            return Some(k);
         }
     }
-    48
+    None
 }
 
 /// Power-of-2 aligned block descriptor inside `S_next` (`offset` is a multiple of `size`).
@@ -50,12 +49,6 @@ impl CompactPolyBlock {
 }
 
 /// Parameters for one compact 2-tier Kestrel stage over $(R_{64}, q_{36}, \F_{q_{36}^4})$.
-///
-/// Reshapes `in_polys` (power of 2, of which only the first `r_active` rows of `n_i` polys are active)
-/// into `r_i × n_i`, commits rows with `a_tree` (rank `k1`), folds into `w_hat` (`n_i * 2` base-$2^8$
-/// polys), decomposes `t_0..t_{r_active-1}` (base-$2^9$, `4` digits) and `Z_0..Z_{r_active-1}`
-/// (`4 * 4 = 16` base-$2^9$ polys/row), and packs all blocks cleanly into power-of-2-aligned slots of
-/// `S_next` (`out_polys`).
 #[derive(Clone)]
 pub struct CompactStageParams {
     pub in_polys: usize,
@@ -64,40 +57,37 @@ pub struct CompactStageParams {
     pub n_i: usize,
     pub k1: usize,
     pub k2: usize,
-    /// Power-of-2 row count chunks partitioning `0..r_active` (e.g. `[8]` for 8, `[4, 1]` for 5).
-    pub row_chunks: Vec<(usize, usize)>, // (row_start, chunk_len = power of 2)
-    /// Power-of-2 `k1` row chunks partitioning `0..k1` (e.g. `[16, 1]` for 17, `[16]` for 16).
-    pub k1_chunks: Vec<(usize, usize)>, // (k_start, k_len = power of 2)
+    pub k_z: usize,
+    pub row_chunks: Vec<(usize, usize)>,
+    pub k1_chunks: Vec<(usize, usize)>,
     pub w_block: CompactPolyBlock,
-    /// One power-of-2 aligned block per `(row_chunk_idx, k1_chunk_idx)` storing `t_hat`.
     pub t_blocks: Vec<(usize, usize, CompactPolyBlock)>,
-    /// One power-of-2 aligned block per `row_chunk_idx` storing `z_hat`.
     pub z_blocks: Vec<(usize, CompactPolyBlock)>,
     pub active_polys: usize,
     pub out_polys: usize,
     pub beta_in: u128,
+    /// Enforced $\ell_2$ bound on reconstructed `w_folded = G_w(w_hat)` certified via `Kn32x32` `y_w`.
+    pub beta_w: u128,
     pub beta_next: u128,
     pub a_tree: Q36TreeAjtai,
-    /// Commits `t_hat` packed tightly into `t_tree_polys` (rank `k2`), ordered by `(row_chunk, k1_chunk)`.
     pub b_tree: Q36TreeAjtai,
+    /// Pre-challenge commitment matrix binding `z_hat` strictly before `fold_c` (CRIT-1).
+    pub b_z_tree: Q36TreeAjtai,
     pub t_tree_offsets: Vec<usize>,
+    pub z_tree_offsets: Vec<usize>,
 }
 
-/// Complete parameters for the Pure-$\KN(32, 32)$ 36-bit Compact Tail.
+/// Complete parameters for the Pure-$\KN(32, 32)$ 36-bit Flat Compact Tail.
 #[derive(Clone)]
 pub struct CompactTailParams {
     pub ntt: Arc<PartialNtt64Q36>,
-    /// Initial scalar length $N_0 = \texttt{in\_polys\_r64} \cdot 64$ (power of 2).
     pub n_scalars: usize,
     pub in_polys_r64: usize,
-    /// Maximum allowed $|S_{b,a}|$ for each limb-bridge dot product (`< Q36_P / 2`).
     pub max_limb_dot: u128,
-    /// Enforced $\ell_2$ norm bound $\beta_0$ on `W_0`.
     pub beta_0: u128,
-    /// Two compact 2-tier stages (`R0`, `R1`) when `in_polys_r64 >= 2048` (or fewer for smaller `M`).
     pub stages: Vec<CompactStageParams>,
-    /// Final 1-tier Tree-Ajtai leaf (`leaf_tree` commits `S_last` of length `leaf_in_polys`, folded `leaf_arity`-way).
-    pub leaf_tree: Q36TreeAjtai,
+    /// Flat unstructured Ajtai matrix committing each of the `leaf_arity` chunks (`leaf_polys` width).
+    pub leaf_mat: Q36TreeAjtai,
     pub leaf_arity: usize,
     pub leaf_polys: usize,
     pub leaf_kappa: usize,
@@ -120,8 +110,6 @@ pub(crate) fn decompose_pow2_chunks(n: usize) -> Vec<(usize, usize)> {
 }
 
 impl CompactTailParams {
-    /// Setup the Pure-$\KN(32, 32)$ 36-bit Compact Tail for `n_scalars` (power of 2, `>= 4096`)
-    /// with security matching `profile`.
     pub fn setup(
         seed: &[u8; 32],
         n_scalars: usize,
@@ -139,11 +127,10 @@ impl CompactTailParams {
         };
 
         let beta_0 = ((n_scalars as f64).sqrt() * init_rms * 1.35).ceil() as u128;
-        // Limb bridge bound: |S_{b,a}| <= 128 * sqrt(N_0) * beta_0 (plus generous slack for honest, still << Q36_P/2)
         let max_limb_dot = (128.0 * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
-        debug_assert!(
-            max_limb_dot * KN_SOUNDNESS_FACTOR < (Q36_P as u128) / 2,
-            "limb bridge would wrap mod Q36_P!"
+        assert!(
+            max_limb_dot.checked_mul(KN_SOUNDNESS_FACTOR).is_some_and(|v| v < (Q36_P as u128) / 2),
+            "compact36 limb bridge would wrap mod Q36_P!"
         );
 
         let mut stages = Vec::new();
@@ -152,23 +139,25 @@ impl CompactTailParams {
         let mut cur_rms = init_rms;
         let mut st_idx = 0usize;
 
-        // Add compact 2-tier stages while `cur_active_polys > 1024` (for N_0 = 131,072 -> 2048p: runs R0 and R1!)
         while cur_active_polys > 1024 && st_idx < 3 {
             let r_i = 8usize.min(cur_in_polys / 16).max(4);
             let n_i = cur_in_polys / r_i;
             let r_active = cur_active_polys.div_ceil(n_i);
-            let beta_in = (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.35).ceil() as u128;
+            let beta_in =
+                (((cur_active_polys * R64_D) as f64).sqrt() * cur_rms * 1.35).ceil() as u128;
 
-            // Folded witness RMS: W_0 + sum_{j=1}^{r_active-1} c_j * W_j, ||c_j||_2^2 = 72
             let rms_z = cur_rms * (1.0 + ((r_active - 1) * Challenge64::L2_SQ) as f64).sqrt();
-            let beta_z = ((n_i * R64_D) as f64).sqrt() * rms_z * 1.35;
-            let ext_a = 8.0 * (CHALLENGE64_OP_BOUND as f64) * (KN_SOUNDNESS_FACTOR as f64) * beta_z;
-            let k1 = min_kappa_q36(ext_a.log2(), min_cl, min_pq);
+            let beta_w = (((n_i * R64_D) as f64).sqrt() * rms_z * 1.35).ceil() as u128;
+            let ext_a = 8.0
+                * (CHALLENGE64_OP_BOUND as f64)
+                * (KN_SOUNDNESS_FACTOR as f64)
+                * (beta_w as f64);
+            let k1 = min_kappa_q36(ext_a.log2(), min_cl, min_pq)
+                .expect("compact36: infeasible k1 for profile Core-SVP");
 
             let row_chunks = decompose_pow2_chunks(r_active);
             let k1_chunks = decompose_pow2_chunks(k1);
 
-            // Collect all power-of-2 blocks and sort descending by size so every offset is naturally aligned!
             #[derive(Clone, Copy)]
             enum BlkKind {
                 W,
@@ -204,21 +193,29 @@ impl CompactTailParams {
                 break;
             }
 
-            // Compute exact RMS of S_next: w_hat in [-128,128] (rms 74), t_hat & z_hat in [-256,256] (rms 148)
             let nw = (n_i * CT_ELL_W) as f64;
             let ntz = (active_next - n_i * CT_ELL_W) as f64;
             let rms_w = 128.0 / 3.0f64.sqrt();
             let rms_tz = 256.0 / 3.0f64.sqrt();
-            let rms_next = ((nw * rms_w * rms_w + ntz * rms_tz * rms_tz) / (active_next as f64)).sqrt();
-            let beta_next = (((active_next * R64_D) as f64).sqrt() * rms_next * 1.35).ceil() as u128;
+            let rms_next =
+                ((nw * rms_w * rms_w + ntz * rms_tz * rms_tz) / (active_next as f64)).sqrt();
+            let beta_next =
+                (((active_next * R64_D) as f64).sqrt() * rms_next * 1.35).ceil() as u128;
 
-            // Size B_tree (`k2`) to bind `t_hat` (norm <= 2 * 5 * beta_t_hat)
-            let t_total_polys: usize = t_blocks.iter().map(|(_, _, b)| b.size).sum();
-            let beta_t_hat = ((t_total_polys * R64_D) as f64).sqrt() * rms_tz * 1.35;
-            let ext_b = 2.0 * (KN_SOUNDNESS_FACTOR as f64) * beta_t_hat;
-            let k2 = min_kappa_q36(ext_b.log2(), min_cl, min_pq);
+            // Unconditional Lemma 4.4 no-wrap check on G_w(w_hat) mod Q36_P!
+            let gw_op = (1.0 + 256.0 * 256.0f64).sqrt();
+            assert!(
+                gw_op * (KN_SOUNDNESS_FACTOR as f64) * (beta_next as f64) < (Q36_P as f64) / 2.0,
+                "compact36 stage {st_idx}: G_w(w_hat) could wrap mod Q36_P!"
+            );
 
-            // Pack t_blocks contiguously inside B_tree (`t_tree_polys = t_total_polys.next_power_of_two()`)
+            // Strictly size b_tree (k2) and b_z_tree (k_z) on verifier-enforced `2 * KN_SOUNDNESS_FACTOR * beta_next`!
+            let ext_b = 2.0 * (KN_SOUNDNESS_FACTOR as f64) * (beta_next as f64);
+            let k2 = min_kappa_q36(ext_b.log2(), min_cl, min_pq)
+                .expect("compact36: infeasible k2 for profile Core-SVP");
+            let k_z = k2;
+
+            t_blocks.sort_by_key(|b| std::cmp::Reverse(b.2.size));
             let mut t_tree_offsets = Vec::with_capacity(t_blocks.len());
             let mut t_cur = 0usize;
             for (_, _, blk) in &t_blocks {
@@ -228,21 +225,36 @@ impl CompactTailParams {
             }
             let t_tree_polys = t_cur.next_power_of_two();
 
+            z_blocks.sort_by_key(|b| std::cmp::Reverse(b.1.size));
+            let mut z_tree_offsets = Vec::with_capacity(z_blocks.len());
+            let mut z_cur = 0usize;
+            for (_, blk) in &z_blocks {
+                debug_assert_eq!(z_cur % blk.size, 0);
+                z_tree_offsets.push(z_cur);
+                z_cur += blk.size;
+            }
+            let z_tree_polys = z_cur.next_power_of_two();
+
             let a_tree = Q36TreeAjtai::setup(
                 Arc::clone(&ntt),
                 seed,
-                0xC36A_0000 + (st_idx as u64) * 2,
+                0xC36A_0000 + (st_idx as u64) * 3,
                 k1,
                 n_i,
-                32usize.min(n_i),
             );
             let b_tree = Q36TreeAjtai::setup(
                 Arc::clone(&ntt),
                 seed,
-                0xC36A_0000 + (st_idx as u64) * 2 + 1,
+                0xC36A_0000 + (st_idx as u64) * 3 + 1,
                 k2,
                 t_tree_polys,
-                32usize.min(t_tree_polys),
+            );
+            let b_z_tree = Q36TreeAjtai::setup(
+                Arc::clone(&ntt),
+                seed,
+                0xC36A_0000 + (st_idx as u64) * 3 + 2,
+                k_z,
+                z_tree_polys,
             );
 
             stages.push(CompactStageParams {
@@ -252,6 +264,7 @@ impl CompactTailParams {
                 n_i,
                 k1,
                 k2,
+                k_z,
                 row_chunks,
                 k1_chunks,
                 w_block,
@@ -260,10 +273,13 @@ impl CompactTailParams {
                 active_polys: active_next,
                 out_polys,
                 beta_in,
+                beta_w,
                 beta_next,
                 a_tree,
                 b_tree,
+                b_z_tree,
                 t_tree_offsets,
+                z_tree_offsets,
             });
 
             cur_in_polys = out_polys;
@@ -272,20 +288,25 @@ impl CompactTailParams {
             st_idx += 1;
         }
 
-        // Final 1-tier Tree-Ajtai leaf on `cur_in_polys` (typically 1024 -> 4 × 256!)
-        let leaf_arity = if cur_in_polys >= 512 { 4 } else if cur_in_polys >= 128 { 2 } else { 1 };
+        let leaf_arity = if cur_in_polys >= 512 {
+            4
+        } else if cur_in_polys >= 128 {
+            2
+        } else {
+            1
+        };
         let leaf_polys = cur_in_polys / leaf_arity;
         let rms_leaf = cur_rms * (1.0 + ((leaf_arity - 1) * Challenge64::L2_SQ) as f64).sqrt();
         let leaf_beta = (((leaf_polys * R64_D) as f64).sqrt() * rms_leaf * 1.45).ceil() as u128;
         let ext_leaf = 8.0 * (CHALLENGE64_OP_BOUND as f64) * (leaf_beta as f64);
-        let leaf_kappa = min_kappa_q36(ext_leaf.log2(), min_cl, min_pq);
-        let leaf_tree = Q36TreeAjtai::setup(
+        let leaf_kappa = min_kappa_q36(ext_leaf.log2(), min_cl, min_pq)
+            .expect("compact36: infeasible leaf_kappa for profile Core-SVP");
+        let leaf_mat = Q36TreeAjtai::setup(
             Arc::clone(&ntt),
             seed,
             0xC36F_0000,
             leaf_kappa,
-            cur_in_polys,
-            32usize.min(leaf_polys),
+            leaf_polys,
         );
 
         Self {
@@ -295,7 +316,7 @@ impl CompactTailParams {
             max_limb_dot,
             beta_0,
             stages,
-            leaf_tree,
+            leaf_mat,
             leaf_arity,
             leaf_polys,
             leaf_kappa,
@@ -303,15 +324,15 @@ impl CompactTailParams {
         }
     }
 
-    /// Minimum `(pq_bits, classical_bits)` Core-SVP security across ALL MSIS instances in the compact tail.
+    /// Minimum `(pq_bits, classical_bits)` Core-SVP security across ALL flat MSIS instances in the compact36 tail.
     pub fn core_svp_bits(&self) -> (f64, f64) {
         let mut min_pq = f64::INFINITY;
         let mut min_cl = f64::INFINITY;
         for st in &self.stages {
-            let rms_in = (st.beta_in as f64) / (((st.in_polys.min(self.in_polys_r64) * R64_D) as f64).sqrt() * 1.35);
-            let rms_z = rms_in * (1.0 + ((st.r_active - 1) * Challenge64::L2_SQ) as f64).sqrt();
-            let beta_z = ((st.n_i * R64_D) as f64).sqrt() * rms_z * 1.35;
-            let ext_a = 8.0 * (CHALLENGE64_OP_BOUND as f64) * (KN_SOUNDNESS_FACTOR as f64) * beta_z;
+            let ext_a = 8.0
+                * (CHALLENGE64_OP_BOUND as f64)
+                * (KN_SOUNDNESS_FACTOR as f64)
+                * (st.beta_w as f64);
             let (pq_a, cl_a) = core_svp_bits_generic(st.k1 * R64_D, ext_a.log2(), Q36_BITS as f64);
             min_pq = min_pq.min(pq_a);
             min_cl = min_cl.min(cl_a);
@@ -320,10 +341,14 @@ impl CompactTailParams {
             let (pq_b, cl_b) = core_svp_bits_generic(st.k2 * R64_D, ext_b.log2(), Q36_BITS as f64);
             min_pq = min_pq.min(pq_b);
             min_cl = min_cl.min(cl_b);
+
+            let (pq_z, cl_z) = core_svp_bits_generic(st.k_z * R64_D, ext_b.log2(), Q36_BITS as f64);
+            min_pq = min_pq.min(pq_z);
+            min_cl = min_cl.min(cl_z);
         }
         let ext_leaf = 8.0 * (CHALLENGE64_OP_BOUND as f64) * (self.leaf_beta as f64);
-        let (pq_l, cl_l) = core_svp_bits_generic(self.leaf_kappa * R64_D, ext_leaf.log2(), Q36_BITS as f64);
+        let (pq_l, cl_l) =
+            core_svp_bits_generic(self.leaf_kappa * R64_D, ext_leaf.log2(), Q36_BITS as f64);
         (min_pq.min(pq_l), min_cl.min(cl_l))
     }
 }
-
