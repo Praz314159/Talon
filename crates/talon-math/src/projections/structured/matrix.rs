@@ -1,7 +1,7 @@
 //! Block-sparse Kane–Nelson matrix primitive (`KaneNelsonMatrix`).
 
 use crate::field::ext_field::{ExtAcc, ExtElem, ExtFieldParams};
-use crate::transcript::FastPrng;
+use crate::transcript::Shake256;
 
 /// One Kane-Nelson block-sparse matrix `Psi in {-1, 0, +1}^{n_out x n_in}`:
 /// Column `col in [n_in]` has exactly `s` nonzeros: for each block `b in [s]`,
@@ -21,8 +21,9 @@ pub struct KaneNelsonMatrix {
 impl KaneNelsonMatrix {
     pub fn from_seed(seed: &[u8; 32], stream_id: u64, n_in: usize, n_out: usize, s: usize) -> Self {
         assert!(s >= 1 && n_out >= s && n_out.is_multiple_of(s), "n_out must be divisible by s");
+        assert!(n_out <= 65536, "KaneNelsonMatrix: n_out ({n_out}) exceeds u16 row_idx limit 65536");
         let block_size = n_out / s;
-        let mut prng = FastPrng::from_seed(seed, stream_id);
+        let mut xof = Shake256::from_seed_domain(seed, stream_id);
         let total = n_in * s;
         let mut row_idx = vec![0u16; total];
         let mut signs = vec![0i8; total];
@@ -32,7 +33,7 @@ impl KaneNelsonMatrix {
             for _ in 0..n_in {
                 let mut base_row = 0usize;
                 for _ in 0..s {
-                    let r = prng.next_u64();
+                    let r = xof.squeeze_u64();
                     let off = (r as usize) & mask;
                     let sgn = if ((r >> 32) & 1) == 0 { 1i8 } else { -1i8 };
                     row_idx[idx] = (base_row + off) as u16;
@@ -42,13 +43,19 @@ impl KaneNelsonMatrix {
                 }
             }
         } else {
+            let b_u64 = block_size as u64;
+            let lim = (u64::MAX / b_u64) * b_u64;
             let mut idx = 0usize;
             for _ in 0..n_in {
                 let mut base_row = 0usize;
                 for _ in 0..s {
-                    let r = prng.next_u64();
-                    let off = (r as usize) % block_size;
-                    let sgn = if ((r >> 32) & 1) == 0 { 1i8 } else { -1i8 };
+                    let off = loop {
+                        let r = xof.squeeze_u64();
+                        if r < lim {
+                            break (r % b_u64) as usize;
+                        }
+                    };
+                    let sgn = if (xof.squeeze_u64() & 1) == 0 { 1i8 } else { -1i8 };
                     row_idx[idx] = (base_row + off) as u16;
                     signs[idx] = sgn;
                     idx += 1;

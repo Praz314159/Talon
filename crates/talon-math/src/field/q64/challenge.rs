@@ -1,7 +1,7 @@
 //! Admissible weight-32 ternary challenge set `Challenge128` ($|\mathcal{C}_{128}| > 2^{131}$, $T = 12$).
 
 use super::arith::*;
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::{Shake256, Transcript};
 use std::sync::OnceLock;
 
 // =============================================================================
@@ -115,7 +115,7 @@ impl Challenge128 {
     pub fn sample_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<Self> {
         let seed = tr.challenge_seed(label);
         let sample_one = |i: usize| -> Self {
-            let mut prng = FastPrng::from_seed(&seed, 0xC128_0000 + i as u64);
+            let mut xof = Shake256::from_seed_domain(&seed, 0xC128_0000 + i as u64);
             loop {
                 // Fisher-Yates partial shuffle for 32 distinct indices in 0..128
                 let mut pool = [0u8; 128];
@@ -124,12 +124,12 @@ impl Challenge128 {
                 }
                 let mut nz_idx = [0u8; 32];
                 let mut nz_sgn = [0i8; 32];
-                let sgn_bits = prng.next_u64();
+                let sgn_bits = xof.squeeze_u64();
                 for t in 0..32 {
                     let rem = (128 - t) as u64;
                     let lim = (u64::MAX / rem) * rem;
                     let r = loop {
-                        let x = prng.next_u64();
+                        let x = xof.squeeze_u64();
                         if x < lim {
                             break (x % rem) as usize;
                         }

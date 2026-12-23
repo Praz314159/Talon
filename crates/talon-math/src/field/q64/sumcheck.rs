@@ -62,7 +62,7 @@ pub struct SumcheckProofDeg2Q64 {
 
 impl SumcheckProofDeg2Q64 {
     pub fn wire_bytes(&self) -> usize {
-        (self.rounds.len() * 2 + 2) * Q64Ext::WIRE_BYTES
+        1 + (self.rounds.len() * 2 + 2) * Q64Ext::WIRE_BYTES
     }
 
     pub fn write_to(&self, w: &mut crate::wire::ByteWriter) {
@@ -343,6 +343,7 @@ pub fn prove_deg2_q64_small(
         }
     }
 
+    a[0].absorb_into(label, tr);
     (
         SumcheckProofDeg2Q64 {
             rounds,
@@ -364,10 +365,17 @@ pub fn verify_deg2_q64(
     if proof.rounds.len() != mu {
         return Err("q64 deg2 sumcheck round count mismatch");
     }
+    let is_canon = |e: Q64Ext| e.c0 < Q64_P && e.c1 < Q64_P;
+    if !is_canon(proof.final_a) || !is_canon(proof.final_b) {
+        return Err("q64 deg2 sumcheck: non-canonical final element");
+    }
     let inv2 = Q64Ext::from_base(q_inv(2));
     let mut cur = claim;
     let mut chs = Vec::with_capacity(mu);
     for rd in &proof.rounds {
+        if !is_canon(rd.g0) || !is_canon(rd.g2) {
+            return Err("q64 deg2 sumcheck: non-canonical round element");
+        }
         rd.g0.absorb_into(label, tr);
         rd.g2.absorb_into(label, tr);
         let r = challenge_q64_ext(tr, label);
@@ -383,9 +391,13 @@ pub fn verify_deg2_q64(
         let quad = r.mul(r.sub(Q64Ext::ONE)).mul(inv2).mul(d2);
         cur = g0.add(r.mul(d1)).add(quad);
     }
+    if proof.final_b == Q64Ext::ZERO {
+        return Err("q64 deg2 sumcheck: degenerate zero final_b");
+    }
     if cur != proof.final_a.mul(proof.final_b) {
         return Err("q64 deg2 sumcheck terminal check failed");
     }
+    proof.final_a.absorb_into(label, tr);
     Ok((chs, proof.final_a, proof.final_b))
 }
 

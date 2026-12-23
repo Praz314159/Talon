@@ -30,15 +30,34 @@ pub const KN_COMPLETENESS_FACTOR: u128 = 10;
 /// Exact soundness slack `||w*||_2 <= 5 * beta` for 1-level `KN(32, 32)`.
 pub const KN_SOUNDNESS_FACTOR: u128 = 5;
 
-/// Squared Euclidean norm `||v||_2^2` in `u128`.
+/// Checked squared Euclidean norm `||v||_2^2` in `u128`, returning `None` on overflow.
 #[inline]
-pub fn l2_norm_sq_i64(v: &[i64]) -> u128 {
+pub fn checked_l2_norm_sq_i64(v: &[i64]) -> Option<u128> {
     let mut s = 0u128;
     for &x in v {
         let a = x.unsigned_abs() as u128;
-        s += a * a;
+        s = s.checked_add(a * a)?;
     }
-    s
+    Some(s)
+}
+
+/// Infinity norm `max_i |v_i|` in `u64`.
+#[inline]
+pub fn linf_norm_i64(v: &[i64]) -> u64 {
+    let mut m = 0u64;
+    for &x in v {
+        let a = x.unsigned_abs();
+        if a > m {
+            m = a;
+        }
+    }
+    m
+}
+
+/// Squared Euclidean norm `||v||_2^2` in `u128` (panics on overflow; verifiers must use [`checked_l2_norm_sq_i64`]).
+#[inline]
+pub fn l2_norm_sq_i64(v: &[i64]) -> u128 {
+    checked_l2_norm_sq_i64(v).expect("l2_norm_sq_i64: u128 overflow")
 }
 
 /// Exact unstructured `KN(32, 32)` matrix (`s = 32`, `B = 32`, `n_out = 1024`),
@@ -74,7 +93,8 @@ impl Kn32x32 {
 
     #[inline(always)]
     fn keys(&self) -> (u64, u64) {
-        let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap());
+        let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(self.seed[24..32].try_into().unwrap());
         let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
             ^ u64::from_le_bytes(self.seed[16..24].try_into().unwrap());
         (k0, k1)
@@ -168,11 +188,15 @@ impl Kn32x32 {
             vec![loc]
         };
 
-        let mut out = vec![0i64; KN_OUT];
+        let mut tot = [0i128; KN_OUT];
         for p in partials {
             for i in 0..KN_OUT {
-                out[i] += p[i] as i64;
+                tot[i] += p[i];
             }
+        }
+        let mut out = vec![0i64; KN_OUT];
+        for i in 0..KN_OUT {
+            out[i] = i64::try_from(tot[i]).expect("Kn32x32::apply_i64: accumulator overflowed i64");
         }
         out
     }
@@ -224,41 +248,44 @@ impl Kn32x32 {
         let n = self.active_len;
         debug_assert!(w.len() >= n);
         let (k0, k1) = self.keys();
-        let mut loc = [0i64; KN_OUT];
+        let mut loc = [0i128; KN_OUT];
         for x in 0..n {
             let v = w[x];
             if v == 0 {
                 continue;
             }
+            let vi = v as i128;
             let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
             for b in 0..10 {
                 let idx = (b << 5) | ((w0 & 31) as usize);
-                let m = -(((w0 >> 5) & 1) as i64);
-                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                let m = -(((w0 >> 5) & 1) as i128);
+                loc[idx] += (vi ^ m).wrapping_sub(m);
                 w0 >>= 6;
             }
             for b in 10..20 {
                 let idx = (b << 5) | ((w1 & 31) as usize);
-                let m = -(((w1 >> 5) & 1) as i64);
-                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                let m = -(((w1 >> 5) & 1) as i128);
+                loc[idx] += (vi ^ m).wrapping_sub(m);
                 w1 >>= 6;
             }
             for b in 20..30 {
                 let idx = (b << 5) | ((w2 & 31) as usize);
-                let m = -(((w2 >> 5) & 1) as i64);
-                loc[idx] = loc[idx].wrapping_add((v ^ m).wrapping_sub(m));
+                let m = -(((w2 >> 5) & 1) as i128);
+                loc[idx] += (vi ^ m).wrapping_sub(m);
                 w2 >>= 6;
             }
             let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
             let i30 = (30 << 5) | ((rem & 31) as usize);
-            let m30 = -(((rem >> 5) & 1) as i64);
-            loc[i30] = loc[i30].wrapping_add((v ^ m30).wrapping_sub(m30));
+            let m30 = -(((rem >> 5) & 1) as i128);
+            loc[i30] += (vi ^ m30).wrapping_sub(m30);
             let rem2 = rem >> 6;
             let i31 = (31 << 5) | ((rem2 & 31) as usize);
-            let m31 = -(((rem2 >> 5) & 1) as i64);
-            loc[i31] = loc[i31].wrapping_add((v ^ m31).wrapping_sub(m31));
+            let m31 = -(((rem2 >> 5) & 1) as i128);
+            loc[i31] += (vi ^ m31).wrapping_sub(m31);
         }
-        loc.to_vec()
+        loc.iter()
+            .map(|&v| i64::try_from(v).expect("Kn32x32::apply_i64_serial: accumulator overflowed i64"))
+            .collect()
     }
 
     /// Build L1-resident interleaved pre-signed `2048`-entry table `[[c0, c1]; 2048]`
@@ -318,7 +345,7 @@ impl Kn32x32 {
             let ep = Self::build_signed_eta_pair_table(eta, gamma);
             if n >= 4096 && num_threads() > 1 {
                 let nt = num_threads();
-                let blk = (((n + nt - 1) / nt) + 7) & !7;
+                let blk = (n.div_ceil(nt) + 7) & !7;
                 par_for_chunks_mut(&mut dst[..n], blk, |t, chunk| {
                     let base = t * blk;
                     unsafe {
@@ -518,7 +545,7 @@ impl Kn2Level {
             let nt = num_threads();
             if self.m_blks >= 8 && nt > 1 {
                 let n_chunks = nt.min(self.m_blks);
-                let blk_sz = (self.m_blks + n_chunks - 1) / n_chunks;
+                let blk_sz = self.m_blks.div_ceil(n_chunks);
                 let partials: Vec<[Q64Ext; KN_OUT]> = par_map_range(n_chunks, |c| {
                     let j0 = c * blk_sz;
                     let j1 = (j0 + blk_sz).min(self.m_blks);
@@ -833,6 +860,40 @@ impl Kn32x32 {
             }
             tot
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::projections::bin1::{Bin1Proj256, Bin1Proj2Level, BIN1_MAX_NONCE};
+
+    #[test]
+    fn test_crit3_u128_wraparound_rejected() {
+        let wrap4 = [i64::MIN, i64::MIN, i64::MIN, i64::MIN, 0, 0];
+        assert_eq!(checked_l2_norm_sq_i64(&wrap4), None);
+
+        let wrap16 = [1i64 << 62; 16];
+        assert_eq!(checked_l2_norm_sq_i64(&wrap16), None);
+
+        assert_eq!(checked_l2_norm_sq_i64(&[3, -4]), Some(25));
+        assert_eq!(linf_norm_i64(&[i64::MIN, 5]), 1u64 << 63);
+    }
+
+    #[test]
+    fn test_high2_bin1_nonce_cap_enforced() {
+        let seed = [0x42u8; 32];
+        assert!(Bin1Proj256::try_from_seed_and_nonce(seed, BIN1_MAX_NONCE, 256).is_some());
+        assert!(Bin1Proj256::try_from_seed_and_nonce(seed, BIN1_MAX_NONCE + 1, 256).is_none());
+        assert!(Bin1Proj256::try_from_seed_and_nonce(seed, u16::MAX, 256).is_none());
+        assert!(
+            Bin1Proj2Level::try_from_seed_and_nonce(seed, seed, BIN1_MAX_NONCE, 4096, 4096)
+                .is_some()
+        );
+        assert!(
+            Bin1Proj2Level::try_from_seed_and_nonce(seed, seed, BIN1_MAX_NONCE + 1, 4096, 4096)
+                .is_none()
+        );
     }
 }
 

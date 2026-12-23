@@ -5,6 +5,9 @@
 
 use crate::error::WireError;
 
+/// Maximum unary quotient run length accepted by [`ByteReader::read_golomb_rice_i64_fixed`] (DoS guard).
+pub const MAX_GOLOMB_RICE_QUOTIENT: u64 = 1_048_576;
+
 /// ZigZag-encode a signed `i64` to `u64` (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`).
 #[inline(always)]
 pub const fn zigzag_encode(v: i64) -> u64 {
@@ -329,6 +332,9 @@ impl<'a> ByteReader<'a> {
             for _ in 0..expected_len {
                 out.push(self.read_i64()?);
             }
+            if bits != min_signed_bit_width(&out) {
+                return Err(WireError::InvalidBitWidth(bits));
+            }
             return Ok(out);
         }
         let total_bytes = packed_signed_bytes(expected_len, bits as u32);
@@ -359,6 +365,9 @@ impl<'a> ByteReader<'a> {
         // Reject non-zero trailing padding bits for strict canonical encoding!
         if acc != 0 {
             return Err(WireError::NonZeroPadding);
+        }
+        if bits != min_signed_bit_width(&out) {
+            return Err(WireError::InvalidBitWidth(bits));
         }
         Ok(out)
     }
@@ -415,7 +424,7 @@ impl<'a> ByteReader<'a> {
                 }
                 q += 1;
                 // Guard against absurd unary runs / shift overflow
-                if q > (1u64 << (63 - k)) {
+                if q > MAX_GOLOMB_RICE_QUOTIENT || q > (u64::MAX >> k) {
                     return Err(WireError::InvalidBitWidth(k));
                 }
             }
@@ -425,6 +434,9 @@ impl<'a> ByteReader<'a> {
         // Strict canonical check: unused high bits of the last consumed byte must be zero
         if acc != 0 {
             return Err(WireError::NonZeroPadding);
+        }
+        if k != optimal_golomb_rice_k(&out) {
+            return Err(WireError::InvalidBitWidth(k));
         }
         Ok(out)
     }
@@ -532,5 +544,24 @@ mod tests {
                 assert!(rt.read_golomb_rice_i64_fixed(vals.len()).is_err());
             }
         }
+    }
+
+    #[test]
+    fn test_canonical_bit_width_and_rice_k_rejected() {
+        // Non-minimal packed bit width (zeros encoded with bits = 4 instead of 1)
+        let bad_packed = [4u8, 0u8, 0u8];
+        let mut r = ByteReader::new(&bad_packed);
+        assert!(r.read_packed_i64_fixed(4).is_err());
+
+        // Non-optimal Golomb-Rice k (zeros encoded with k = 2 instead of 0)
+        // 4 zeros at k=2: each needs 2 zero bits + 1 terminating 0 bit = 12 zero bits = 2 bytes
+        let bad_gr = [2u8, 0u8, 0u8];
+        let mut rg = ByteReader::new(&bad_gr);
+        assert!(rg.read_golomb_rice_i64_fixed(4).is_err());
+
+        // Overflowing k=0 unary run / DoS cap rejection (all 1-bits truncated or too long)
+        let bad_unary = vec![0u8, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut ru = ByteReader::new(&bad_unary);
+        assert!(ru.read_golomb_rice_i64_fixed(1).is_err());
     }
 }

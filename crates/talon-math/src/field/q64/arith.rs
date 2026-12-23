@@ -1,7 +1,7 @@
 //! Base Crandall field $\F_q$ ($q = 2^{64} - 59$), quadratic extension $\F_{q^2}$, and Solinas-2 `P2` CRT.
 
 use crate::field::goldilocks::GOLDILOCKS_P;
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 
 /// Crandall prime `q = 2^64 - 59 = 18446744073709551557`.
 pub const Q64_P: u64 = 0xFFFF_FFFF_FFFF_FFC5;
@@ -299,17 +299,16 @@ impl Q64ExtAcc {
 }
 
 pub fn challenge_q64_ext(tr: &mut Transcript, label: &[u8]) -> Q64Ext {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0x5164_0001);
+    let mut xof = tr.fork_xof(label);
     let lim = u64::MAX - (u64::MAX % Q64_P);
     let c0 = loop {
-        let r = prng.next_u64();
+        let r = xof.squeeze_u64();
         if r < lim {
             break r % Q64_P;
         }
     };
     let c1 = loop {
-        let r = prng.next_u64();
+        let r = xof.squeeze_u64();
         if r < lim {
             break r % Q64_P;
         }
@@ -318,19 +317,18 @@ pub fn challenge_q64_ext(tr: &mut Transcript, label: &[u8]) -> Q64Ext {
 }
 
 pub fn challenge_q64_ext_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<Q64Ext> {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0x5164_0002);
+    let mut xof = tr.fork_xof(label);
     let lim = u64::MAX - (u64::MAX % Q64_P);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let c0 = loop {
-            let r = prng.next_u64();
+            let r = xof.squeeze_u64();
             if r < lim {
                 break r % Q64_P;
             }
         };
         let c1 = loop {
-            let r = prng.next_u64();
+            let r = xof.squeeze_u64();
             if r < lim {
                 break r % Q64_P;
             }

@@ -682,12 +682,8 @@ impl StructuredKaneNelson {
     }
 
     pub fn verify_norm_bound(p: &[i64], threshold_sq: u128) -> bool {
-        let mut sum_sq = 0u128;
-        for &v in p {
-            let av = v.unsigned_abs() as u128;
-            sum_sq = sum_sq.saturating_add(av * av);
-        }
-        sum_sq <= threshold_sq
+        crate::projections::kane_nelson::checked_l2_norm_sq_i64(p)
+            .is_some_and(|sum_sq| sum_sq <= threshold_sq)
     }
 }
 

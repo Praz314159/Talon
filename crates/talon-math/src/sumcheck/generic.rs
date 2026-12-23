@@ -791,13 +791,17 @@ pub fn prove_unified_small_blocked(
 /// Verify the unified single-stage batched degree-3 sumcheck.
 pub fn verify_unified_rounds(
     claim: ExtElem,
+    expected_rounds: usize,
     proof: &UnifiedSumcheckProof,
     fp: ExtFieldParams,
     tr: &mut Transcript,
     label: &[u8],
 ) -> Result<(Vec<ExtElem>, ExtElem), &'static str> {
+    if proof.rounds.len() != expected_rounds {
+        return Err("unified sumcheck round count mismatch");
+    }
     let mut cur = claim;
-    let mut challenges = Vec::with_capacity(proof.rounds.len());
+    let mut challenges = Vec::with_capacity(expected_rounds);
     for rd in &proof.rounds {
         tr.absorb_ext(label, &rd.g0, fp);
         tr.absorb_ext(label, &rd.g2, fp);
@@ -875,6 +879,7 @@ pub fn prove_deg2_small(
     if n_vars == 1 {
         let fa = fold_pair_ext(a[0], a[1], r_prev, fp);
         let fb = fold_pair_i64(b_small[0], b_small[1], r_prev, fp);
+        tr.absorb_ext(label, &fa, fp);
         return (SumcheckProofDeg2 { rounds, final_a: fa, final_b: fb }, challenges);
     }
 
@@ -997,6 +1002,7 @@ pub fn prove_deg2_small(
 
     let fa = fold_pair_ext(a[0], a[1], r_prev, fp);
     let fb = fold_pair_ext(b[0], b[1], r_prev, fp);
+    tr.absorb_ext(label, &fa, fp);
     (SumcheckProofDeg2 { rounds, final_a: fa, final_b: fb }, challenges)
 }
 
@@ -1059,18 +1065,23 @@ pub fn prove_deg2(
         a = folded.next().unwrap();
         b = folded.next().unwrap();
     }
+    tr.absorb_ext(label, &a[0], fp);
     (SumcheckProofDeg2 { rounds, final_a: a[0], final_b: b[0] }, challenges)
 }
 
 pub fn verify_deg2(
     claim: ExtElem,
+    expected_rounds: usize,
     proof: &SumcheckProofDeg2,
     fp: ExtFieldParams,
     tr: &mut Transcript,
     label: &[u8],
 ) -> Result<Vec<ExtElem>, &'static str> {
+    if proof.rounds.len() != expected_rounds {
+        return Err("sumcheck deg-2 round count mismatch");
+    }
     let mut cur = claim;
-    let mut challenges = Vec::with_capacity(proof.rounds.len());
+    let mut challenges = Vec::with_capacity(expected_rounds);
     for rd in &proof.rounds {
         tr.absorb_ext(label, &rd.g0, fp);
         tr.absorb_ext(label, &rd.g2, fp);
@@ -1079,9 +1090,13 @@ pub fn verify_deg2(
         cur = eval_deg2(rd.g0, g1, rd.g2, r, fp);
         challenges.push(r);
     }
+    if proof.final_b.is_zero(fp) {
+        return Err("sumcheck deg-2 degenerate zero final_b");
+    }
     if proof.final_a.mul(proof.final_b, fp) != cur {
         return Err("sumcheck deg-2 terminal check failed");
     }
+    tr.absorb_ext(label, &proof.final_a, fp);
     Ok(challenges)
 }
 
@@ -1158,13 +1173,17 @@ pub fn prove_deg3(
 
 pub fn verify_deg3(
     claim: ExtElem,
+    expected_rounds: usize,
     proof: &SumcheckProofDeg3,
     fp: ExtFieldParams,
     tr: &mut Transcript,
     label: &[u8],
 ) -> Result<Vec<ExtElem>, &'static str> {
+    if proof.rounds.len() != expected_rounds {
+        return Err("sumcheck deg-3 round count mismatch");
+    }
     let mut cur = claim;
-    let mut challenges = Vec::with_capacity(proof.rounds.len());
+    let mut challenges = Vec::with_capacity(expected_rounds);
     for rd in &proof.rounds {
         tr.absorb_ext(label, &rd.g0, fp);
         tr.absorb_ext(label, &rd.g2, fp);
@@ -1279,7 +1298,7 @@ mod tests {
 
         let mut tv = Transcript::new(b"test_uni");
         let tau_v = tv.challenge_ext_vec(b"tau", 7, fp);
-        let (ch_v, expected_term) = verify_unified_rounds(claim, &pf, fp, &mut tv, b"uni").unwrap();
+        let (ch_v, expected_term) = verify_unified_rounds(claim, 7, &pf, fp, &mut tv, b"uni").unwrap();
         assert_eq!(ch_p, ch_v);
         let e_ev = eval_eq_lsb(&tau_v, &ch_v, fp);
         let w0_ev = eval_mle_lsb(w0.clone(), &ch_v, fp);
@@ -1347,7 +1366,7 @@ mod tests {
         let mut tp = Transcript::new(b"sc2");
         let (proof2, chal_p) = prove_deg2(a.clone(), b.clone(), fp, &mut tp, b"r2");
         let mut tv = Transcript::new(b"sc2");
-        let chal_v = verify_deg2(claim2, &proof2, fp, &mut tv, b"r2").unwrap();
+        let chal_v = verify_deg2(claim2, 6, &proof2, fp, &mut tv, b"r2").unwrap();
         assert_eq!(chal_p, chal_v);
         assert_eq!(proof2.final_a, eval_mle_lsb(a.clone(), &chal_v, fp));
         assert_eq!(proof2.final_b, eval_mle_lsb(b.clone(), &chal_v, fp));
@@ -1360,7 +1379,7 @@ mod tests {
         assert_eq!(proof2s.final_b, proof2.final_b);
 
         let mut tv_bad = Transcript::new(b"sc2");
-        assert!(verify_deg2(claim2.add(ExtElem::one(), fp), &proof2, fp, &mut tv_bad, b"r2").is_err());
+        assert!(verify_deg2(claim2.add(ExtElem::one(), fp), 6, &proof2, fp, &mut tv_bad, b"r2").is_err());
 
         let mut t3p = Transcript::new(b"sc3");
         let tau = t3p.challenge_ext_vec(b"tau", 6, fp);
@@ -1372,7 +1391,7 @@ mod tests {
         let (proof3, c3p) = prove_deg3(eq_tbl, a.clone(), b.clone(), fp, &mut t3p, b"r3");
         let mut t3v = Transcript::new(b"sc3");
         let tau_v = t3v.challenge_ext_vec(b"tau", 6, fp);
-        let c3v = verify_deg3(claim3, &proof3, fp, &mut t3v, b"r3").unwrap();
+        let c3v = verify_deg3(claim3, 6, &proof3, fp, &mut t3v, b"r3").unwrap();
         assert_eq!(c3p, c3v);
         assert_eq!(proof3.final_e, eval_eq_lsb(&tau_v, &c3v, fp));
     }

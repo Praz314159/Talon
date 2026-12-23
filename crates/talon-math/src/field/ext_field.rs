@@ -300,7 +300,7 @@ impl ExtElem {
             let ge = _mm512_cmpge_epu32_mask(s, vp);
             let r = _mm512_mask_sub_epi32(s, ge, s, vp);
             _mm512_mask_storeu_epi32(out.as_mut_ptr() as *mut i32, mask, r);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(any(
             target_arch = "aarch64",
@@ -352,7 +352,7 @@ impl ExtElem {
             let d = _mm512_sub_epi32(va, vb);
             let r = _mm512_mask_add_epi32(d, lt, d, vp);
             _mm512_mask_storeu_epi32(out.as_mut_ptr() as *mut i32, mask, r);
-            return Self { c: out };
+            Self { c: out }
         }
         #[cfg(not(any(
             target_arch = "aarch64",

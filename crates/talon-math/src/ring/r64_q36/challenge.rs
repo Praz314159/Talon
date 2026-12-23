@@ -1,7 +1,7 @@
 //! Uniform $\ell_2^2 \le 72$ ball-sampled 128-bit challenge set `Challenge64` ($\|c\|_{\mathrm{op}} \le 14.5$).
 
 use super::field::*;
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 
 // =============================================================================
 // 5. Short Ring Challenge Set C_{64} (>= 128.5 bits, ||c||_op <= 14.5, LS-invertible)
@@ -39,6 +39,9 @@ fn challenge64_ball72_cdf() -> &'static [(f64, u8, u8)] {
         for w2 in 0..=18usize {
             let max_w1 = (R64_D - w2).min(72 - 4 * w2);
             for w1 in 0..=max_w1 {
+                if w1 == 0 && w2 == 0 {
+                    continue;
+                }
                 let cnt = comb[R64_D][w1]
                     * comb[R64_D - w1][w2]
                     * 2.0f64.powi((w1 + w2) as i32);
@@ -130,31 +133,36 @@ impl Challenge64 {
 
     /// Sample `count` independent challenges in $C_{64}$ ($\|c\|_2^2 \le 72$, $\|c\|_{\mathrm{op}} \le 14.5$, $\ge 128.5$b).
     pub fn sample_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<Self> {
-        let seed = tr.challenge_seed(label);
-        let mut prng = FastPrng::from_seed(&seed, 0);
+        let mut xof = tr.fork_xof(label);
         let cdf = challenge64_ball72_cdf();
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             loop {
-                // Sample (w1, w2) proportional to exact type count in B_{72}
-                let u = ((prng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                // Sample (w1, w2) proportional to exact nonzero type count in B_{72} \ {0}
+                let u = ((xof.squeeze_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
                 let pos_idx = cdf.partition_point(|&(c, _, _)| c < u).min(cdf.len() - 1);
                 let (_, w1_u8, w2_u8) = cdf[pos_idx];
                 let w1 = w1_u8 as usize;
                 let w2 = w2_u8 as usize;
                 let n_terms = w1 + w2;
 
-                // Partial Fisher–Yates on 0..64 to pick `n_terms` distinct positions
+                // Unbiased partial Fisher–Yates on 0..64 to pick `n_terms` distinct positions
                 let mut idx = [0u8; R64_D];
                 for i in 0..R64_D {
                     idx[i] = i as u8;
                 }
                 for i in 0..n_terms {
                     let rem = (R64_D - i) as u64;
-                    let j = i + (prng.next_u64() % rem) as usize;
-                    idx.swap(i, j);
+                    let lim = (u64::MAX / rem) * rem;
+                    let r = loop {
+                        let v = xof.squeeze_u64();
+                        if v < lim {
+                            break (v % rem) as usize;
+                        }
+                    };
+                    idx.swap(i, i + r);
                 }
-                let signs = prng.next_u64();
+                let signs = xof.squeeze_u64();
                 let mut terms = [(0u8, 0i8); R64_D];
                 for k in 0..w1 {
                     let s = if ((signs >> k) & 1) == 0 { 1i8 } else { -1i8 };

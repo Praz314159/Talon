@@ -5,7 +5,7 @@ use super::ntt::PartialNtt64Q32;
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 use crate::error::WireError;
 use crate::ring::r64_q36::{R64_D, R64_SLOTS, R64_SLOT_DEG};
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 use crate::wire::{ByteReader, ByteWriter};
 
 // =============================================================================
@@ -241,12 +241,11 @@ impl PartialNtt64Q32 {
 }
 
 pub fn challenge_q32_ext8(tr: &mut Transcript, label: &[u8]) -> Q32Ext8 {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut c = [0u32; 8];
     for limb in &mut c {
         loop {
-            let v = prng.next_u64() as u32;
+            let v = xof.squeeze_u32();
             if v < Q32_P {
                 *limb = v;
                 break;
@@ -257,14 +256,13 @@ pub fn challenge_q32_ext8(tr: &mut Transcript, label: &[u8]) -> Q32Ext8 {
 }
 
 pub fn challenge_q32_ext8_vec(tr: &mut Transcript, label: &[u8], len: usize) -> Vec<Q32Ext8> {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         let mut c = [0u32; 8];
         for limb in &mut c {
             loop {
-                let v = prng.next_u64() as u32;
+                let v = xof.squeeze_u32();
                 if v < Q32_P {
                     *limb = v;
                     break;
@@ -450,6 +448,7 @@ pub fn prove_deg2_k0(
         }
         cur = half;
     }
+    a[0].absorb_into(label, tr);
     (
         SumcheckProofDeg2K0 {
             rounds,
@@ -470,12 +469,19 @@ pub fn verify_deg2_k0(
     if proof.rounds.len() != mu {
         return Err("k0 sumcheck: round count mismatch");
     }
+    let is_canon = |e: Q32Ext8| e.c.iter().all(|&x| x < Q32_P);
+    if !is_canon(proof.final_a) || !is_canon(proof.final_b) {
+        return Err("k0 sumcheck: non-canonical final element");
+    }
     let inv2 = q32_inv(2);
     let mut cur = claim;
     let mut rs = Vec::with_capacity(mu);
     for rd in &proof.rounds {
         let g0 = rd.g0;
         let g2 = rd.g2;
+        if !is_canon(g0) || !is_canon(g2) {
+            return Err("k0 sumcheck: non-canonical round element");
+        }
         let g1 = cur.sub(g0);
         g0.absorb_into(label, tr);
         g2.absorb_into(label, tr);
@@ -485,9 +491,13 @@ pub fn verify_deg2_k0(
         let c1 = g1.sub(g0).sub(c2);
         cur = g0.add(r.mul(c1.add(r.mul(c2))));
     }
+    if proof.final_b == Q32Ext8::ZERO {
+        return Err("k0 sumcheck: degenerate zero final_b");
+    }
     if proof.final_a.mul(proof.final_b) != cur {
         return Err("k0 sumcheck: final product mismatch");
     }
+    proof.final_a.absorb_into(label, tr);
     Ok((rs, proof.final_a, proof.final_b))
 }
 

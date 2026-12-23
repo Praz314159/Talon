@@ -83,12 +83,16 @@ pub fn eval_deg3_gl2(y0: Gl2, y1: Gl2, y2: Gl2, y3: Gl2, r: Gl2) -> Gl2 {
 
 pub fn verify_unified_rounds_gl2(
     claim: Gl2,
+    expected_rounds: usize,
     proof: &UnifiedSumcheckProofGl2,
     tr: &mut Transcript,
     label: &[u8],
 ) -> Result<(Vec<Gl2>, Gl2), &'static str> {
+    if proof.rounds.len() != expected_rounds {
+        return Err("gl2 unified sumcheck round count mismatch");
+    }
     let mut cur = claim;
-    let mut ch = Vec::with_capacity(proof.rounds.len());
+    let mut ch = Vec::with_capacity(expected_rounds);
     for rd in &proof.rounds {
         let g1 = cur.sub(rd.g0);
         tr.absorb_gl2(label, &rd.g0);

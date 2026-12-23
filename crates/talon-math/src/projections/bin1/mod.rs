@@ -24,15 +24,18 @@ pub(crate) fn q_from_i128(v: i128) -> u64 {
 
 /// Number of output rows $n_{\mathrm{proj}} = 256$.
 pub const BIN1_OUT: usize = 256;
+/// Maximum permitted verifier resampling nonce (`0..=127`, 128 trials -> honest failure `< 2^{-220}`).
+pub const BIN1_MAX_NONCE: u16 = 127;
 /// Verifier-enforced squared norm threshold factor: `||J w||_2^2 <= 136 * beta^2`
 /// (`E[||J w||_2^2] = 128 * ||w||_2^2`, >70% single-trial acceptance with nonce resampling!).
 pub const BIN1_NORM_SQ_NUM: u128 = 136;
-/// Exact CLT-free Cramér–Chernoff extraction slack factor (`2.25x` = `ceil(sqrt(136 / 27.0))`
-/// from the 3-case Hubbard–Stratonovich lower tail at `lambda = 2.30, tau = 0.58, n = 256, eps < 2^-128`).
-pub const BIN1_EXTRACTION_FACTOR: f64 = 2.25;
+/// Exact CLT-free Cramér–Chernoff extraction slack factor (`2.50x`, compensating for the
+/// `BIN1_MAX_NONCE + 1 = 128` union bound: `128 * 2^{-145.05} = 2^{-138.05} << 2^{-128}`).
+pub const BIN1_EXTRACTION_FACTOR: f64 = 2.50;
 /// 2-level composed $\mathrm{Bin}_1^{(2)}$ squared norm threshold factor (`136 * 136 = 18_496`).
 pub const BIN1_2L_NORM_SQ_NUM: u128 = 136 * 136;
-/// 2-level composed $\mathrm{Bin}_1^{(2)}$ extraction factor (`ceil(2.25^2) = 6`, vs `25` for `Kn2Level`!).
+/// 2-level composed $\mathrm{Bin}_1^{(2)}$ extraction factor (`6`, with 128-nonce union bound
+/// at `t = 22.7`: `136 / 22.7 = 5.991 < 6` and `256 * 2^{-141.93} = 2^{-133.93} << 2^{-128}`).
 pub const BIN1_2L_EXTRACTION_FACTOR: u128 = 6;
 
 

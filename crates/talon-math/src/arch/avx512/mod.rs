@@ -4,7 +4,7 @@
 //! - `s648`: 8-wide 31-bit Montgomery `S648` NTT.
 //! - `ifma`: 50-bit AVX-512IFMA (`vpmadd52`) 128-pt negacyclic NTT & deferred MAC.
 
-#![allow(unused_unsafe)]
+#![allow(unused_unsafe, clippy::missing_safety_doc)]
 
 /// Runtime check for full AVX-512F/DQ/BW/VL support (AMD Zen 4/5, Intel Ice Lake / Sapphire Rapids+).
 #[inline]
@@ -398,7 +398,7 @@ mod tests {
                     src_i64[3] = -1;
                     let mut dst_avx = [0u64; R128_D];
                     let or_mag = ifma_i64_small_to_p_128_avx512(&src_i64, &mut dst_avx, plan.p);
-                    assert!(or_mag >= (1u64 << 31) && or_mag < (1u64 << 32));
+                    assert!(((1u64 << 31)..(1u64 << 32)).contains(&or_mag));
                     for i in 0..R128_D {
                         assert_eq!(dst_avx[i], i64_small_to_ifma_p(src_i64[i], plan.p));
                     }
@@ -452,7 +452,7 @@ mod tests {
             }
             assert_eq!(ax_acc, ax_ref, "q64ext_axpy_slice_avx512 mismatch");
 
-            // 8. q64_flat_stream_comb_avx512 bit-exactness vs scalar (including crafted rejection hit!)
+            // 8. Flat AVX-512 gen_poly / gen_poly_ext / gen_poly_ifma + IFMA/non-IFMA stream comb bit-exactness!
             let inv_sm64 = |mut z: u64| -> u64 {
                 z ^= z >> 31;
                 z ^= z >> 62;
@@ -464,10 +464,13 @@ mod tests {
                 z ^= z >> 60;
                 z
             };
-            let eq_stream: Vec<Q64Ext> = (0..64)
+            // Cross the 1024-element IFMA chunk boundary + include edge values (0, Q64_P-1)!
+            let eq_stream: Vec<Q64Ext> = (0..1300)
                 .map(|j| {
                     if j == 7 {
                         Q64Ext::ZERO
+                    } else if j == 0 || j == 1023 || j == 1024 {
+                        Q64Ext { c0: Q64_P - 1, c1: Q64_P - 1 }
                     } else {
                         Q64Ext {
                             c0: prng.next_u64() % Q64_P,
@@ -482,9 +485,30 @@ mod tests {
             let base_idx = ((row_k as u64) << 40) | ((j_start as u64) << 7);
             // Force lane 0 of j_start to hit `u64::MAX >= Q64_P` so rejection fallback is tested!
             let k0_reject = inv_sm64(u64::MAX).wrapping_sub(base_idx.wrapping_mul(0x9e3779b97f4a7c15));
+            let ifma_test = crate::ring::ifma_ntt::IfmaCrtNtt128::new();
             for &k0_s in &[prng.next_u64(), k0_reject] {
+                let mut got_poly = [0u64; R128_D];
+                let mut got_ext = [0u64; 2 * R128_D];
+                q64_flat_gen_poly_avx512(k0_s, k1_s, row_k, j_start, &mut got_poly);
+                q64_flat_gen_poly_ext_avx512(k0_s, k1_s, row_k, j_start, &mut got_ext);
+
                 let mut got_comb = [Q64Ext::ZERO; R128_D];
                 q64_flat_stream_comb_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_comb);
+                let mut got_ifma_comb = [Q64Ext::ZERO; R128_D];
+                if super::has_avx512_ifma() {
+                    q64_flat_stream_comb_ifma_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_ifma_comb);
+                    let mut got_ifma_ntt = [[0u64; R128_D]; 3];
+                    q64_flat_gen_poly_ifma_avx512(k0_s, k1_s, row_k, j_start, &ifma_test.plans, 3, &mut got_ifma_ntt);
+                    for r in 0..3 {
+                        let mut exp_p = [0u64; R128_D];
+                        for i in 0..R128_D {
+                            exp_p[i] = crate::ring::ifma_ntt::centered_q64_to_ifma_p(got_poly[i], ifma_test.plans[r].p);
+                        }
+                        ifma_ntt128_fwd_avx512(&mut exp_p, &ifma_test.plans[r]);
+                        assert_eq!(got_ifma_ntt[r], exp_p, "q64_flat_gen_poly_ifma mismatch r={r}");
+                    }
+                }
+
                 let mut ref_acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
                 for (dj, &ej) in eq_stream.iter().enumerate() {
                     let j = j_start + dj;
@@ -501,11 +525,20 @@ mod tests {
                             }
                             st = st.wrapping_add(k1_s);
                         };
+                        if dj == 0 {
+                            assert_eq!(got_poly[i], r, "q64_flat_gen_poly mismatch at {i}");
+                            assert_eq!(got_ext[R128_D + i], r, "q64_flat_gen_poly_ext + mismatch at {i}");
+                            assert_eq!(got_ext[i], if r == 0 { 0 } else { Q64_P - r }, "q64_flat_gen_poly_ext - mismatch at {i}");
+                        }
                         ref_acc[i].add_scaled_u64(ej, r);
                     }
                 }
                 for i in 0..R128_D {
-                    assert_eq!(got_comb[i], ref_acc[i].finalize(), "q64_flat_stream_comb mismatch at {i}");
+                    let exp = ref_acc[i].finalize();
+                    assert_eq!(got_comb[i], exp, "q64_flat_stream_comb mismatch at {i}");
+                    if super::has_avx512_ifma() {
+                        assert_eq!(got_ifma_comb[i], exp, "q64_flat_stream_comb_ifma mismatch at {i}");
+                    }
                 }
             }
         }

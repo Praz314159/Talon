@@ -2,8 +2,8 @@
 
 use crate::config::{par_for_chunks_mut, par_map_range};
 use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext};
-use crate::projections::bin1::{Bin1Proj256, BIN1_2L_NORM_SQ_NUM, BIN1_OUT};
-use crate::projections::kane_nelson::l2_norm_sq_i64;
+use crate::projections::bin1::{Bin1Proj256, BIN1_2L_NORM_SQ_NUM, BIN1_MAX_NONCE, BIN1_OUT};
+use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
 use crate::transcript::Transcript;
 
 /// **2-Level Composed $\mathrm{Bin}_1^{(2)}$ Projection** $\bm \Pi^{(2)} = \bm J_2 (\bm I_m \otimes \bm J_1)$:
@@ -31,6 +31,30 @@ impl Bin1Proj2Level {
         (n_in, log_n_in, m_blks)
     }
 
+    /// Checked verifier constructor rejecting `nonce > BIN1_MAX_NONCE`.
+    pub fn try_from_seed_and_nonce(
+        seed1: [u8; 32],
+        seed2: [u8; 32],
+        nonce: u16,
+        active_len: usize,
+        padded_len: usize,
+    ) -> Option<Self> {
+        if nonce > BIN1_MAX_NONCE {
+            return None;
+        }
+        let (n_in, log_n_in, m_blks) = Self::choose_dims(active_len, padded_len);
+        let p1 = Bin1Proj256::try_from_seed_and_nonce(seed1, nonce, n_in)?;
+        let p2 = Bin1Proj256::try_from_seed_and_nonce(seed2, nonce, m_blks * BIN1_OUT)?;
+        Some(Self {
+            p1,
+            p2,
+            n_in,
+            log_n_in,
+            m_blks,
+            nonce,
+        })
+    }
+
     pub fn from_seed_and_nonce(
         seed1: [u8; 32],
         seed2: [u8; 32],
@@ -38,17 +62,8 @@ impl Bin1Proj2Level {
         active_len: usize,
         padded_len: usize,
     ) -> Self {
-        let (n_in, log_n_in, m_blks) = Self::choose_dims(active_len, padded_len);
-        let p1 = Bin1Proj256::from_seed_and_nonce(seed1, nonce, n_in);
-        let p2 = Bin1Proj256::from_seed_and_nonce(seed2, nonce, m_blks * BIN1_OUT);
-        Self {
-            p1,
-            p2,
-            n_in,
-            log_n_in,
-            m_blks,
-            nonce,
-        }
+        Self::try_from_seed_and_nonce(seed1, seed2, nonce, active_len, padded_len)
+            .expect("Bin1Proj2Level: nonce exceeds BIN1_MAX_NONCE")
     }
 
     pub fn sample_and_apply_resampled(
@@ -77,22 +92,29 @@ impl Bin1Proj2Level {
     ) -> (Self, Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         let seed1 = tr.challenge_seed(label);
         let seed2 = tr.challenge_seed(label);
-        let w_norm_sq = l2_norm_sq_i64(&w[..active_len.min(w.len())]);
-        let max_w_sq = beta.saturating_mul(beta);
+        let w_norm_sq = checked_l2_norm_sq_i64(&w[..active_len.min(w.len())])
+            .expect("Bin1Proj2Level::sample_and_apply_resampled: witness norm overflowed u128");
+        let max_w_sq = beta
+            .checked_mul(beta)
+            .expect("Bin1Proj2Level::sample_and_apply_resampled: beta^2 overflowed u128");
+        let two_max_w_sq = max_w_sq
+            .checked_mul(2)
+            .expect("Bin1Proj2Level::sample_and_apply_resampled: 2*beta^2 overflowed u128");
         assert!(
-            w_norm_sq <= max_w_sq.saturating_mul(2),
-            "Bin1Proj2Level::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({}) — check beta / stage1_ell_w!",
-            max_w_sq.saturating_mul(2),
+            w_norm_sq <= two_max_w_sq,
+            "Bin1Proj2Level::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({two_max_w_sq}) — check beta / stage1_ell_w!",
         );
-        let max_sq = BIN1_2L_NORM_SQ_NUM.saturating_mul(max_w_sq);
-        for nonce in 0..=u16::MAX {
+        let max_sq = BIN1_2L_NORM_SQ_NUM
+            .checked_mul(max_w_sq)
+            .expect("Bin1Proj2Level::sample_and_apply_resampled: max_sq overflowed u128");
+        for nonce in 0..=BIN1_MAX_NONCE {
             let proj = Self::from_seed_and_nonce(seed1, seed2, nonce, active_len, padded_len);
             let (y, z_blocks) = proj.apply_i64_with_z(w);
-            if l2_norm_sq_i64(&y) <= max_sq {
+            if checked_l2_norm_sq_i64(&y).is_some_and(|s| s <= max_sq) {
                 return (proj, y, z_blocks);
             }
         }
-        panic!("Bin1Proj2Level resampling failed within u16::MAX");
+        panic!("Bin1Proj2Level resampling failed within BIN1_MAX_NONCE");
     }
 
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
@@ -175,7 +197,12 @@ impl Bin1Proj2Level {
     }
 
     pub fn add_scaled_transpose_into_q64(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
-        let total = (self.m_blks * self.n_in).min(dst.len());
+        let total = self.m_blks * self.n_in;
+        assert!(
+            dst.len() >= total,
+            "Bin1Proj2Level::add_scaled_transpose_into_q64: dst.len() ({}) < m_blks*n_in ({total})",
+            dst.len()
+        );
         let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * BIN1_OUT];
         self.p2.add_scaled_transpose_into_q64(&mut alpha_all, eta, gamma);
         par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {

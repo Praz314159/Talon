@@ -2,8 +2,8 @@
 
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64ExtAcc};
-use crate::projections::bin1::{q_from_i128, BIN1_NORM_SQ_NUM, BIN1_OUT};
-use crate::projections::kane_nelson::l2_norm_sq_i64;
+use crate::projections::bin1::{q_from_i128, BIN1_MAX_NONCE, BIN1_NORM_SQ_NUM, BIN1_OUT};
+use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
 use crate::ring::r64_q32::{
     build_eq_table_q32_lsb, q32_from_i128, q32_from_i64, PartialNtt64Q32, Q32Ext4, Q32Ext8,
 };
@@ -23,6 +23,7 @@ impl Bin1Proj256 {
     #[inline(always)]
     pub(crate) fn keys(&self) -> (u64, u64) {
         let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(self.seed[24..32].try_into().unwrap())
             ^ ((self.nonce as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
             ^ u64::from_le_bytes(self.seed[16..24].try_into().unwrap())
@@ -37,16 +38,29 @@ impl Bin1Proj256 {
         z ^ (z >> 31)
     }
 
-    /// Create a verifier instance with explicit `nonce` from the proof.
-    pub fn from_seed_and_nonce(seed: [u8; 32], nonce: u16, active_len: usize) -> Self {
-        Self {
+    /// Checked verifier constructor rejecting `nonce > BIN1_MAX_NONCE`.
+    pub fn try_from_seed_and_nonce(
+        seed: [u8; 32],
+        nonce: u16,
+        active_len: usize,
+    ) -> Option<Self> {
+        if nonce > BIN1_MAX_NONCE {
+            return None;
+        }
+        Some(Self {
             seed,
             nonce,
             active_len,
-        }
+        })
     }
 
-    /// Prover: sample seed from transcript and resample `nonce = 0, 1, 2, ...` until
+    /// Create a verifier instance with explicit `nonce` from the proof (enforcing `nonce <= BIN1_MAX_NONCE`).
+    pub fn from_seed_and_nonce(seed: [u8; 32], nonce: u16, active_len: usize) -> Self {
+        Self::try_from_seed_and_nonce(seed, nonce, active_len)
+            .expect("Bin1Proj256: nonce exceeds BIN1_MAX_NONCE")
+    }
+
+    /// Prover: sample seed from transcript and resample `nonce = 0..=BIN1_MAX_NONCE` until
     /// `||J w||_2^2 <= 136 * beta^2` (typically succeeds on `nonce = 0` or `1`!).
     pub fn sample_and_apply_resampled(
         tr: &mut Transcript,
@@ -56,26 +70,33 @@ impl Bin1Proj256 {
         beta: u128,
     ) -> (Self, Vec<i64>) {
         let seed = tr.challenge_seed(label);
-        let w_norm_sq = l2_norm_sq_i64(&w[..active_len.min(w.len())]);
-        let max_w_sq = beta.saturating_mul(beta);
+        let w_norm_sq = checked_l2_norm_sq_i64(&w[..active_len.min(w.len())])
+            .expect("Bin1Proj256::sample_and_apply_resampled: witness norm overflowed u128");
+        let max_w_sq = beta
+            .checked_mul(beta)
+            .expect("Bin1Proj256::sample_and_apply_resampled: beta^2 overflowed u128");
+        let two_max_w_sq = max_w_sq
+            .checked_mul(2)
+            .expect("Bin1Proj256::sample_and_apply_resampled: 2*beta^2 overflowed u128");
         assert!(
-            w_norm_sq <= max_w_sq.saturating_mul(2),
-            "Bin1Proj256::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({}) — check beta / stage1_ell_w!",
-            max_w_sq.saturating_mul(2),
+            w_norm_sq <= two_max_w_sq,
+            "Bin1Proj256::sample_and_apply_resampled: witness ||w||_2^2 ({w_norm_sq}) exceeds 2*beta^2 ({two_max_w_sq}) — check beta / stage1_ell_w!",
         );
-        let max_sq = BIN1_NORM_SQ_NUM.saturating_mul(max_w_sq);
-        for nonce in 0..=u16::MAX {
+        let max_sq = BIN1_NORM_SQ_NUM
+            .checked_mul(max_w_sq)
+            .expect("Bin1Proj256::sample_and_apply_resampled: max_sq overflowed u128");
+        for nonce in 0..=BIN1_MAX_NONCE {
             let proj = Self {
                 seed,
                 nonce,
                 active_len,
             };
             let y = proj.apply_i64(w);
-            if l2_norm_sq_i64(&y) <= max_sq {
+            if checked_l2_norm_sq_i64(&y).is_some_and(|s| s <= max_sq) {
                 return (proj, y);
             }
         }
-        panic!("Bin1Proj256 resampling failed to find nonce within u16::MAX (check beta!)");
+        panic!("Bin1Proj256 resampling failed to find nonce within BIN1_MAX_NONCE (check beta!)");
     }
 
     /// Prover: compute `y = J * w in Z^{256}`.

@@ -2,7 +2,7 @@
 
 use super::chain::StructuredKaneNelson;
 use crate::field::ext_field::{ExtAcc, ExtElem, ExtFieldParams};
-use crate::transcript::FastPrng;
+use crate::transcript::Shake256;
 
 /// 2-Step Bilinear Tensor JL (`p_i = r1_i^T V r2_i`, retained for reference/comparison).
 #[derive(Clone, Debug)]
@@ -17,15 +17,15 @@ pub struct BilinearTensorJl {
 
 impl BilinearTensorJl {
     pub fn from_seed(seed: [u8; 32], n_rows: usize, rows: usize, cols: usize) -> Self {
-        let mut prng1 = FastPrng::from_seed(&seed, 0xB111_0001);
-        let mut prng2 = FastPrng::from_seed(&seed, 0xB111_0002);
+        let mut xof1 = Shake256::from_seed_domain(&seed, 0xB111_0001);
+        let mut xof2 = Shake256::from_seed_domain(&seed, 0xB111_0002);
         let mut r1 = vec![0i8; n_rows * rows];
         let mut r2 = vec![0i8; n_rows * cols];
         for v in &mut r1 {
-            *v = prng1.next_rademacher() as i8;
+            *v = xof1.squeeze_rademacher() as i8;
         }
         for v in &mut r2 {
-            *v = prng2.next_rademacher() as i8;
+            *v = xof2.squeeze_rademacher() as i8;
         }
         Self { seed, n_rows, rows, cols, r1, r2 }
     }

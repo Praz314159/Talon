@@ -1,7 +1,7 @@
 //! Base field $\F_{q_{36}}$ ($q_{36} = 2^{36} - 399$), gadget decomposition, and quartic extension $\F_{q_{36}^4}$.
 
 use crate::error::WireError;
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 use crate::wire::{ByteReader, ByteWriter};
 
 /// 36-bit Crandall prime $q_{36} = 2^{36} - 303 \equiv 17 \pmod{32}$.
@@ -57,16 +57,19 @@ pub const fn q36_neg(a: u64) -> u64 {
     if a == 0 { 0 } else { Q36_P - a }
 }
 
-/// Fast Crandall reduction of `x < 2^{76}` modulo $q_{36} = 2^{36} - 303$.
+/// Exact Crandall reduction of any `u128` modulo $q_{36} = 2^{36} - 303$.
 #[inline(always)]
 pub const fn q36_reduce128(x: u128) -> u64 {
-    let lo = (x as u64) & Q36_MASK;
-    let hi = (x >> 36) as u64;
-    // t = lo + 303 * hi < 2^36 + 303 * 2^40 < 2^49
-    let t = (lo as u128) + (hi as u128) * (Q36_C as u128);
-    let lo2 = (t as u64) & Q36_MASK;
-    let hi2 = (t >> 36) as u64; // < 2^13
-    // t2 = lo2 + 303 * hi2 < 2^36 + 303 * 8192 < 2 * Q36_P
+    let lo0 = x & (Q36_MASK as u128);
+    let mid = (x >> 36) & (Q36_MASK as u128);
+    let hi = x >> 72; // < 2^56
+    // t < 2^36 + 303 * 2^36 + 303^2 * 2^56 < 2^73
+    let t = lo0 + mid * (Q36_C as u128) + hi * ((Q36_C * Q36_C) as u128);
+    let lo1 = (t as u64) & Q36_MASK;
+    let hi1 = (t >> 36) as u64; // < 2^37
+    let t2 = (lo1 as u128) + (hi1 as u128) * (Q36_C as u128); // < 2^46
+    let lo2 = (t2 as u64) & Q36_MASK;
+    let hi2 = (t2 >> 36) as u64; // < 2^10
     let mut r = lo2 + hi2 * Q36_C;
     if r >= Q36_P {
         r -= Q36_P;
@@ -425,12 +428,11 @@ impl Q36Ext4Acc {
 
 /// Sample a uniform challenge in $\F_{q_{36}^4}$ from the Fiat–Shamir transcript.
 pub fn challenge_q36_ext4(tr: &mut Transcript, label: &[u8]) -> Q36Ext4 {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut c = [0u64; 4];
     for limb in &mut c {
         loop {
-            let v = prng.next_u64() & Q36_MASK;
+            let v = xof.squeeze_u64() & Q36_MASK;
             if v < Q36_P {
                 *limb = v;
                 break;
@@ -442,14 +444,13 @@ pub fn challenge_q36_ext4(tr: &mut Transcript, label: &[u8]) -> Q36Ext4 {
 
 /// Sample a vector of `len` uniform challenges in $\F_{q_{36}^4}$.
 pub fn challenge_q36_ext4_vec(tr: &mut Transcript, label: &[u8], len: usize) -> Vec<Q36Ext4> {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         let mut c = [0u64; 4];
         for limb in &mut c {
             loop {
-                let v = prng.next_u64() & Q36_MASK;
+                let v = xof.squeeze_u64() & Q36_MASK;
                 if v < Q36_P {
                     *limb = v;
                     break;
@@ -489,5 +490,27 @@ pub fn eval_eq_q36_lsb(r: &[Q36Ext4], s: &[Q36Ext4]) -> Q36Ext4 {
         acc = acc.mul(t0.add(t1));
     }
     acc
+}
+
+#[cfg(test)]
+mod low1_tests {
+    use super::*;
+
+    #[test]
+    fn test_q36_reduce128_full_range() {
+        for &x in &[
+            0u128,
+            1,
+            Q36_P as u128 - 1,
+            Q36_P as u128,
+            1u128 << 72,
+            1u128 << 100,
+            1u128 << 127,
+            u128::MAX - 1,
+            u128::MAX,
+        ] {
+            assert_eq!(q36_reduce128(x), (x % (Q36_P as u128)) as u64);
+        }
+    }
 }
 

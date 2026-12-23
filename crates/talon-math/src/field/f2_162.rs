@@ -3,7 +3,7 @@
 //! Admissible Weight-44 Binary Challenges $\mathcal{C}_{162}^{\mathrm{bin}}$ ($T_3 = 38$, $|\mathcal{C}| > 2^{132}$),
 //! and 31-bit Crandall Radix-$243$ NTT Engine (`3`-prime binary commit + `4`-prime full $R^{(3)}_q$ arithmetic).
 
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 
 /// Degree of the conductor-$243$ cyclotomic ring $R^{(3)} = \Z\[X\]/(X^{162} + X^{81} + 1)$.
 pub const R162_D: usize = 162;
@@ -300,16 +300,14 @@ impl F2_162 {
 }
 
 pub fn challenge_f2_162(tr: &mut Transcript, label: &[u8]) -> F2_162 {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0xF2A2_0001);
-    F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64())
+    let mut xof = tr.fork_xof(label);
+    F2_162::from_limbs(xof.squeeze_u64(), xof.squeeze_u64(), xof.squeeze_u64())
 }
 
 pub fn challenge_f2_162_vec(tr: &mut Transcript, label: &[u8], count: usize) -> Vec<F2_162> {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0xF2A2_0002);
+    let mut xof = tr.fork_xof(label);
     (0..count)
-        .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+        .map(|_| F2_162::from_limbs(xof.squeeze_u64(), xof.squeeze_u64(), xof.squeeze_u64()))
         .collect()
 }
 
@@ -384,6 +382,7 @@ impl F2_162 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::FastPrng;
 
     #[test]
     fn test_f2_162_field_and_wire_roundtrip() {

@@ -217,6 +217,7 @@ pub fn prove_deg2_q32_small(
         cur = half;
     }
 
+    a[0].absorb_into(label, tr);
     (
         SumcheckProofDeg2Q32 {
             rounds,
@@ -237,12 +238,19 @@ pub fn verify_deg2_q32(
     if proof.rounds.len() != mu {
         return Err("q32 sumcheck: round count mismatch");
     }
+    let is_canon = |e: Q32Ext4| e.c.iter().all(|&x| x < Q32_P);
+    if !is_canon(proof.final_a) || !is_canon(proof.final_b) {
+        return Err("q32 sumcheck: non-canonical final element");
+    }
     let inv2 = q32_inv(2);
     let mut cur = claim;
     let mut rs = Vec::with_capacity(mu);
     for rd in &proof.rounds {
         let g0 = rd.g0;
         let g2 = rd.g2;
+        if !is_canon(g0) || !is_canon(g2) {
+            return Err("q32 sumcheck: non-canonical round element");
+        }
         let g1 = cur.sub(g0);
         g0.absorb_into(label, tr);
         g2.absorb_into(label, tr);
@@ -253,9 +261,13 @@ pub fn verify_deg2_q32(
         let c1 = g1.sub(g0).sub(c2);
         cur = g0.add(r.mul(c1.add(r.mul(c2))));
     }
+    if proof.final_b == Q32Ext4::ZERO {
+        return Err("q32 sumcheck: degenerate zero final_b");
+    }
     if proof.final_a.mul(proof.final_b) != cur {
         return Err("q32 sumcheck: final product mismatch");
     }
+    proof.final_a.absorb_into(label, tr);
     Ok((rs, proof.final_a, proof.final_b))
 }
 

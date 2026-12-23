@@ -1,7 +1,7 @@
 //! Base field $\F_{q_{32}}$ ($q_{32} = 2^{32} - 527$), gadget decomposition, and quartic extension $\F_{q_{32}^4}$.
 
 use crate::error::WireError;
-use crate::transcript::{FastPrng, Transcript};
+use crate::transcript::Transcript;
 use crate::wire::{ByteReader, ByteWriter};
 
 pub const Q32_P: u32 = 4_294_966_769;
@@ -404,12 +404,11 @@ impl Q32Ext4Acc {
 }
 
 pub fn challenge_q32_ext4(tr: &mut Transcript, label: &[u8]) -> Q32Ext4 {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut c = [0u32; 4];
     for limb in &mut c {
         loop {
-            let v = prng.next_u64() as u32;
+            let v = xof.squeeze_u32();
             if v < Q32_P {
                 *limb = v;
                 break;
@@ -420,14 +419,13 @@ pub fn challenge_q32_ext4(tr: &mut Transcript, label: &[u8]) -> Q32Ext4 {
 }
 
 pub fn challenge_q32_ext4_vec(tr: &mut Transcript, label: &[u8], len: usize) -> Vec<Q32Ext4> {
-    let seed = tr.challenge_seed(label);
-    let mut prng = FastPrng::from_seed(&seed, 0);
+    let mut xof = tr.fork_xof(label);
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         let mut c = [0u32; 4];
         for limb in &mut c {
             loop {
-                let v = prng.next_u64() as u32;
+                let v = xof.squeeze_u32();
                 if v < Q32_P {
                     *limb = v;
                     break;

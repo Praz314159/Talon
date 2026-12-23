@@ -125,6 +125,20 @@ impl Shake256 {
         self.squeeze(&mut buf);
         u32::from_le_bytes(buf)
     }
+
+    /// Initialize a 256-bit SHAKE256 XOF from a 32-byte seed and 64-bit domain separator.
+    pub fn from_seed_domain(seed: &[u8; 32], domain: u64) -> Self {
+        let mut s = Self::new();
+        s.absorb(b"TALON_XOF_V1:");
+        s.absorb(seed);
+        s.absorb(&domain.to_le_bytes());
+        s
+    }
+
+    #[inline]
+    pub fn squeeze_rademacher(&mut self) -> i32 {
+        if (self.squeeze_u64() & 1) == 0 { 1 } else { -1 }
+    }
 }
 
 impl Default for Shake256 {
@@ -150,6 +164,7 @@ impl Transcript {
     }
 
     pub fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
+        self.acc.absorb(&[0x00]);
         self.acc.absorb(&(label.len() as u64).to_le_bytes());
         self.acc.absorb(label);
         self.acc.absorb(&(data.len() as u64).to_le_bytes());
@@ -174,14 +189,23 @@ impl Transcript {
 
     fn fork_squeeze(&mut self, label: &[u8]) -> Shake256 {
         self.counter += 1;
+        let label_len = (label.len() as u64).to_le_bytes();
+        let ctr = self.counter.to_le_bytes();
         let mut forked = self.acc.clone();
-        forked.absorb(b":CHAL:");
-        forked.absorb(&(label.len() as u64).to_le_bytes());
+        forked.absorb(&[0x01]);
+        forked.absorb(&label_len);
         forked.absorb(label);
-        forked.absorb(&self.counter.to_le_bytes());
-        self.acc.absorb(b":SAMPLED:");
-        self.acc.absorb(&self.counter.to_le_bytes());
+        forked.absorb(&ctr);
+        self.acc.absorb(&[0x02]);
+        self.acc.absorb(&label_len);
+        self.acc.absorb(label);
+        self.acc.absorb(&ctr);
         forked
+    }
+
+    /// Fork a domain-separated 256-bit SHAKE256 XOF stream from the current transcript state.
+    pub fn fork_xof(&mut self, label: &[u8]) -> Shake256 {
+        self.fork_squeeze(label)
     }
 
     pub fn challenge_seed(&mut self, label: &[u8]) -> [u8; 32] {
@@ -272,8 +296,9 @@ impl Transcript {
     }
 }
 
-/// Fast deterministic SplitMix64 PRNG seeded from SHAKE256
-/// (used for expanding public Ajtai and Kane–Nelson matrices).
+/// Non-cryptographic SplitMix64 PRNG for deterministic test and benchmark witness generation ONLY.
+/// Never use for Fiat–Shamir challenges or cryptographic matrix sampling; use [`Transcript::fork_xof`]
+/// or [`Shake256::from_seed_domain`] instead.
 #[derive(Clone, Copy)]
 pub struct FastPrng {
     state: u64,
@@ -332,5 +357,14 @@ mod tests {
                 0x23, 0x3b, 0x3f, 0xeb, 0x74, 0x3e, 0xeb, 0x24
             ]
         );
+    }
+
+    #[test]
+    fn test_fork_squeeze_label_domain_separation() {
+        let mut t1 = Transcript::new(b"dom");
+        let mut t2 = Transcript::new(b"dom");
+        let _ = t1.challenge_seed(b"label_a");
+        let _ = t2.challenge_seed(b"label_b");
+        assert_ne!(t1.challenge_seed(b"next"), t2.challenge_seed(b"next"));
     }
 }

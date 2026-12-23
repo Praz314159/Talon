@@ -594,7 +594,7 @@ pub unsafe fn kn_add_scaled_transpose_avx512(
             off += 8;
         }
         // Tail (`< 8` elements)
-        while off < n {
+        if off < n {
             let x = (x_base + off) as u64;
             let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, x, ep);
             let mut t0 = [0u64; 8];
@@ -605,7 +605,6 @@ pub unsafe fn kn_add_scaled_transpose_avx512(
             for r in 0..rem {
                 dst[off + r] = dst[off + r].add(Q64Ext { c0: t0[r], c1: t1[r] });
             }
-            break;
         }
     }
 }
@@ -1111,7 +1110,7 @@ pub unsafe fn fold_one_hot_i32_avx512(
 
 
 /// 8-wide AVX-512 SplitMix64 -> canonical `F_{q64}` generator (`r < Q64_P`),
-/// matching `FlatStreamKey::sample_coeff` bit-for-bit (with exact scalar rejection fallback).
+/// matching `FlatStreamKey::gen_poly` bit-for-bit (with exact scalar rejection fallback).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn splitmix64_q64_x8(st: __m512i, k1: u64) -> __m512i {
@@ -1149,9 +1148,303 @@ unsafe fn splitmix64_q64_x8(st: __m512i, k1: u64) -> __m512i {
     }
 }
 
-/// Fused 8-wide AVX-512 seed-streamed flat Ajtai verifier contraction over `R_q`:
+/// 8-wide AVX-512 flat Ajtai polynomial generator: fills `out[0..128]` with canonical
+/// `< Q64_P` coefficients bit-exact with `FlatStreamKey::gen_poly(row_k, j)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64_flat_gen_poly_avx512(
+    k0: u64,
+    k1: u64,
+    row_k: usize,
+    j: usize,
+    out: &mut [u64; R128_D],
+) {
+    const GAMMA: u64 = 0x9e3779b97f4a7c15;
+    unsafe {
+        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
+        let mut st_init = [0u64; 8];
+        for lane in 0..8u64 {
+            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
+        }
+        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
+        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
+        let dst = out.as_mut_ptr();
+        for blk in 0..(R128_D / 8) {
+            let r = splitmix64_q64_x8(st, k1);
+            _mm512_storeu_si512(dst.add(blk * 8) as *mut __m512i, r);
+            st = _mm512_add_epi64(st, vstep);
+        }
+    }
+}
+
+/// 8-wide AVX-512 doubled flat Ajtai generator: fills `out[0..256]` with `[-A[row_k, j] || +A[row_k, j]]`
+/// bit-exact with `FlatStreamKey::gen_poly_ext(row_k, j)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64_flat_gen_poly_ext_avx512(
+    k0: u64,
+    k1: u64,
+    row_k: usize,
+    j: usize,
+    out: &mut [u64; 2 * R128_D],
+) {
+    const GAMMA: u64 = 0x9e3779b97f4a7c15;
+    unsafe {
+        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
+        let mut st_init = [0u64; 8];
+        for lane in 0..8u64 {
+            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
+        }
+        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
+        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let zero = _mm512_setzero_si512();
+        let dst = out.as_mut_ptr();
+        for blk in 0..(R128_D / 8) {
+            let r = splitmix64_q64_x8(st, k1);
+            let nz = _mm512_cmpneq_epi64_mask(r, zero);
+            let nr = _mm512_mask_sub_epi64(zero, nz, vq, r);
+            _mm512_storeu_si512(dst.add(blk * 8) as *mut __m512i, nr);
+            _mm512_storeu_si512(dst.add(R128_D + blk * 8) as *mut __m512i, r);
+            st = _mm512_add_epi64(st, vstep);
+        }
+    }
+}
+
+/// Fused 8-wide AVX-512IFMA flat Ajtai generator + centered-to-CRT conversion + forward NTT
+/// across `n_primes` (2 or 3) 50-bit IFMA primes in ONE pass over SplitMix64!
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn q64_flat_gen_poly_ifma_avx512(
+    k0: u64,
+    k1: u64,
+    row_k: usize,
+    j: usize,
+    plans: &[crate::ring::ifma_ntt::IfmaNttPlan128; 3],
+    n_primes: usize,
+    out: &mut [[u64; R128_D]; 3],
+) {
+    const GAMMA: u64 = 0x9e3779b97f4a7c15;
+    const HALF_Q: u64 = (Q64_P - 1) / 2;
+    const MASK50: u64 = (1u64 << 50) - 1;
+    debug_assert!(n_primes == 2 || n_primes == 3);
+    unsafe {
+        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
+        let mut st_init = [0u64; 8];
+        for lane in 0..8u64 {
+            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
+        }
+        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
+        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
+        let vq64 = _mm512_set1_epi64(Q64_P as i64);
+        let vhalf_q = _mm512_set1_epi64(HALF_Q as i64);
+        let vmask50 = _mm512_set1_epi64(MASK50 as i64);
+        let zero = _mm512_setzero_si512();
+
+        let vp0 = _mm512_set1_epi64(plans[0].p as i64);
+        let vc0 = _mm512_set1_epi64(plans[0].c as i64);
+        let vp1 = _mm512_set1_epi64(plans[1].p as i64);
+        let vc1 = _mm512_set1_epi64(plans[1].c as i64);
+        let vp2 = _mm512_set1_epi64(plans[2].p as i64);
+        let vc2 = _mm512_set1_epi64(plans[2].c as i64);
+
+        macro_rules! map_centered {
+            ($mag:expr, $is_neg:expr, $vp:expr, $vc:expr) => {{
+                let lo = _mm512_and_si512($mag, vmask50);
+                let hi = _mm512_srli_epi64($mag, 50);
+                let t = _mm512_add_epi64(lo, _mm512_mul_epu32(hi, $vc));
+                let ge = _mm512_cmpge_epu64_mask(t, $vp);
+                let r = _mm512_mask_sub_epi64(t, ge, t, $vp);
+                let nz = _mm512_cmpneq_epi64_mask(r, zero);
+                _mm512_mask_sub_epi64(r, $is_neg & nz, $vp, r)
+            }};
+        }
+
+        let p0 = out[0].as_mut_ptr();
+        let p1 = out[1].as_mut_ptr();
+        let p2 = out[2].as_mut_ptr();
+
+        for blk in 0..(R128_D / 8) {
+            let v = splitmix64_q64_x8(st, k1);
+            st = _mm512_add_epi64(st, vstep);
+            let is_neg = _mm512_cmpgt_epu64_mask(v, vhalf_q);
+            let mag = _mm512_mask_sub_epi64(v, is_neg, vq64, v);
+            let off = blk * 8;
+            _mm512_storeu_si512(p0.add(off) as *mut __m512i, map_centered!(mag, is_neg, vp0, vc0));
+            _mm512_storeu_si512(p1.add(off) as *mut __m512i, map_centered!(mag, is_neg, vp1, vc1));
+            if n_primes == 3 {
+                _mm512_storeu_si512(
+                    p2.add(off) as *mut __m512i,
+                    map_centered!(mag, is_neg, vp2, vc2),
+                );
+            }
+        }
+        for r in 0..n_primes {
+            super::ifma::ifma_ntt128_fwd_avx512(&mut out[r], &plans[r]);
+        }
+    }
+}
+
+/// Zero-spill AVX-512IFMA (`52+12` `vpmadd52`) seed-streamed flat Ajtai verifier contraction:
 /// computes `out[i] = sum_{dj=0..eq_slice.len()} eq_slice[dj] * A[row_k, j_start + dj][i] (mod Q64_P)`
-/// with zero DRAM matrix reads and one Crandall reduction per 8-lane block.
+/// with zero carry masks, zero stack spills, and L1-hot 1024-element chunking.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn q64_flat_stream_comb_ifma_avx512(
+    k0: u64,
+    k1: u64,
+    row_k: usize,
+    j_start: usize,
+    eq_slice: &[Q64Ext],
+    out: &mut [Q64Ext; R128_D],
+) {
+    const GAMMA: u64 = 0x9e3779b97f4a7c15;
+    const MASK52: u64 = (1u64 << 52) - 1;
+    const MASK24: u64 = (1u64 << 24) - 1;
+    const CHUNK: usize = 1024;
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let one = _mm512_set1_epi64(1);
+        let vmask52 = _mm512_set1_epi64(MASK52 as i64);
+        let vmask24 = _mm512_set1_epi64(MASK24 as i64);
+        let v59 = _mm512_set1_epi64(Q64_C as i64);
+        let v3481 = _mm512_set1_epi64((Q64_C * Q64_C) as i64);
+        let vstep_j = _mm512_set1_epi64((128u64.wrapping_mul(GAMMA)) as i64);
+
+        let mut acc_c0 = [zero; R128_D / 8];
+        let mut acc_c1 = [zero; R128_D / 8];
+
+        // Exact reduction of `s0 + 2^52 * s1 + 2^104 * s2 (mod 2^64 - 59)` for `s2 < 2^35`.
+        macro_rules! fold_ifma_q64 {
+            ($s0:expr, $s1:expr, $s2:expr) => {{
+                let s1_lo = _mm512_slli_epi64($s1, 52);
+                let s1_hi = _mm512_srli_epi64($s1, 12);
+                let lo0 = _mm512_add_epi64($s0, s1_lo);
+                let c0 = _mm512_cmplt_epu64_mask(lo0, $s0);
+                let hi0 = _mm512_mask_add_epi64(s1_hi, c0, s1_hi, one);
+
+                // s2 = s2_lo (< 2^24) + 2^24 * s2_hi (< 2^11)
+                // 2^104 * s2_lo == 2^40 * (59 * s2_lo) (mod q); 2^128 * s2_hi == 3481 * s2_hi (mod q)
+                let s2_lo = _mm512_and_si512($s2, vmask24);
+                let s2_hi = _mm512_srli_epi64($s2, 24);
+                let p59 = _mm512_mul_epu32(s2_lo, v59); // < 59 * 2^24 < 2^30
+                let p59_lo = _mm512_slli_epi64(_mm512_and_si512(p59, vmask24), 40);
+                let p59_hi = _mm512_srli_epi64(p59, 24); // < 64
+                let term_hi = _mm512_mul_epu32(s2_hi, v3481); // < 2^23
+
+                let lo1 = _mm512_add_epi64(lo0, p59_lo);
+                let c1 = _mm512_cmplt_epu64_mask(lo1, lo0);
+                let lo2 = _mm512_add_epi64(lo1, term_hi);
+                let c2 = _mm512_cmplt_epu64_mask(lo2, lo1);
+
+                let hi1 = _mm512_add_epi64(hi0, p59_hi);
+                let hi2 = _mm512_mask_add_epi64(hi1, c1, hi1, one);
+                let hi3 = _mm512_mask_add_epi64(hi2, c2, hi2, one);
+                q64_reduce128_x8(lo2, hi3)
+            }};
+        }
+
+        let mut ch_off = 0usize;
+        while ch_off < eq_slice.len() {
+            let ch_len = CHUNK.min(eq_slice.len() - ch_off);
+            let ch_eq = &eq_slice[ch_off..ch_off + ch_len];
+            let base_rk_j = ((row_k as u64) << 40) | (((j_start + ch_off) as u64) << 7);
+
+            for blk_pair in 0..(R128_D / 16) {
+                let b0 = blk_pair * 2;
+                let b1 = b0 + 1;
+                let i0 = (b0 * 8) as u64;
+                let i1 = (b1 * 8) as u64;
+                let mut st_a_arr = [0u64; 8];
+                let mut st_b_arr = [0u64; 8];
+                for lane in 0..8u64 {
+                    st_a_arr[lane as usize] =
+                        k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
+                    st_b_arr[lane as usize] =
+                        k0.wrapping_add((base_rk_j | (i1 + lane)).wrapping_mul(GAMMA));
+                }
+                let mut st_a = _mm512_loadu_si512(st_a_arr.as_ptr() as *const __m512i);
+                let mut st_b = _mm512_loadu_si512(st_b_arr.as_ptr() as *const __m512i);
+
+                // Only 12 accumulator ZMMs total (zero stack spills!)
+                let mut a0_s0 = zero; let mut a0_s1 = zero; let mut a0_s2 = zero;
+                let mut a1_s0 = zero; let mut a1_s1 = zero; let mut a1_s2 = zero;
+                let mut b0_s0 = zero; let mut b0_s1 = zero; let mut b0_s2 = zero;
+                let mut b1_s0 = zero; let mut b1_s1 = zero; let mut b1_s2 = zero;
+
+                for &ej in ch_eq {
+                    if ej.c0 != 0 || ej.c1 != 0 {
+                        let e0_lo = _mm512_set1_epi64((ej.c0 & MASK52) as i64);
+                        let e0_hi = _mm512_set1_epi64((ej.c0 >> 52) as i64);
+                        let e1_lo = _mm512_set1_epi64((ej.c1 & MASK52) as i64);
+                        let e1_hi = _mm512_set1_epi64((ej.c1 >> 52) as i64);
+
+                        let va = splitmix64_q64_x8(st_a, k1);
+                        let va_lo = _mm512_and_si512(va, vmask52);
+                        let va_hi = _mm512_srli_epi64(va, 52);
+
+                        a0_s0 = _mm512_madd52lo_epu64(a0_s0, va_lo, e0_lo);
+                        a0_s1 = _mm512_madd52hi_epu64(a0_s1, va_lo, e0_lo);
+                        a0_s1 = _mm512_madd52lo_epu64(a0_s1, va_lo, e0_hi);
+                        a0_s1 = _mm512_madd52lo_epu64(a0_s1, va_hi, e0_lo);
+                        a0_s2 = _mm512_madd52hi_epu64(a0_s2, va_lo, e0_hi);
+                        a0_s2 = _mm512_madd52hi_epu64(a0_s2, va_hi, e0_lo);
+                        a0_s2 = _mm512_madd52lo_epu64(a0_s2, va_hi, e0_hi);
+
+                        a1_s0 = _mm512_madd52lo_epu64(a1_s0, va_lo, e1_lo);
+                        a1_s1 = _mm512_madd52hi_epu64(a1_s1, va_lo, e1_lo);
+                        a1_s1 = _mm512_madd52lo_epu64(a1_s1, va_lo, e1_hi);
+                        a1_s1 = _mm512_madd52lo_epu64(a1_s1, va_hi, e1_lo);
+                        a1_s2 = _mm512_madd52hi_epu64(a1_s2, va_lo, e1_hi);
+                        a1_s2 = _mm512_madd52hi_epu64(a1_s2, va_hi, e1_lo);
+                        a1_s2 = _mm512_madd52lo_epu64(a1_s2, va_hi, e1_hi);
+
+                        let vb = splitmix64_q64_x8(st_b, k1);
+                        let vb_lo = _mm512_and_si512(vb, vmask52);
+                        let vb_hi = _mm512_srli_epi64(vb, 52);
+
+                        b0_s0 = _mm512_madd52lo_epu64(b0_s0, vb_lo, e0_lo);
+                        b0_s1 = _mm512_madd52hi_epu64(b0_s1, vb_lo, e0_lo);
+                        b0_s1 = _mm512_madd52lo_epu64(b0_s1, vb_lo, e0_hi);
+                        b0_s1 = _mm512_madd52lo_epu64(b0_s1, vb_hi, e0_lo);
+                        b0_s2 = _mm512_madd52hi_epu64(b0_s2, vb_lo, e0_hi);
+                        b0_s2 = _mm512_madd52hi_epu64(b0_s2, vb_hi, e0_lo);
+                        b0_s2 = _mm512_madd52lo_epu64(b0_s2, vb_hi, e0_hi);
+
+                        b1_s0 = _mm512_madd52lo_epu64(b1_s0, vb_lo, e1_lo);
+                        b1_s1 = _mm512_madd52hi_epu64(b1_s1, vb_lo, e1_lo);
+                        b1_s1 = _mm512_madd52lo_epu64(b1_s1, vb_lo, e1_hi);
+                        b1_s1 = _mm512_madd52lo_epu64(b1_s1, vb_hi, e1_lo);
+                        b1_s2 = _mm512_madd52hi_epu64(b1_s2, vb_lo, e1_hi);
+                        b1_s2 = _mm512_madd52hi_epu64(b1_s2, vb_hi, e1_lo);
+                        b1_s2 = _mm512_madd52lo_epu64(b1_s2, vb_hi, e1_hi);
+                    }
+                    st_a = _mm512_add_epi64(st_a, vstep_j);
+                    st_b = _mm512_add_epi64(st_b, vstep_j);
+                }
+
+                acc_c0[b0] = q64_add_x8(acc_c0[b0], fold_ifma_q64!(a0_s0, a0_s1, a0_s2));
+                acc_c1[b0] = q64_add_x8(acc_c1[b0], fold_ifma_q64!(a1_s0, a1_s1, a1_s2));
+                acc_c0[b1] = q64_add_x8(acc_c0[b1], fold_ifma_q64!(b0_s0, b0_s1, b0_s2));
+                acc_c1[b1] = q64_add_x8(acc_c1[b1], fold_ifma_q64!(b1_s0, b1_s1, b1_s2));
+            }
+            ch_off += ch_len;
+        }
+
+        let mut c0_buf = [0u64; R128_D];
+        let mut c1_buf = [0u64; R128_D];
+        for blk in 0..(R128_D / 8) {
+            let off = blk * 8;
+            _mm512_storeu_si512(c0_buf.as_mut_ptr().add(off) as *mut __m512i, acc_c0[blk]);
+            _mm512_storeu_si512(c1_buf.as_mut_ptr().add(off) as *mut __m512i, acc_c1[blk]);
+        }
+        for i in 0..R128_D {
+            out[i] = Q64Ext {
+                c0: c0_buf[i],
+                c1: c1_buf[i],
+            };
+        }
+    }
+}
+
+/// Fused 8-wide AVX-512 seed-streamed flat Ajtai verifier contraction over `R_q` (non-IFMA fallback,
+/// 1 block at a time for zero register spills).
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn q64_flat_stream_comb_avx512(
     k0: u64,
@@ -1200,31 +1493,20 @@ pub unsafe fn q64_flat_stream_comb_avx512(
         }
 
         let base_rk_j = ((row_k as u64) << 40) | ((j_start as u64) << 7);
-        for blk_pair in 0..(R128_D / 16) {
-            let i0 = (blk_pair * 16) as u64;
-            let i1 = i0 + 8;
-            let mut st_a_arr = [0u64; 8];
-            let mut st_b_arr = [0u64; 8];
+        for blk in 0..(R128_D / 8) {
+            let i0 = (blk * 8) as u64;
+            let mut st_arr = [0u64; 8];
             for lane in 0..8u64 {
-                st_a_arr[lane as usize] = k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
-                st_b_arr[lane as usize] = k0.wrapping_add((base_rk_j | (i1 + lane)).wrapping_mul(GAMMA));
+                st_arr[lane as usize] = k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
             }
-            let mut st_a = _mm512_loadu_si512(st_a_arr.as_ptr() as *const __m512i);
-            let mut st_b = _mm512_loadu_si512(st_b_arr.as_ptr() as *const __m512i);
+            let mut st = _mm512_loadu_si512(st_arr.as_ptr() as *const __m512i);
 
-            let mut ll0a = zero; let mut cll0a = zero;
-            let mut md0a = zero; let mut cmd0a = zero;
-            let mut hh0a = zero; let mut chh0a = zero;
-            let mut ll1a = zero; let mut cll1a = zero;
-            let mut md1a = zero; let mut cmd1a = zero;
-            let mut hh1a = zero; let mut chh1a = zero;
-
-            let mut ll0b = zero; let mut cll0b = zero;
-            let mut md0b = zero; let mut cmd0b = zero;
-            let mut hh0b = zero; let mut chh0b = zero;
-            let mut ll1b = zero; let mut cll1b = zero;
-            let mut md1b = zero; let mut cmd1b = zero;
-            let mut hh1b = zero; let mut chh1b = zero;
+            let mut ll0 = zero; let mut cll0 = zero;
+            let mut md0 = zero; let mut cmd0 = zero;
+            let mut hh0 = zero; let mut chh0 = zero;
+            let mut ll1 = zero; let mut cll1 = zero;
+            let mut md1 = zero; let mut cmd1 = zero;
+            let mut hh1 = zero; let mut chh1 = zero;
 
             for &ej in eq_slice {
                 if ej.c0 != 0 || ej.c1 != 0 {
@@ -1233,42 +1515,26 @@ pub unsafe fn q64_flat_stream_comb_avx512(
                     let e1_lo = _mm512_set1_epi64((ej.c1 & 0xFFFF_FFFF) as i64);
                     let e1_hi = _mm512_set1_epi64((ej.c1 >> 32) as i64);
 
-                    let va = splitmix64_q64_x8(st_a, k1);
+                    let va = splitmix64_q64_x8(st, k1);
                     let va_hi = _mm512_srli_epi64(va, 32);
-                    lazy_mac_limb!(ll0a, cll0a, _mm512_mul_epu32(va, e0_lo));
-                    lazy_mac_limb!(md0a, cmd0a, _mm512_mul_epu32(va, e0_hi));
-                    lazy_mac_limb!(md0a, cmd0a, _mm512_mul_epu32(va_hi, e0_lo));
-                    lazy_mac_limb!(hh0a, chh0a, _mm512_mul_epu32(va_hi, e0_hi));
-                    lazy_mac_limb!(ll1a, cll1a, _mm512_mul_epu32(va, e1_lo));
-                    lazy_mac_limb!(md1a, cmd1a, _mm512_mul_epu32(va, e1_hi));
-                    lazy_mac_limb!(md1a, cmd1a, _mm512_mul_epu32(va_hi, e1_lo));
-                    lazy_mac_limb!(hh1a, chh1a, _mm512_mul_epu32(va_hi, e1_hi));
-
-                    let vb = splitmix64_q64_x8(st_b, k1);
-                    let vb_hi = _mm512_srli_epi64(vb, 32);
-                    lazy_mac_limb!(ll0b, cll0b, _mm512_mul_epu32(vb, e0_lo));
-                    lazy_mac_limb!(md0b, cmd0b, _mm512_mul_epu32(vb, e0_hi));
-                    lazy_mac_limb!(md0b, cmd0b, _mm512_mul_epu32(vb_hi, e0_lo));
-                    lazy_mac_limb!(hh0b, chh0b, _mm512_mul_epu32(vb_hi, e0_hi));
-                    lazy_mac_limb!(ll1b, cll1b, _mm512_mul_epu32(vb, e1_lo));
-                    lazy_mac_limb!(md1b, cmd1b, _mm512_mul_epu32(vb, e1_hi));
-                    lazy_mac_limb!(md1b, cmd1b, _mm512_mul_epu32(vb_hi, e1_lo));
-                    lazy_mac_limb!(hh1b, chh1b, _mm512_mul_epu32(vb_hi, e1_hi));
+                    lazy_mac_limb!(ll0, cll0, _mm512_mul_epu32(va, e0_lo));
+                    lazy_mac_limb!(md0, cmd0, _mm512_mul_epu32(va, e0_hi));
+                    lazy_mac_limb!(md0, cmd0, _mm512_mul_epu32(va_hi, e0_lo));
+                    lazy_mac_limb!(hh0, chh0, _mm512_mul_epu32(va_hi, e0_hi));
+                    lazy_mac_limb!(ll1, cll1, _mm512_mul_epu32(va, e1_lo));
+                    lazy_mac_limb!(md1, cmd1, _mm512_mul_epu32(va, e1_hi));
+                    lazy_mac_limb!(md1, cmd1, _mm512_mul_epu32(va_hi, e1_lo));
+                    lazy_mac_limb!(hh1, chh1, _mm512_mul_epu32(va_hi, e1_hi));
                 }
-                st_a = _mm512_add_epi64(st_a, vstep_j);
-                st_b = _mm512_add_epi64(st_b, vstep_j);
+                st = _mm512_add_epi64(st, vstep_j);
             }
 
-            let r0a = fold_lazy_q64!(ll0a, cll0a, md0a, cmd0a, hh0a, chh0a);
-            let r1a = fold_lazy_q64!(ll1a, cll1a, md1a, cmd1a, hh1a, chh1a);
-            let r0b = fold_lazy_q64!(ll0b, cll0b, md0b, cmd0b, hh0b, chh0b);
-            let r1b = fold_lazy_q64!(ll1b, cll1b, md1b, cmd1b, hh1b, chh1b);
+            let r0 = fold_lazy_q64!(ll0, cll0, md0, cmd0, hh0, chh0);
+            let r1 = fold_lazy_q64!(ll1, cll1, md1, cmd1, hh1, chh1);
 
-            let dst_off = blk_pair * 16;
-            _mm512_storeu_si512(c0_buf.as_mut_ptr().add(dst_off) as *mut __m512i, r0a);
-            _mm512_storeu_si512(c1_buf.as_mut_ptr().add(dst_off) as *mut __m512i, r1a);
-            _mm512_storeu_si512(c0_buf.as_mut_ptr().add(dst_off + 8) as *mut __m512i, r0b);
-            _mm512_storeu_si512(c1_buf.as_mut_ptr().add(dst_off + 8) as *mut __m512i, r1b);
+            let dst_off = blk * 8;
+            _mm512_storeu_si512(c0_buf.as_mut_ptr().add(dst_off) as *mut __m512i, r0);
+            _mm512_storeu_si512(c1_buf.as_mut_ptr().add(dst_off) as *mut __m512i, r1);
         }
         for i in 0..R128_D {
             out[i] = Q64Ext {

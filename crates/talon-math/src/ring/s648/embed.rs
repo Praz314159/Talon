@@ -490,20 +490,13 @@ pub struct Challenge162Signed {
 impl Challenge162Signed {
     /// Deterministic sign derivation from sorted support `pos` (injectivity mod 2!).
     fn derive_signs(pos: &[u8; S648_CHALLENGE_WEIGHT]) -> [i8; S648_CHALLENGE_WEIGHT] {
-        // SplitMix64 hash of the sorted support vector
-        let mut h = 0x9e37_79b9_7f4a_7c15u64;
-        for &idx in pos {
-            h ^= (idx as u64).wrapping_add(0x517c_c1b7_2722_0a95);
-            h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        }
+        let mut xof = crate::transcript::Shake256::new();
+        xof.absorb(b"TALON_S648_SIGN_V1:");
+        xof.absorb(pos);
+        let bits = xof.squeeze_u64();
         let mut sgn = [1i8; S648_CHALLENGE_WEIGHT];
         for i in 0..S648_CHALLENGE_WEIGHT {
-            h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = h;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            sgn[i] = if (z & 1) == 0 { 1 } else { -1 };
+            sgn[i] = if ((bits >> i) & 1) == 0 { 1 } else { -1 };
         }
         sgn
     }
@@ -514,24 +507,13 @@ impl Challenge162Signed {
         for i in 0..R162_D {
             deck[i] = i as u8;
         }
-        let seed_bytes = tr.challenge_seed(label);
-        let mut state = u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap())
-            ^ u64::from_le_bytes(seed_bytes[8..16].try_into().unwrap()).rotate_left(17)
-            ^ u64::from_le_bytes(seed_bytes[16..24].try_into().unwrap()).rotate_left(33)
-            ^ u64::from_le_bytes(seed_bytes[24..32].try_into().unwrap()).rotate_left(49);
-        let mut next_u64 = || -> u64 {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
+        let mut xof = tr.fork_xof(label);
 
         for i in 0..S648_CHALLENGE_WEIGHT {
             let rem = (R162_D - i) as u64;
             let lim = u64::MAX - (u64::MAX % rem);
             let r = loop {
-                let v = next_u64();
+                let v = xof.squeeze_u64();
                 if v < lim {
                     break (v % rem) as usize;
                 }
