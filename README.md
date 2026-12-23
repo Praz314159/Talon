@@ -65,9 +65,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p talon-bench -- --suite p
 
 *All proof sizes above are exact canonical wire byte lengths (`proof.to_bytes().len()`), verified via strict round-trip deserialization.*
 
-## Contributing & CI
+## Contributing, Security & CI
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for code quality standards, formatting, and security guardrails.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md), and the live adversarial audit tracker in [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for code quality standards, formatting, cryptographic invariants, and known findings queued for remediation.
 
 ## License
 
