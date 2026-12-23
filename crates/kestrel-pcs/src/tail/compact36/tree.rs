@@ -133,6 +133,25 @@ pub fn hash_q36_nodes(label: &[u8], nodes: &[Q36SisNode]) -> [u8; 32] {
     out
 }
 
+/// Domain-separated SHAKE256 digest binding a sequence of `[Q36Ext4; R64_D]` evaluation polynomials (ROM).
+pub fn hash_z_polys_q36(label: &[u8], zs: &[[Q36Ext4; R64_D]]) -> [u8; 32] {
+    let mut sh = Shake256::new();
+    sh.absorb(b"KESTREL_Q36_Z_POLYS_V1:");
+    sh.absorb(&(label.len() as u64).to_le_bytes());
+    sh.absorb(label);
+    sh.absorb(&(zs.len() as u64).to_le_bytes());
+    for z in zs {
+        for e in z {
+            for &c in &e.c {
+                sh.absorb(&c.to_le_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    sh.squeeze(&mut out);
+    out
+}
+
 /// Flat unstructured Module-SIS commitment map over $R_{64} = \Z_{q_{36}}[X]/(X^{64}+1)$
 /// (pure flat $\mathsf{MSIS}$, zero Tree-vSIS levels).
 #[derive(Clone)]
@@ -147,7 +166,7 @@ pub struct Q36TreeAjtai {
 }
 
 impl Q36TreeAjtai {
-    /// Setup a flat unstructured uniform Module-SIS matrix sampled from 256-bit SHAKE256 XOF.
+    /// Setup a flat unstructured uniform Module-SIS matrix sampled in parallel from 256-bit SHAKE256 XOF.
     pub fn setup(
         ntt: Arc<PartialNtt64Q36>,
         seed: &[u8; 32],
@@ -157,48 +176,56 @@ impl Q36TreeAjtai {
     ) -> Self {
         assert!(n_polys >= 1 && kappa >= 1);
 
-        let mut xof = Shake256::from_seed_domain(seed, domain_id);
         let mask36 = (1u64 << 36) - 1;
-        let total = kappa * n_polys;
-        let mut raw = Vec::with_capacity(total);
-        for _ in 0..total {
-            let mut p = [0u64; R64_D];
-            for c in &mut p {
-                loop {
-                    let v = xof.squeeze_u64() & mask36;
-                    if v < Q36_P {
-                        *c = v;
-                        break;
+        let gen_row = |k: usize| -> (Vec<[u64; R64_D]>, Vec<[u64; R64_D]>) {
+            let mut xof = Shake256::new();
+            xof.absorb(b"KESTREL_Q36_TREE_ROW_V1:");
+            xof.absorb(seed);
+            xof.absorb(&domain_id.to_le_bytes());
+            xof.absorb(&(k as u64).to_le_bytes());
+            let mut row_fwd = Vec::with_capacity(n_polys);
+            let mut row_adj = Vec::with_capacity(n_polys);
+            let mut buf = [0u8; R64_D * 8];
+            for _ in 0..n_polys {
+                xof.squeeze(&mut buf);
+                let mut fwd = [0u64; R64_D];
+                for c in 0..R64_D {
+                    let mut v = u64::from_le_bytes([
+                        buf[8 * c],
+                        buf[8 * c + 1],
+                        buf[8 * c + 2],
+                        buf[8 * c + 3],
+                        buf[8 * c + 4],
+                        buf[8 * c + 5],
+                        buf[8 * c + 6],
+                        buf[8 * c + 7],
+                    ]) & mask36;
+                    while v >= Q36_P {
+                        v = xof.squeeze_u64() & mask36;
                     }
+                    fwd[c] = v;
                 }
-            }
-            raw.push(p);
-        }
-
-        let pairs: Vec<([u64; R64_D], [u64; R64_D])> = if total >= 128 && num_threads() > 1 {
-            par_map_range(total, |idx| {
-                let mut fwd = raw[idx];
                 let mut adj = negacyclic_adjoint_poly_q36(&fwd);
                 ntt.forward(&mut fwd);
                 ntt.forward(&mut adj);
-                (fwd, adj)
-            })
-        } else {
-            raw.into_iter()
-                .map(|mut fwd| {
-                    let mut adj = negacyclic_adjoint_poly_q36(&fwd);
-                    ntt.forward(&mut fwd);
-                    ntt.forward(&mut adj);
-                    (fwd, adj)
-                })
-                .collect()
+                row_fwd.push(fwd);
+                row_adj.push(adj);
+            }
+            (row_fwd, row_adj)
         };
 
+        let rows: Vec<_> = if kappa * n_polys >= 64 && num_threads() > 1 {
+            par_map_range(kappa, gen_row)
+        } else {
+            (0..kappa).map(gen_row).collect()
+        };
+
+        let total = kappa * n_polys;
         let mut a_ntt = Vec::with_capacity(total);
         let mut a_adj_ntt = Vec::with_capacity(total);
-        for (f, a) in pairs {
-            a_ntt.push(f);
-            a_adj_ntt.push(a);
+        for (mut rf, mut ra) in rows {
+            a_ntt.append(&mut rf);
+            a_adj_ntt.append(&mut ra);
         }
 
         Self {

@@ -12,7 +12,6 @@ use talon_math::ring::r64_q32::{
     gadget_decompose_q32_b8, mul_poly_q32_ext4_by_coeff, negacyclic_adjoint_poly_q32, q32_from_i64, q32_mul, Q32Ext4, Q32_P64,
 };
 use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_LOG_D};
-use talon_math::transcript::Transcript;
 
 use crate::tail::compact36::CompactPolyBlock;
 use crate::tail::{
@@ -745,15 +744,4 @@ pub(crate) fn eval_limb_linear_at(
     }
 }
 
-pub(crate) fn absorb_z_polys_q32(label: &[u8], zs: &[[Q32Ext4; R64_D]], tr: &mut Transcript) {
-    let mut buf = Vec::with_capacity(zs.len() * R64_D * 16);
-    for poly in zs {
-        for elem in poly {
-            for &c in &elem.c {
-                buf.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-    }
-    tr.absorb_bytes(label, &buf);
-}
 

@@ -53,8 +53,11 @@ pub struct UltraTailProof {
     pub limb_lifts_hi: [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
     pub limb_sc: SumcheckProofDeg2K0,
     pub stages: Vec<UltraStageProof>,
+    /// `ar - 1` flat leaf chunk nodes `u_1 .. u_{ar-1}` (`u_0` reconstructed from `leaf_a * leaf` and checked against `u_next_hash`).
     pub leaf_chunk_nodes: Vec<Q32SisNode>,
-    /// `ar` single base-ring polynomials $Z_0, \dots, Z_{ar-1} \in R_{64}$ (`256 B` each).
+    /// 32-byte SHAKE256 digest binding `Z_0 .. Z_{ar-1}` strictly before `leaf_fold_c`.
+    pub leaf_z_hash: [u8; 32],
+    /// `ar - 1` base-ring polynomials `Z_1 .. Z_{ar-1} in R_64` (`Z_0` reconstructed from `leaf`).
     pub leaf_chunk_zs: Vec<[u32; R64_D]>,
     pub leaf: Vec<i64>,
 }
@@ -102,7 +105,7 @@ impl UltraTailProof {
         for u in &self.leaf_chunk_nodes {
             b.leaf_nodes_bytes += u.wire_bytes();
         }
-        b.leaf_zs_bytes = self.leaf_chunk_zs.len() * R64_D * 4;
+        b.leaf_zs_bytes = 32 + self.leaf_chunk_zs.len() * R64_D * 4;
         b.leaf_vec_bytes = golomb_rice_i64_bytes(&self.leaf);
         b.total_bytes = b.u_init_bytes
             + b.y0_bytes
@@ -154,6 +157,7 @@ impl UltraTailProof {
         for u in &self.leaf_chunk_nodes {
             u.write_to(w);
         }
+        w.write_bytes(&self.leaf_z_hash);
         for poly in &self.leaf_chunk_zs {
             for &c in poly {
                 w.write_u32(c);
@@ -238,12 +242,16 @@ impl UltraTailProof {
             });
         }
 
-        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity);
-        for _ in 0..params.leaf_arity {
+        let n_tail_chunks = params.leaf_arity.saturating_sub(1);
+        let mut leaf_chunk_nodes = Vec::with_capacity(n_tail_chunks);
+        for _ in 0..n_tail_chunks {
             leaf_chunk_nodes.push(Q32SisNode::read_from(r, params.leaf_kappa)?);
         }
-        let mut leaf_chunk_zs = Vec::with_capacity(params.leaf_arity);
-        for _ in 0..params.leaf_arity {
+        let lzh_b = r.read_bytes(32)?;
+        let mut leaf_z_hash = [0u8; 32];
+        leaf_z_hash.copy_from_slice(lzh_b);
+        let mut leaf_chunk_zs = Vec::with_capacity(n_tail_chunks);
+        for _ in 0..n_tail_chunks {
             let mut poly = [0u32; R64_D];
             for c in &mut poly {
                 let v = r.read_u32()?;
@@ -265,6 +273,7 @@ impl UltraTailProof {
             limb_sc,
             stages,
             leaf_chunk_nodes,
+            leaf_z_hash,
             leaf_chunk_zs,
             leaf,
         })

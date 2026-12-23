@@ -5,14 +5,14 @@ use super::stage::*;
 use super::tree::*;
 use super::wire::*;
 
-use talon_math::config::par_for_chunks_mut;
+use talon_math::config::{par_for_chunks_mut, par_join};
 use talon_math::field::q64::Q64Ext;
 use talon_math::projections::kane_nelson::{
     absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y_q36, Kn32x32, KN_COMPLETENESS_FACTOR, KN_OUT,
 };
 use talon_math::ring::r64_q36::{
     build_eq_table_q36_lsb, challenge_q36_ext4, challenge_q36_ext4_vec, prove_deg2_q36_small,
-    verify_deg2_q36, Challenge64, Q36Ext4, Q36_P, R64_D, R64_LOG_D,
+    q36_sub, verify_deg2_q36, Challenge64, Q36Ext4, Q36_P, R64_D, R64_LOG_D,
 };
 use talon_math::transcript::Transcript;
 
@@ -240,20 +240,20 @@ pub fn prove_compact_tail(
         });
     }
 
-    // 3. Final Flat 1-Tier Leaf
+    // 3. Final Flat 1-Tier Leaf (omit u_0 and z_0; verifier reconstructs and checks pre-challenge digests!)
     let ar = params.leaf_arity;
     let sub_polys = params.leaf_polys;
     let chunk_scalars = sub_polys * R64_D;
 
-    let leaf_chunk_nodes = cached_leaf_nodes.expect("compact36 leaf chunk nodes missing");
-    for u in &leaf_chunk_nodes {
-        u.absorb_into(b"ct_lu", tr);
-    }
+    let all_leaf_nodes = cached_leaf_nodes.expect("compact36 leaf chunk nodes missing");
+    let leaf_chunk_nodes = all_leaf_nodes[1..].to_vec();
 
     let log_sub = sub_polys.trailing_zeros() as usize;
     let r_col = &cur_r[R64_LOG_D..R64_LOG_D + log_sub];
-    let leaf_chunk_zs = compute_stage_zs_q36(&cur_w, sub_polys, ar, r_col);
-    absorb_z_polys_q36(b"ct_lz", &leaf_chunk_zs, tr);
+    let all_leaf_zs = compute_stage_zs_q36(&cur_w, sub_polys, ar, r_col);
+    let leaf_z_hash = hash_z_polys_q36(b"ct_leaf_z", &all_leaf_zs);
+    tr.absorb_bytes(b"ct_lz_hash", &leaf_z_hash);
+    let leaf_chunk_zs = all_leaf_zs[1..].to_vec();
 
     let cs_leaf = Challenge64::sample_vec(tr, b"ct_lc", ar.saturating_sub(1));
     let mut leaf = cur_w[..chunk_scalars].to_vec();
@@ -278,6 +278,7 @@ pub fn prove_compact_tail(
         limb_sc,
         stages: stage_proofs,
         leaf_chunk_nodes,
+        leaf_z_hash,
         leaf_chunk_zs,
         leaf,
     }
@@ -294,8 +295,8 @@ pub fn verify_compact_tail(
     if proof.stages.len() != params.stages.len() {
         return Err(VerifyError::CommitmentMismatch("compact_tail: stage count mismatch"));
     }
-    if proof.leaf_chunk_nodes.len() != params.leaf_arity
-        || proof.leaf_chunk_zs.len() != params.leaf_arity
+    if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
+        || proof.leaf_chunk_zs.len() != params.leaf_arity.saturating_sub(1)
     {
         return Err(VerifyError::CommitmentMismatch("compact_tail: leaf chunk count mismatch"));
     }
@@ -433,7 +434,7 @@ pub fn verify_compact_tail(
         cur_claim = final_a;
     }
 
-    // 3. Verify Flat 1-Tier Leaf
+    // 3. Verify Flat 1-Tier Leaf (reconstruct u_0, z_0 and verify pre-challenge digests!)
     let ar = params.leaf_arity;
     let sub_polys = params.leaf_polys;
     for u in &proof.leaf_chunk_nodes {
@@ -442,55 +443,74 @@ pub fn verify_compact_tail(
                 "compact_tail: leaf chunk rank or canonicality mismatch",
             ));
         }
-        u.absorb_into(b"ct_lu", tr);
     }
+    check_z_polys_canonical(&proof.leaf_chunk_zs, "compact_tail: non-canonical leaf_chunk_zs")?;
     let exp_hash =
         leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("compact_tail: missing leaf hash"))?;
-    if hash_q36_nodes(b"ct_leaf_root", &proof.leaf_chunk_nodes) != exp_hash {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf chunk hash mismatch"));
-    }
+    tr.absorb_bytes(b"ct_lz_hash", &proof.leaf_z_hash);
 
-    check_z_polys_canonical(&proof.leaf_chunk_zs, "compact_tail: non-canonical leaf_chunk_zs")?;
-    absorb_z_polys_q36(b"ct_lz", &proof.leaf_chunk_zs, tr);
+    let cs_leaf = Challenge64::sample_vec(tr, b"ct_lc", ar.saturating_sub(1));
+    check_l2_bound(&proof.leaf, params.leaf_beta, "compact_tail: leaf norm exceeded")?;
 
     let log_sub = sub_polys.trailing_zeros() as usize;
     let log_ar = ar.trailing_zeros() as usize;
+    let r_col = &cur_r[R64_LOG_D..R64_LOG_D + log_sub];
+    let (got_u, got_zs) = par_join(
+        || params.leaf_mat.commit_i64(&proof.leaf),
+        || compute_stage_zs_q36(&proof.leaf, sub_polys, 1, r_col),
+    );
+
+    // Reconstruct u_0 = leaf_mat * leaf - sum_{j=1}^{ar-1} c_j u_j and verify pre-challenge SHAKE256 digest
+    let mut sum_u = Q36SisNode::zero(params.leaf_kappa);
+    for j in 1..ar {
+        for row in 0..params.leaf_kappa {
+            cs_leaf[j - 1].mac_q36(
+                &mut sum_u.polys[row],
+                &proof.leaf_chunk_nodes[j - 1].polys[row],
+            );
+        }
+    }
+    let mut u0 = Q36SisNode::zero(params.leaf_kappa);
+    for row in 0..params.leaf_kappa {
+        for c in 0..R64_D {
+            u0.polys[row][c] = q36_sub(got_u.polys[row][c], sum_u.polys[row][c]);
+        }
+    }
+    let mut full_nodes = Vec::with_capacity(ar);
+    full_nodes.push(u0);
+    full_nodes.extend_from_slice(&proof.leaf_chunk_nodes);
+    if hash_q36_nodes(b"ct_leaf_root", &full_nodes) != exp_hash {
+        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Ajtai opening / hash mismatch"));
+    }
+
+    // Reconstruct z_0 = z_folded - sum_{j=1}^{ar-1} c_j z_j, verify pre-challenge digest & scalar claim
+    let mut sum_z = [Q36Ext4::ZERO; R64_D];
+    for j in 1..ar {
+        cs_leaf[j - 1].mac_q36_ext4(&mut sum_z, &proof.leaf_chunk_zs[j - 1]);
+    }
+    let mut z0 = [Q36Ext4::ZERO; R64_D];
+    for c in 0..R64_D {
+        z0[c] = got_zs[0][c].sub(sum_z[c]);
+    }
+    let mut full_zs = Vec::with_capacity(ar);
+    full_zs.push(z0);
+    full_zs.extend_from_slice(&proof.leaf_chunk_zs);
+    if hash_z_polys_q36(b"ct_leaf_z", &full_zs) != proof.leaf_z_hash {
+        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Z_j hash / opening mismatch"));
+    }
+
     let eq_coef = build_eq_table_q36_lsb(&cur_r[..R64_LOG_D]);
     let eq_row = build_eq_table_q36_lsb(&cur_r[R64_LOG_D + log_sub..R64_LOG_D + log_sub + log_ar]);
     let mut z_claim = Q36Ext4::ZERO;
     for j in 0..ar {
         let mut z_at_coef = Q36Ext4::ZERO;
         for c in 0..R64_D {
-            z_at_coef = z_at_coef.add(proof.leaf_chunk_zs[j][c].mul(eq_coef[c]));
+            z_at_coef = z_at_coef.add(full_zs[j][c].mul(eq_coef[c]));
         }
         z_claim = z_claim.add(eq_row[j].mul(z_at_coef));
     }
     if z_claim != cur_claim {
         return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Z_j evaluation mismatch"));
-    }
-
-    let cs_leaf = Challenge64::sample_vec(tr, b"ct_lc", ar.saturating_sub(1));
-    check_l2_bound(&proof.leaf, params.leaf_beta, "compact_tail: leaf norm exceeded")?;
-
-    let mut expected_u = proof.leaf_chunk_nodes[0].clone();
-    for j in 1..ar {
-        for row in 0..params.leaf_kappa {
-            cs_leaf[j - 1].mac_q36(&mut expected_u.polys[row], &proof.leaf_chunk_nodes[j].polys[row]);
-        }
-    }
-    let got_u = params.leaf_mat.commit_i64(&proof.leaf);
-    if got_u != expected_u {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Ajtai opening mismatch"));
-    }
-
-    let mut expected_z = proof.leaf_chunk_zs[0];
-    for j in 1..ar {
-        cs_leaf[j - 1].mac_q36_ext4(&mut expected_z, &proof.leaf_chunk_zs[j]);
-    }
-    let r_col = &cur_r[R64_LOG_D..R64_LOG_D + log_sub];
-    let got_z = compute_stage_zs_q36(&proof.leaf, sub_polys, 1, r_col)[0];
-    if got_z != expected_z {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf folded evaluation mismatch"));
     }
 
     Ok(())

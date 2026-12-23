@@ -11,7 +11,6 @@ use talon_math::ring::r64_q36::{
     build_eq_table_q36_lsb, eval_eq_q36_lsb,
     gadget_decompose_q36_b9, mul_poly_q36_ext4_by_coeff, negacyclic_adjoint_poly_q36, q36_mul, Challenge64, Q36Ext4, Q36Ext4Acc, R64_D, R64_LOG_D,
 };
-use talon_math::transcript::Transcript;
 
 use crate::gadget::gadget_decompose_q64_b8;
 
@@ -744,15 +743,4 @@ pub(crate) fn verify_limb_recombination_q64(limb_dots: &[i64; 16], claim_q64: Q6
     recombine(&limb_dots[..8]) == claim_q64.c0 && recombine(&limb_dots[8..16]) == claim_q64.c1
 }
 
-pub(crate) fn absorb_z_polys_q36(label: &[u8], zs: &[[Q36Ext4; R64_D]], tr: &mut Transcript) {
-    let mut buf = Vec::with_capacity(zs.len() * R64_D * 32);
-    for poly in zs {
-        for elem in poly {
-            for &c in &elem.c {
-                buf.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-    }
-    tr.absorb_bytes(label, &buf);
-}
 

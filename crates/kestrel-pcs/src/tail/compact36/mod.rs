@@ -201,5 +201,19 @@ mod tests {
         let mut tr_bad2 = Transcript::new(b"test_ct_e2e");
         let kn_bad2 = verify_precommit_compact_tail(&params, &bad_proof, &mut tr_bad2).unwrap();
         assert!(verify_compact_tail(&params, &kn_bad2, &r_q64, claim_q64, &bad_proof, &mut tr_bad2).is_err());
+
+        // Tamper leaf_z_hash -> must reject
+        let mut bad_zh = dec.clone();
+        bad_zh.leaf_z_hash[0] ^= 1;
+        let mut tr_bad3 = Transcript::new(b"test_ct_e2e");
+        let kn_bad3 = verify_precommit_compact_tail(&params, &bad_zh, &mut tr_bad3).unwrap();
+        assert!(verify_compact_tail(&params, &kn_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3).is_err());
+
+        // Tamper leaf_chunk_zs[0] -> must reject
+        let mut bad_lz = dec.clone();
+        bad_lz.leaf_chunk_zs[0][0] = bad_lz.leaf_chunk_zs[0][0].add(Q36Ext4::ONE);
+        let mut tr_bad4 = Transcript::new(b"test_ct_e2e");
+        let kn_bad4 = verify_precommit_compact_tail(&params, &bad_lz, &mut tr_bad4).unwrap();
+        assert!(verify_compact_tail(&params, &kn_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4).is_err());
     }
 }

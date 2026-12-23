@@ -2,7 +2,7 @@
 
 use super::params::*;
 use super::stage::*;
-use super::tree::hash_q32_nodes;
+use super::tree::{hash_q32_nodes, hash_r64_polys};
 use super::wire::*;
 use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
 
@@ -12,7 +12,7 @@ use talon_math::projections::bin1::{Bin1Proj256, BIN1_NORM_SQ_NUM, BIN1_OUT};
 use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
     build_eq_table_q32_ext8_lsb, challenge64_mac_q32, challenge_q32_ext8, challenge_q32_ext8_vec,
-    prove_deg2_k0, q32_add, q32_from_i64, q32_mul, verify_deg2_k0, Q32Ext8, Q32_P,
+    prove_deg2_k0, q32_add, q32_from_i64, q32_mul, q32_sub, verify_deg2_k0, Q32Ext8, Q32_P,
 };
 use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_SLOTS, R64_SLOT_DEG};
 use talon_math::transcript::Transcript;
@@ -321,19 +321,19 @@ pub fn prove_ultra_tail(
         });
     }
 
-    // 3. Final Arbitrary-Arity 1-Tier Flat Leaf
+    // 3. Final Arbitrary-Arity 1-Tier Flat Leaf (omit u_0 and z_0; verifier reconstructs from leaf and checks digests!)
     let ar = params.leaf_arity;
     let lp = params.leaf_polys;
     let row_sc = lp * R64_D;
-    let leaf_chunk_nodes = cached_leaf_nodes.expect("ultra stages non-empty");
-    for u in &leaf_chunk_nodes {
-        u.absorb_into(b"u32_lu", tr);
-    }
+    let all_leaf_nodes = cached_leaf_nodes.expect("ultra stages non-empty");
+    let leaf_chunk_nodes = all_leaf_nodes[1..].to_vec();
 
     let log_lp = params.leaf_n_stride.trailing_zeros() as usize;
     let r_col = &cur_r[3..3 + log_lp];
-    let leaf_chunk_zs = compute_stage_zs_r64(ntt, &cur_w, lp, ar, r_col);
-    absorb_r64_polys(b"u32_lz", &leaf_chunk_zs, tr);
+    let all_leaf_zs = compute_stage_zs_r64(ntt, &cur_w, lp, ar, r_col);
+    let leaf_z_hash = hash_r64_polys(b"u32_leaf_z", &all_leaf_zs);
+    tr.absorb_bytes(b"u32_lz_hash", &leaf_z_hash);
+    let leaf_chunk_zs = all_leaf_zs[1..].to_vec();
 
     let cs_leaf = Challenge64::sample_vec(tr, b"u32_lc", ar.saturating_sub(1));
     let mut leaf = vec![0i64; row_sc];
@@ -366,6 +366,7 @@ pub fn prove_ultra_tail(
         limb_sc,
         stages: stage_proofs,
         leaf_chunk_nodes,
+        leaf_z_hash,
         leaf_chunk_zs,
         leaf,
     }
@@ -383,8 +384,8 @@ pub fn verify_ultra_tail(
     if proof.stages.len() != params.stages.len() {
         return Err(VerifyError::CommitmentMismatch("ultra: stage count mismatch"));
     }
-    if proof.leaf_chunk_nodes.len() != params.leaf_arity
-        || proof.leaf_chunk_zs.len() != params.leaf_arity
+    if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
+        || proof.leaf_chunk_zs.len() != params.leaf_arity.saturating_sub(1)
     {
         return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk count mismatch"));
     }
@@ -609,42 +610,20 @@ pub fn verify_ultra_tail(
         cur_claim = final_a;
     }
 
-    // 3. Verify Final Arbitrary-Arity 1-Tier Flat Leaf
+    // 3. Verify Final Arbitrary-Arity 1-Tier Flat Leaf (reconstruct u_0, z_0 and verify pre-challenge digests!)
     let ar = params.leaf_arity;
     let lp = params.leaf_polys;
     for u in &proof.leaf_chunk_nodes {
         if u.kappa() != params.leaf_kappa || !u.is_canonical() {
             return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk rank or canonicality mismatch"));
         }
-        u.absorb_into(b"u32_lu", tr);
     }
-    let exp_hash =
-        leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("ultra: missing leaf hash"))?;
-    if hash_q32_nodes(b"u32_leaf_root", &proof.leaf_chunk_nodes) != exp_hash {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk hash mismatch"));
-    }
-
     if !proof.leaf_chunk_zs.iter().all(|p| p.iter().all(|&c| c < Q32_P)) {
         return Err(VerifyError::CommitmentMismatch("ultra: non-canonical leaf_chunk_zs"));
     }
-    absorb_r64_polys(b"u32_lz", &proof.leaf_chunk_zs, tr);
-
-    let log_lp = params.leaf_n_stride.trailing_zeros() as usize;
-    let log_ar = params.leaf_r_stride.trailing_zeros() as usize;
-    let eq_slot = build_eq_table_q32_ext8_lsb(&cur_r[..3]);
-    let eq_row = build_eq_table_q32_ext8_lsb(&cur_r[3 + log_lp..3 + log_lp + log_ar]);
-    let mut z_claim = Q32Ext8::ZERO;
-    for j in 0..ar {
-        let z_slots = ntt.r64_to_k0_slots(&proof.leaf_chunk_zs[j]);
-        let mut z_at_slot = Q32Ext8::ZERO;
-        for s in 0..R64_SLOTS {
-            z_at_slot = z_at_slot.add(eq_slot[s].mul(z_slots[s]));
-        }
-        z_claim = z_claim.add(eq_row[j].mul(z_at_slot));
-    }
-    if z_claim != cur_claim {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf Z_j evaluation mismatch"));
-    }
+    let exp_hash =
+        leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("ultra: missing leaf hash"))?;
+    tr.absorb_bytes(b"u32_lz_hash", &proof.leaf_z_hash);
 
     let cs_leaf = Challenge64::sample_vec(tr, b"u32_lc", ar.saturating_sub(1));
     // CRIT-3: Strict checked L_inf + L_2 norm bound on `proof.leaf`!
@@ -662,30 +641,67 @@ pub fn verify_ultra_tail(
         return Err(VerifyError::NormBoundExceeded("ultra: leaf L2 norm exceeded"));
     }
 
-    let mut expected_u = proof.leaf_chunk_nodes[0].clone();
-    for j in 1..ar {
-        for row in 0..params.leaf_kappa {
-            challenge64_mac_q32(
-                &cs_leaf[j - 1],
-                &mut expected_u.polys[row],
-                &proof.leaf_chunk_nodes[j].polys[row],
-            );
-        }
-    }
-    let mut expected_z = proof.leaf_chunk_zs[0];
-    for j in 1..ar {
-        challenge64_mac_q32(&cs_leaf[j - 1], &mut expected_z, &proof.leaf_chunk_zs[j]);
-    }
+    let log_lp = params.leaf_n_stride.trailing_zeros() as usize;
+    let log_ar = params.leaf_r_stride.trailing_zeros() as usize;
     let r_col = &cur_r[3..3 + log_lp];
     let (got_u, got_zs) = par_join(
         || params.leaf_a.commit_i64(&proof.leaf),
         || compute_stage_zs_r64(ntt, &proof.leaf, lp, 1, r_col),
     );
-    if got_u != expected_u {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf Ajtai opening mismatch"));
+
+    // Reconstruct u_0 = leaf_a * leaf - sum_{j=1}^{ar-1} c_j u_j and verify pre-challenge SHAKE256 digest
+    let mut sum_u = Q32SisNode::zero(params.leaf_kappa);
+    for j in 1..ar {
+        for row in 0..params.leaf_kappa {
+            challenge64_mac_q32(
+                &cs_leaf[j - 1],
+                &mut sum_u.polys[row],
+                &proof.leaf_chunk_nodes[j - 1].polys[row],
+            );
+        }
     }
-    if got_zs[0] != expected_z {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf folded evaluation mismatch"));
+    let mut u0 = Q32SisNode::zero(params.leaf_kappa);
+    for row in 0..params.leaf_kappa {
+        for c in 0..R64_D {
+            u0.polys[row][c] = q32_sub(got_u.polys[row][c], sum_u.polys[row][c]);
+        }
+    }
+    let mut full_nodes = Vec::with_capacity(ar);
+    full_nodes.push(u0);
+    full_nodes.extend_from_slice(&proof.leaf_chunk_nodes);
+    if hash_q32_nodes(b"u32_leaf_root", &full_nodes) != exp_hash {
+        return Err(VerifyError::CommitmentMismatch("ultra: leaf Ajtai opening / hash mismatch"));
+    }
+
+    // Reconstruct z_0 = z_folded - sum_{j=1}^{ar-1} c_j z_j, verify pre-challenge digest & scalar claim
+    let mut sum_z = [0u32; R64_D];
+    for j in 1..ar {
+        challenge64_mac_q32(&cs_leaf[j - 1], &mut sum_z, &proof.leaf_chunk_zs[j - 1]);
+    }
+    let mut z0 = [0u32; R64_D];
+    for c in 0..R64_D {
+        z0[c] = q32_sub(got_zs[0][c], sum_z[c]);
+    }
+    let mut full_zs = Vec::with_capacity(ar);
+    full_zs.push(z0);
+    full_zs.extend_from_slice(&proof.leaf_chunk_zs);
+    if hash_r64_polys(b"u32_leaf_z", &full_zs) != proof.leaf_z_hash {
+        return Err(VerifyError::CommitmentMismatch("ultra: leaf Z_j hash / opening mismatch"));
+    }
+
+    let eq_slot = build_eq_table_q32_ext8_lsb(&cur_r[..3]);
+    let eq_row = build_eq_table_q32_ext8_lsb(&cur_r[3 + log_lp..3 + log_lp + log_ar]);
+    let mut z_claim = Q32Ext8::ZERO;
+    for j in 0..ar {
+        let z_slots = ntt.r64_to_k0_slots(&full_zs[j]);
+        let mut z_at_slot = Q32Ext8::ZERO;
+        for s in 0..R64_SLOTS {
+            z_at_slot = z_at_slot.add(eq_slot[s].mul(z_slots[s]));
+        }
+        z_claim = z_claim.add(eq_row[j].mul(z_at_slot));
+    }
+    if z_claim != cur_claim {
+        return Err(VerifyError::CommitmentMismatch("ultra: leaf Z_j evaluation mismatch"));
     }
 
     Ok(())

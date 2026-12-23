@@ -16,37 +16,38 @@ use crate::tail::core_svp_bits_generic;
 // =============================================================================
 
 /// Exact O(1) closed-form inverse of `core_svp_bits_generic(k * 64, log2_beta, 32.0)`:
-/// returns the minimal `k in 3..=64` satisfying `cl >= min_cl && pq >= min_pq`, or `None` if infeasible.
+/// precomputes `log2_delta(b_req - 1)` once for a target `(min_cl, min_pq)` profile.
 #[inline]
-pub(crate) fn min_kappa_q32(log2_beta: f64, min_cl: f64, min_pq: f64) -> Option<usize> {
-    if !log2_beta.is_finite() || log2_beta >= Q32_BITS as f64 {
-        return None;
-    }
-    let b_req = ((min_cl / 0.292).max(min_pq / 0.265)).ceil().max(50.0) as usize;
+fn log2_delta_threshold(min_cl: f64, min_pq: f64) -> f64 {
+    let b_req = (50usize..=2500)
+        .find(|&b| 0.292 * (b as f64) >= min_cl && 0.265 * (b as f64) >= min_pq)
+        .expect("ultra: infeasible Core-SVP target");
     if b_req <= 50 {
-        return Some(3);
+        return f64::INFINITY;
     }
     let bp = (b_req - 1) as f64;
     let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
-    let log2_delta_prev = (((std::f64::consts::PI * bp).powf(1.0 / bp) * bp / two_pi_e)
+    (((std::f64::consts::PI * bp).powf(1.0 / bp) * bp / two_pi_e)
         .powf(1.0 / (2.0 * (bp - 1.0))))
-    .log2();
-    let k_est = ((log2_beta * log2_beta)
-        / (4.0 * (R64_D as f64) * (Q32_BITS as f64) * log2_delta_prev))
-        .floor() as usize
-        + 1;
-    let mut k = k_est.clamp(3, 64);
-    while k > 3 {
-        let (pq, cl) = core_svp_bits_generic((k - 1) * R64_D, log2_beta, Q32_BITS as f64);
-        if cl >= min_cl && pq >= min_pq {
-            k -= 1;
-        } else {
-            break;
-        }
+    .log2()
+}
+
+/// Bit-exact O(1) lookup of minimal `k in 3..=64` meeting the precomputed `log2_delta_prev` threshold.
+#[inline]
+fn min_kappa_q32_fast(log2_beta: f64, log2_delta_prev: f64) -> Option<usize> {
+    if !log2_beta.is_finite() || log2_beta >= Q32_BITS as f64 {
+        return None;
     }
+    if log2_beta <= 0.0 || log2_delta_prev.is_infinite() {
+        return Some(3);
+    }
+    let l2_sq = log2_beta * log2_beta;
+    let mut k = ((l2_sq / (4.0 * (R64_D as f64) * (Q32_BITS as f64) * log2_delta_prev)).floor()
+        as usize)
+        .max(3);
     while k <= 64 {
-        let (pq, cl) = core_svp_bits_generic(k * R64_D, log2_beta, Q32_BITS as f64);
-        if cl >= min_cl && pq >= min_pq {
+        let target = l2_sq / (4.0 * ((k * R64_D) as f64) * (Q32_BITS as f64));
+        if log2_delta_prev > target {
             return Some(k);
         }
         k += 1;
@@ -156,6 +157,7 @@ impl UltraTailParams {
         let l2sq = Challenge64::L2_SQ as f64;
         let slack = BIN1_EXTRACTION_FACTOR;
 
+        let log2_delta_prev = log2_delta_threshold(min_cl, min_pq);
         type BestUltraPlan = (f64, Vec<PlanStage>, usize, usize, usize, f64);
         let mut best: Option<BestUltraPlan> = None;
         let min_st = if in_polys_r64 <= 256 { 1usize } else { 2usize };
@@ -169,8 +171,7 @@ impl UltraTailParams {
                 max_st: usize,
                 acc_b: f64,
                 plan: &mut Vec<PlanStage>,
-                min_cl: f64,
-                min_pq: f64,
+                log2_delta_prev: f64,
                 rms_dig: f64,
                 op: f64,
                 l2sq: f64,
@@ -183,16 +184,16 @@ impl UltraTailParams {
                     return;
                 }
                 if st == max_st {
-                    for ar in 2..=7usize {
+                    for ar in 2..=8usize {
                         let lp = act.div_ceil(ar);
                         let rms_lf = rms * (1.0 + ((ar - 1) as f64) * l2sq).sqrt();
                         let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * 1.15;
                         let ext_lf = 8.0 * op * beta_lf;
-                        let Some(k_lf) = min_kappa_q32(ext_lf.log2(), min_cl, min_pq) else {
+                        let Some(k_lf) = min_kappa_q32_fast(ext_lf.log2(), log2_delta_prev) else {
                             continue;
                         };
-                        let lf_u = (ar * k_lf * 256) as f64;
-                        let lf_z = (ar * 256) as f64;
+                        let lf_u = ((ar - 1) * k_lf * 256) as f64;
+                        let lf_z = ((ar - 1) * 256 + 32) as f64;
                         let lf_v = est_gr_bytes(lp * R64_D, rms_lf);
                         let tot = acc_b + lf_u + lf_z + lf_v;
                         if best.as_ref().is_none_or(|b| tot < b.0) {
@@ -215,7 +216,7 @@ impl UltraTailParams {
                         continue;
                     }
                     let ext_a = 8.0 * op * slack * beta_w_f;
-                    let Some(k1) = min_kappa_q32(ext_a.log2(), min_cl, min_pq) else {
+                    let Some(k1) = min_kappa_q32_fast(ext_a.log2(), log2_delta_prev) else {
                         continue;
                     };
                     let b_w = ULTRA_BASE_T.max((rms_z * 10.0).sqrt().ceil() as i64);
@@ -240,7 +241,8 @@ impl UltraTailParams {
                         continue;
                     }
                     // Strictly size b_mat (k2) on verifier-enforced `2 * slack * beta_next`!
-                    let Some(k2) = min_kappa_q32((2.0 * slack * beta_nxt_f).log2(), min_cl, min_pq)
+                    let Some(k2) =
+                        min_kappa_q32_fast((2.0 * slack * beta_nxt_f).log2(), log2_delta_prev)
                     else {
                         continue;
                     };
@@ -286,7 +288,7 @@ impl UltraTailParams {
                     b_w,
                     beta_w,
                     beta_next,
-                ) in cands.iter().take(4)
+                ) in cands.iter().take(8)
                 {
                     plan.push(PlanStage {
                         in_polys: act,
@@ -307,8 +309,7 @@ impl UltraTailParams {
                         max_st,
                         acc_b + rd_b,
                         plan,
-                        min_cl,
-                        min_pq,
+                        log2_delta_prev,
                         rms_dig,
                         op,
                         l2sq,
@@ -332,8 +333,7 @@ impl UltraTailParams {
                 max_st,
                 init_b,
                 &mut plan,
-                min_cl,
-                min_pq,
+                log2_delta_prev,
                 rms_dig,
                 op,
                 l2sq,

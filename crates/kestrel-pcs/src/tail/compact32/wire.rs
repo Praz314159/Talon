@@ -49,7 +49,11 @@ pub struct Compact32TailProof {
     pub limb_dots: Vec<i64>,
     pub limb_sc: SumcheckProofDeg2Q32,
     pub stages: Vec<Compact32StageProof>,
+    /// Remaining `leaf_arity - 1` flat leaf chunk commitments `u_1..u_{ar-1}` (`u_0` reconstructed via `leaf`).
     pub leaf_chunk_nodes: Vec<Q32SisNode>,
+    /// Pre-challenge SHAKE256 digest binding all `leaf_arity` leaf evaluation polynomials `z_0..z_{ar-1}`.
+    pub leaf_z_hash: [u8; 32],
+    /// Remaining `leaf_arity - 1` leaf evaluation polynomials `z_1..z_{ar-1}` (`z_0` reconstructed via `leaf`).
     pub leaf_chunk_zs: Vec<[Q32Ext4; R64_D]>,
     /// Only the `leaf_active_polys * 64` nonzero scalars (`cols leaf_active_polys..leaf_stride_polys` are 0)!
     pub leaf: Vec<i64>,
@@ -97,7 +101,7 @@ impl Compact32TailProof {
         for u in &self.leaf_chunk_nodes {
             b.leaf_nodes_bytes += u.wire_bytes();
         }
-        b.leaf_zs_bytes = self.leaf_chunk_zs.len() * R64_D * Q32Ext4::WIRE_BYTES;
+        b.leaf_zs_bytes = 32 + self.leaf_chunk_zs.len() * R64_D * Q32Ext4::WIRE_BYTES;
         b.leaf_vec_bytes = golomb_rice_i64_bytes(&self.leaf);
         b.total_bytes = b.u_init_bytes
             + b.y0_bytes
@@ -137,6 +141,7 @@ impl Compact32TailProof {
         for u in &self.leaf_chunk_nodes {
             u.write_to(w);
         }
+        w.write_bytes(&self.leaf_z_hash);
         for poly in &self.leaf_chunk_zs {
             for coeff in poly {
                 coeff.write_to(w);
@@ -197,12 +202,16 @@ impl Compact32TailProof {
             });
         }
 
-        let mut leaf_chunk_nodes = Vec::with_capacity(params.leaf_arity);
-        for _ in 0..params.leaf_arity {
+        let n_tail_chunks = params.leaf_arity.saturating_sub(1);
+        let mut leaf_chunk_nodes = Vec::with_capacity(n_tail_chunks);
+        for _ in 0..n_tail_chunks {
             leaf_chunk_nodes.push(Q32SisNode::read_from(r, params.leaf_kappa)?);
         }
-        let mut leaf_chunk_zs = Vec::with_capacity(params.leaf_arity);
-        for _ in 0..params.leaf_arity {
+        let lzh_b = r.read_bytes(32)?;
+        let mut leaf_z_hash = [0u8; 32];
+        leaf_z_hash.copy_from_slice(lzh_b);
+        let mut leaf_chunk_zs = Vec::with_capacity(n_tail_chunks);
+        for _ in 0..n_tail_chunks {
             let mut poly = [Q32Ext4::ZERO; R64_D];
             for c in &mut poly {
                 *c = Q32Ext4::read_from(r)?;
@@ -220,6 +229,7 @@ impl Compact32TailProof {
             limb_sc,
             stages,
             leaf_chunk_nodes,
+            leaf_z_hash,
             leaf_chunk_zs,
             leaf,
         })

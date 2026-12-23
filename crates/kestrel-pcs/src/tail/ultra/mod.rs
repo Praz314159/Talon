@@ -151,6 +151,20 @@ mod tests {
         let mut tr_bad2 = Transcript::new(b"test_ultra_e2e");
         let bin1_bad2 = verify_precommit_ultra_tail(&params, &bad_proof, &mut tr_bad2).unwrap();
         assert!(verify_ultra_tail(&params, &bin1_bad2, &r_q64, claim_q64, &bad_proof, &mut tr_bad2).is_err());
+
+        // Tamper leaf_z_hash -> must reject
+        let mut bad_zh = dec.clone();
+        bad_zh.leaf_z_hash[0] ^= 1;
+        let mut tr_bad3 = Transcript::new(b"test_ultra_e2e");
+        let bin1_bad3 = verify_precommit_ultra_tail(&params, &bad_zh, &mut tr_bad3).unwrap();
+        assert!(verify_ultra_tail(&params, &bin1_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3).is_err());
+
+        // Tamper leaf_chunk_zs[0] -> must reject
+        let mut bad_lz = dec.clone();
+        bad_lz.leaf_chunk_zs[0][0] = q32_add(bad_lz.leaf_chunk_zs[0][0], 1);
+        let mut tr_bad4 = Transcript::new(b"test_ultra_e2e");
+        let bin1_bad4 = verify_precommit_ultra_tail(&params, &bad_lz, &mut tr_bad4).unwrap();
+        assert!(verify_ultra_tail(&params, &bin1_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4).is_err());
     }
 
     #[test]
