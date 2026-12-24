@@ -308,7 +308,7 @@ fn verify_inner_impl(
                 st0_proof.u_next.absorb_into(b"u_next", &mut tr);
             }
 
-            if params.tail_mode == TailMode::Tucked {
+            if params.stage_uses_bin1_2l(0) {
                 if st0_proof.y_next.len() != BIN1_OUT {
                     return Err(VerifyError::CommitmentMismatch(
                         "kestrel_reset: stage Bin1_2L y_next length mismatch",
@@ -621,7 +621,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
                 st_proof.u_next.absorb_into(b"u_next", &mut tr);
             }
 
-            if params.tail_mode == TailMode::Tucked {
+            if params.stage_uses_bin1_2l(st_idx) {
                 if st_proof.y_next.len() != BIN1_OUT {
                     return Err(VerifyError::CommitmentMismatch(
                         "kestrel_reset: stage Bin1_2L y_next length mismatch",

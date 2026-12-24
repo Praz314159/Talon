@@ -336,6 +336,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     let r0_poly = &main_r[R128_LOG_D..R128_LOG_D + log_r0];
 
     // 1. Primary Stage-0 pre-challenge `u_z` (CRIT-1) + fold into `[0 .. lay0.active_polys * 128)`
+    main_witness.validate(lay0.in_polys * R128_D);
     let zs_main = compute_stage_zs_one_hot(main_witness, lay0.r_i, lay0.m_i, r0_poly);
     let z_hat_main = decompose_zs(&zs_main);
     let u_z_main = st0.b_z_tree.commit_i64(&z_hat_main);
@@ -414,7 +415,8 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
 
     // 3. One shared Stage-1 commitment `u_next` (or compact tail precommit when no further stages)
     let kn_n = plan.joint_out_polys * R128_D;
-    let beta_joint = ((kn_n as f64).sqrt() * 128.0).ceil() as u128;
+    let joint_rms_cap = if plan.joint_out_polys >= 512 { 92.0 } else { 108.0 };
+    let beta_joint = ((kn_n as f64).sqrt() * joint_rms_cap).ceil() as u128;
     let is_compact_last = cont_start == cont_params.stages.len()
         && (cont_params.compact_tail.is_some()
             || cont_params.compact32_tail.is_some()
@@ -473,7 +475,9 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
                     (u, None, Vec::new(), Vec::new())
                 };
 
-            if cont_params.tail_mode == TailMode::Tucked {
+            if cont_start < cont_params.stages.len()
+            && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
+        {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                     &mut tr,
                     b"bin1_2l_pi",
@@ -872,7 +876,8 @@ pub fn verify_fused_with_seed_ext_inner(
     }
 
     let kn_n = plan.joint_out_polys * R128_D;
-    let beta_joint = ((kn_n as f64).sqrt() * 128.0).ceil() as u128;
+    let joint_rms_cap = if plan.joint_out_polys >= 512 { 92.0 } else { 108.0 };
+    let beta_joint = ((kn_n as f64).sqrt() * joint_rms_cap).ceil() as u128;
 
     enum FusedStage0Proj {
         None,
@@ -946,7 +951,9 @@ pub fn verify_fused_with_seed_ext_inner(
             st0_proof.u_next.absorb_into(b"u_next", &mut tr);
         }
 
-        if cont_params.tail_mode == TailMode::Tucked {
+        if cont_start < cont_params.stages.len()
+            && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
+        {
             if st0_proof.y_next.len() != BIN1_OUT {
                 return Err(VerifyError::CommitmentMismatch(
                     "kestrel_fused: stage0 Bin1_2L y_next length mismatch",

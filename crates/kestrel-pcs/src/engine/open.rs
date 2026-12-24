@@ -19,7 +19,7 @@ use crate::bridge::{
 use crate::gadget::reconstruct_w_folded_b8;
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
-    KestrelTailKnReset, KestrelTailRoundProof, TailMode,
+    KestrelTailKnReset, KestrelTailRoundProof,
 };
 use crate::tail::compact32::{
     precommit_compact32_tail, prove_compact32_tail, Compact32PreCommit,
@@ -50,6 +50,7 @@ pub fn open_one_hot_with_seed_inner(
             extra_seed,
         );
     }
+    witness.validate(params.m_len);
     open_inner_impl(
         params,
         state,
@@ -305,7 +306,7 @@ fn open_inner_impl(
                     (u, None, Vec::new(), Vec::new())
                 };
 
-                if params.tail_mode == TailMode::Tucked {
+                if params.stage_uses_bin1_2l(0) {
                     let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                         &mut tr,
                         b"bin1_2l_pi",
@@ -576,7 +577,7 @@ pub(crate) fn open_remaining_stages_and_tail(
                         (u, None, Vec::new(), Vec::new())
                     };
 
-                if params.tail_mode == TailMode::Tucked {
+                if params.stage_uses_bin1_2l(st_idx) {
                     let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                         &mut tr,
                         b"bin1_2l_pi",

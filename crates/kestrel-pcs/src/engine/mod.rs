@@ -1084,4 +1084,162 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_strict_tail_decoupling_across_jolt_and_dense_scales() {
+        let seed = [0x42u8; 32];
+        for &prof in &[KestrelProfile::Profile160, KestrelProfile::Profile192] {
+            let (min_cl, min_pq) = prof.min_svp_targets();
+            for &ell_w in &[1usize, 2] {
+                for &mu in &[18usize, 24, 26, 28, 29, 30, 31] {
+                    let m_len = 1usize << mu;
+                    let p_fan = KestrelParams::setup_with_tail_mode(
+                        &seed,
+                        m_len,
+                        prof,
+                        ell_w,
+                        None,
+                        TailMode::Fanned,
+                    );
+                    let p_tuck = KestrelParams::setup_with_tail_mode(
+                        &seed,
+                        m_len,
+                        prof,
+                        ell_w,
+                        None,
+                        TailMode::Tucked,
+                    );
+                    let s_fan = &p_fan.stages[0];
+                    let s_tuck = &p_tuck.stages[0];
+                    assert_eq!(s_fan.layout.kappa, s_tuck.layout.kappa);
+                    assert_eq!(
+                        s_fan.layout.kappa_a_mat, s_tuck.layout.kappa_a_mat,
+                        "Stage-0 kappa_a_mat diverged at mu={mu} ell_w={ell_w} {prof:?}"
+                    );
+                    assert_eq!(s_fan.layout.r_i, s_tuck.layout.r_i);
+                    assert_eq!(s_fan.layout.m_i, s_tuck.layout.m_i);
+                    assert_eq!(s_fan.layout.active_polys, s_tuck.layout.active_polys);
+                    assert_eq!(s_fan.layout.out_polys, s_tuck.layout.out_polys);
+                    assert_eq!(
+                        s_fan.a_tree.flat_stream_key(),
+                        s_tuck.a_tree.flat_stream_key()
+                    );
+                    assert_eq!(
+                        s_fan.b_tree.flat_stream_key(),
+                        s_tuck.b_tree.flat_stream_key()
+                    );
+                    let (pq_f, cl_f) = p_fan.core_svp_bits();
+                    let (pq_t, cl_t) = p_tuck.core_svp_bits();
+                    assert!(
+                        pq_f >= min_pq && cl_f >= min_cl,
+                        "Fanned Core-SVP below target at mu={mu} ell_w={ell_w}: ({pq_f:.1}, {cl_f:.1})"
+                    );
+                    assert!(
+                        pq_t >= min_pq && cl_t >= min_cl,
+                        "Tucked Core-SVP below target at mu={mu} ell_w={ell_w}: ({pq_t:.1}, {cl_t:.1})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_overflow_continuation_unpadded_ultra_tail() {
+        let seed = [0x77u8; 32];
+        let ext_seed = [0x88u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 909);
+        // Choose main one-hot (`2^18`) + large aux dense (`2^18`) so Stage 0 overflows and needs `overflow_next`.
+        let t_len = 1usize << 12;
+        let k_len = 16usize;
+        let num_cols = 4usize;
+        let main_m = num_cols * t_len * k_len; // 2^18
+        let mut hot_indices = Vec::with_capacity(num_cols);
+        for _ in 0..num_cols {
+            let mut col = vec![ONE_HOT_ABSENT; t_len];
+            for item in col.iter_mut() {
+                *item = (prng.next_u64() % (k_len as u64)) as u16;
+            }
+            hot_indices.push(col);
+        }
+        let oh = SparseOneHotWitness {
+            num_cols,
+            t_len,
+            k_len,
+            hot_indices,
+        };
+        let main_dense = oh.to_dense_i64(main_m);
+        let aux_m = 1usize << 18;
+        let aux_w: Vec<i64> = (0..aux_m)
+            .map(|_| (prng.next_u64() % 255) as i64 - 127)
+            .collect();
+
+        let mut tr = Transcript::new(b"test_overflow_cont");
+        let main_r = challenge_q64_ext_vec(&mut tr, b"mr", main_m.trailing_zeros() as usize);
+        let aux_r = challenge_q64_ext_vec(&mut tr, b"ar", aux_m.trailing_zeros() as usize);
+        let main_claim = eval_mle_i64_q64_lsb(&main_dense, &main_r);
+        let aux_claim = eval_mle_i64_q64_lsb(&aux_w, &aux_r);
+
+        for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+            let main_p =
+                KestrelParams::setup_with_tail_mode(&seed, main_m, KestrelProfile::Profile160, 1, None, tm);
+            let aux_p =
+                KestrelParams::setup_with_tail_mode(&seed, aux_m, KestrelProfile::Profile160, 2, None, tm);
+            let plan = plan_fused_stage0(&main_p, &[&aux_p]).expect("plan fused");
+            assert!(
+                plan.joint_out_polys > main_p.stages[0].layout.out_polys,
+                "expected overflow_next trigger for {tm:?}"
+            );
+            let cont = KestrelParams::setup_fused_continuation(
+                &seed,
+                plan.joint_out_polys,
+                KestrelProfile::Profile160,
+                tm,
+            );
+            if tm == TailMode::Tucked {
+                let ut = cont.ultra_tail.as_ref().expect("ultra tail");
+                assert_eq!(
+                    ut.n_scalars,
+                    cont.stages.last().unwrap().layout.active_polys * R128_D,
+                    "overflow continuation must hand off exact unpadded active_polys to UltraTail"
+                );
+            }
+            let main_st = commit_one_hot_inner(&main_p, &oh);
+            let aux_st = commit_inner(&aux_p, &aux_w);
+            let proof = open_fused_one_hot_with_seed_ext_inner(
+                &main_p,
+                Some(&cont),
+                &main_st,
+                &oh,
+                &main_r,
+                main_claim,
+                &[FusedAuxOpenItem {
+                    params: &aux_p,
+                    state: &aux_st,
+                    witness: &aux_w,
+                    r_query: &aux_r,
+                    claim: aux_claim,
+                }],
+                &ext_seed,
+            );
+            let bytes = proof.to_bytes();
+            let dec = KestrelProof::from_bytes_fused(&bytes, &main_p, &plan, Some(&cont))
+                .unwrap_or_else(|e| panic!("from_bytes_fused failed ({tm:?}): {e:?}"));
+            verify_fused_with_seed_ext_inner(
+                &main_p,
+                Some(&cont),
+                &main_st.commitment,
+                &main_r,
+                main_claim,
+                &[FusedAuxVerifyItem {
+                    params: &aux_p,
+                    commitment: &aux_st.commitment,
+                    r_query: &aux_r,
+                    claim: aux_claim,
+                }],
+                &dec,
+                &ext_seed,
+            )
+            .unwrap_or_else(|e| panic!("verify_fused failed ({tm:?}): {e:?}"));
+        }
+    }
 }

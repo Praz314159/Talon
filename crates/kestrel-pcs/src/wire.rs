@@ -219,7 +219,7 @@ impl KestrelProof {
             return;
         }
 
-        for st in &self.stages {
+        for (idx, st) in self.stages.iter().enumerate() {
             st.u_z.write_to(w);
             for u in &st.aux_u_z {
                 u.write_to(w);
@@ -228,6 +228,10 @@ impl KestrelProof {
                 w.write_bytes(h);
             } else {
                 st.u_next.write_to(w);
+            }
+            if idx + 1 < self.stages.len() {
+                w.write_u8((st.y_nonce & 0xFF) as u8);
+                w.write_u8((st.y_nonce >> 8) as u8);
             }
             w.write_golomb_rice_i64_fixed(&st.y_next);
             write_stage_yw_and_aux(w, st);
@@ -443,7 +447,15 @@ impl KestrelProof {
             } else {
                 (Q64SisNode::read_from(r, spec.next_kappa)?, None)
             };
-            let y_next = r.read_golomb_rice_i64_fixed(KN_OUT)?;
+            let (y_nonce, y_next) = if idx + 1 < stage_specs.len() {
+                let lo = r.read_u8()?;
+                let hi = r.read_u8()?;
+                let nonce = u16::from_le_bytes([lo, hi]);
+                let y = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+                (nonce, y)
+            } else {
+                (0u16, r.read_golomb_rice_i64_fixed(KN_OUT)?)
+            };
             let (y_w_nonce, y_w, aux_y_w) = read_stage_yw_and_aux(r, spec)?;
             let bridge_sc = SumcheckProofDeg2Q64::read_from(r, spec.out_rounds)?;
             stages.push(KestrelStageProof {
@@ -452,7 +464,7 @@ impl KestrelProof {
                 u_next,
                 u_next_hash,
                 y_next,
-                y_nonce: 0,
+                y_nonce,
                 y_w,
                 y_w_nonce,
                 aux_y_w,

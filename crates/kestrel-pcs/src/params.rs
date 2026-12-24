@@ -465,6 +465,52 @@ impl KestrelParams {
         requested_tail_mode: TailMode,
         stage0_beta_w: Option<u128>,
     ) -> Self {
+        Self::setup_inner(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            requested_tail_mode,
+            stage0_beta_w,
+            false,
+        )
+    }
+
+    /// Setup a fused Stage-0 overflow continuation (Stage 1..Tail) for widened `joint_out_polys`.
+    ///
+    /// Because an overflow continuation is always Stage $\ge 1$ and never receives fused Stage-0
+    /// auxiliary slots, its final outer stage hands off the exact unpadded active slice directly
+    /// to `UltraTail`.
+    pub fn setup_fused_continuation(
+        seed: &[u8; 32],
+        joint_out_polys: usize,
+        profile: KestrelProfile,
+        requested_tail_mode: TailMode,
+    ) -> Self {
+        Self::setup_inner(
+            seed,
+            joint_out_polys * R128_D,
+            profile,
+            2,
+            None,
+            requested_tail_mode,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup_inner(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+        requested_tail_mode: TailMode,
+        stage0_beta_w: Option<u128>,
+        allow_unpadded_single_stage_handoff: bool,
+    ) -> Self {
         assert!(m_len.is_power_of_two() && m_len >= 4096);
         assert!(
             (1..=KR_ELL_G).contains(&stage1_ell_w),
@@ -510,14 +556,15 @@ impl KestrelParams {
                 min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq)
             } else {
                 let probe = KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
+                // `Fanned` and `Tucked` both use 2-level `Bin1Proj2Level` (`S_proj = 15`) on
+                // non-final outer stages (and `<= 10` on single-stage `UltraTail` or `5` on
+                // single-stage 1-level `KN` when `m_len <= 2^22`), so sizing `kappa_a_mat` with
+                // `BIN1_2L_EXTRACTION_FACTOR` keeps outer Stage-0 commitments 100% byte-identical
+                // between `Fanned` and `Tucked` at every witness size while remaining strict.
                 let ef_est = match requested_tail_mode {
-                    TailMode::Tucked => BIN1_2L_EXTRACTION_FACTOR as f64,
+                    TailMode::Fanned | TailMode::Tucked => BIN1_2L_EXTRACTION_FACTOR as f64,
                     TailMode::Compact32 => BIN1_EXTRACTION_FACTOR,
                     TailMode::Compact36 => KN_SOUNDNESS_FACTOR as f64,
-                    TailMode::Fanned => KnProjection::extraction_factor_with_threshold(
-                        probe.active_polys * R128_D,
-                        kn2_threshold,
-                    ) as f64,
                 };
                 let ext_a = 8.0 * 12.0 * ef_est * (probe.beta_next as f64);
                 min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq)
@@ -550,7 +597,7 @@ impl KestrelParams {
                         kn2_threshold,
                     ) as f64,
                 }
-            } else if tail_mode == TailMode::Tucked {
+            } else if matches!(tail_mode, TailMode::Fanned | TailMode::Tucked) {
                 BIN1_2L_EXTRACTION_FACTOR as f64
             } else {
                 KnProjection::extraction_factor_with_threshold(
@@ -695,14 +742,17 @@ impl KestrelParams {
             None
         };
         let ultra_tail = if tail_mode == TailMode::Tucked {
-            // When >= 2 outer stages exist, the last outer stage is never fused with auxiliary Stage-0
-            // slots, so entries beyond `active_polys * 128` are identically zero — hand off the exact
-            // unpadded active slice directly to `UltraTail` (eliminating 25-45% zero-padding waste!).
-            let handoff_scalars = if stages.len() >= 2 {
-                stages.last().unwrap().layout.active_polys * R128_D
-            } else {
-                cur_polys * R128_D
-            };
+            // When `>= 2` outer stages exist (or this is a Stage-1+ fused overflow continuation),
+            // the final outer stage never receives fused Stage-0 auxiliary slots, so entries beyond
+            // `active_polys * 128` are identically zero — hand off the exact unpadded active slice
+            // directly to `UltraTail` (eliminating 25-45% zero-padding waste).
+            let handoff_scalars =
+                if stages.len() >= 2 || (allow_unpadded_single_stage_handoff && !stages.is_empty())
+                {
+                    stages.last().unwrap().layout.active_polys * R128_D
+                } else {
+                    cur_polys * R128_D
+                };
             Some(UltraTailParams::setup(
                 seed,
                 handoff_scalars,
@@ -852,6 +902,14 @@ impl KestrelParams {
         out
     }
 
+    /// Whether outer stage `idx` projects `W_{idx+1}` via 2-level `Bin1Proj2Level`
+    /// (`S_proj = 15`, 256 rows) rather than Kane–Nelson.
+    #[inline]
+    pub(crate) fn stage_uses_bin1_2l(&self, idx: usize) -> bool {
+        idx + 1 < self.stages.len()
+            && matches!(self.tail_mode, TailMode::Fanned | TailMode::Tucked)
+    }
+
     #[inline]
     fn stage_ef_next(&self, idx: usize) -> f64 {
         let st = &self.stages[idx];
@@ -864,7 +922,7 @@ impl KestrelParams {
                     self.kn2_threshold,
                 ) as f64,
             }
-        } else if self.tail_mode == TailMode::Tucked {
+        } else if self.stage_uses_bin1_2l(idx) {
             BIN1_2L_EXTRACTION_FACTOR as f64
         } else {
             KnProjection::extraction_factor_with_threshold(
@@ -1218,7 +1276,7 @@ impl KestrelProof {
         if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
             b.stage1_kn_bytes = golomb_rice_i64_bytes(y1) + sc1.wire_bytes();
         }
-        for st_proof in &self.stages {
+        for (idx, st_proof) in self.stages.iter().enumerate() {
             b.stage_nodes_bytes += st_proof.u_z.wire_bytes();
             for u in &st_proof.aux_u_z {
                 b.stage_nodes_bytes += u.wire_bytes();
@@ -1228,6 +1286,9 @@ impl KestrelProof {
             } else {
                 st_proof.u_next.wire_bytes()
             };
+            if idx + 1 < self.stages.len() {
+                b.stage_kn_bytes += 2;
+            }
             b.stage_kn_bytes += golomb_rice_i64_bytes(&st_proof.y_next);
             if !st_proof.y_w.is_empty() {
                 b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st_proof.y_w);
