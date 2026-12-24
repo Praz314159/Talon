@@ -3,7 +3,7 @@
 use super::params::*;
 use super::{ULTRA_LIFT_HI_LEN, ULTRA_LIFTS, ULTRA_MAX_ELL_T};
 
-use talon_math::config::{num_threads, par_for_chunks_mut, par_join3, par_map_range, par_scope};
+use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range, par_scope};
 use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
 use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj256};
 use talon_math::ring::r64_q32::{
@@ -910,71 +910,80 @@ pub(crate) fn eval_ultra_bridge_linear_at(
     let eq_col_cur = build_eq_table_q32_ext8_lsb(&cur_r[3..3 + log_n]);
     let g3_betas: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| g3.mul(betas_next[b]));
 
-    let (term_b, term_rest, term_bin1) = par_join3(
+    // Precompute `w_eq[j] = eq_active[2*j] + b_w * eq_active[2*j + 1]` once (`O(n_i)`) so
+    // `a_mat` and `bin1_w` execute concurrently alongside `b_mat` and `bin1_next`.
+    let bw_u32 = st.b_w as u32;
+    let mut w_eq = Vec::with_capacity(st.n_i);
+    let mut w_col_dot = Q32Ext8::ZERO;
+    for j in 0..st.n_i {
+        let wj = eq_active[2 * j].add(eq_active[2 * j + 1].scale(bw_u32));
+        w_col_dot = w_col_dot.add(wj.mul(eq_col_cur[j]));
+        w_eq.push(wj);
+    }
+
+    let ((term_b, term_bin1), (term_a_rest, term_bw)) = par_join(
         || {
-            st.b_mat.eval_transpose_weights_k0(
-                alpha_b,
-                &eq_slot,
-                &eq_active[st.t_off..st.t_off + st.t_polys],
+            par_join(
+                || {
+                    st.b_mat.eval_transpose_weights_k0(
+                        alpha_b,
+                        &eq_slot,
+                        &eq_active[st.t_off..st.t_off + st.t_polys],
+                    )
+                },
+                || {
+                    bin1_next
+                        .eval_4base_lifts_at_k0(eta4_next, &g3_betas, &eq_slot, &eq_active, ntt)
+                },
             )
         },
         || {
-            let mut sub = Q32Ext8::ZERO;
-            // 2a & 3a. w_hat combined weights `w_eq[j] = eq_active[2*j] + b_w * eq_active[2*j + 1]`
-            let bw_u32 = st.b_w as u32;
-            let mut w_eq = Vec::with_capacity(st.n_i);
-            let mut w_col_dot = Q32Ext8::ZERO;
-            for j in 0..st.n_i {
-                let wj = eq_active[2 * j].add(eq_active[2 * j + 1].scale(bw_u32));
-                w_col_dot = w_col_dot.add(wj.mul(eq_col_cur[j]));
-                w_eq.push(wj);
-            }
-            let a_val = st.a_mat.eval_transpose_weights_k0(alpha_a, &eq_slot, &w_eq);
-            sub = sub.add(gamma.mul(a_val));
+            par_join(
+                || {
+                    let a_val = st.a_mat.eval_transpose_weights_k0(alpha_a, &eq_slot, &w_eq);
+                    let mut sub = gamma.mul(a_val);
 
-            // Direct Bin1_w on G_w(w_hat) reuses `w_eq` directly!
-            let bw_val = bin1_w.eval_4base_lifts_at_k0(eta4_w, &g3_betas, &eq_slot, &w_eq, ntt);
-            sub = sub.add(bw_val);
-
-            let mut az_slot_dot = Q32Ext8::ZERO;
-            for s in 0..R64_SLOTS {
-                az_slot_dot = az_slot_dot.add(eq_slot[s].mul(alpha_z[s]));
-            }
-            sub = sub.add(g2.mul(w_col_dot).mul(az_slot_dot));
-
-            let mut c_k0 = Vec::with_capacity(st.r_i);
-            c_k0.push([Q32Ext8::ONE; R64_SLOTS]);
-            for c in cs {
-                c_k0.push(ntt.r64_to_k0_slots(&challenge64_to_q32_poly(c)));
-            }
-            let ell_t = st.ell_t;
-            let bt_u32 = st.base_t as u32;
-            let mut bt_pows = [1u32; ULTRA_MAX_ELL_T];
-            for d in 1..ell_t {
-                bt_pows[d] = q32_mul(bt_pows[d - 1], bt_u32);
-            }
-
-            // 2b. -gamma * sum c_row * t_row
-            let mut t_sum = Q32Ext8::ZERO;
-            for row in 0..st.r_i {
-                for k_row in 0..st.k1 {
-                    let base = st.t_off + (row * st.k1 + k_row) * ell_t;
-                    let mut wt = Q32Ext8::ZERO;
-                    for d in 0..ell_t {
-                        wt = wt.add(eq_active[base + d].scale(bt_pows[d]));
-                    }
-                    let mut s_dot = Q32Ext8::ZERO;
+                    let mut az_slot_dot = Q32Ext8::ZERO;
                     for s in 0..R64_SLOTS {
-                        s_dot = s_dot.add(eq_slot[s].mul(c_k0[row][s]).mul(alpha_a[k_row][s]));
+                        az_slot_dot = az_slot_dot.add(eq_slot[s].mul(alpha_z[s]));
                     }
-                    t_sum = t_sum.add(wt.mul(s_dot));
-                }
-            }
-            sub = sub.add(gamma.neg().mul(t_sum));
-            sub
+                    sub = sub.add(g2.mul(w_col_dot).mul(az_slot_dot));
+
+                    let mut c_k0 = Vec::with_capacity(st.r_i);
+                    c_k0.push([Q32Ext8::ONE; R64_SLOTS]);
+                    for c in cs {
+                        c_k0.push(ntt.r64_to_k0_slots(&challenge64_to_q32_poly(c)));
+                    }
+                    let ell_t = st.ell_t;
+                    let bt_u32 = st.base_t as u32;
+                    let mut bt_pows = [1u32; ULTRA_MAX_ELL_T];
+                    for d in 1..ell_t {
+                        bt_pows[d] = q32_mul(bt_pows[d - 1], bt_u32);
+                    }
+
+                    // 2b. -gamma * sum c_row * t_row
+                    let mut t_sum = Q32Ext8::ZERO;
+                    for row in 0..st.r_i {
+                        for k_row in 0..st.k1 {
+                            let base = st.t_off + (row * st.k1 + k_row) * ell_t;
+                            let mut wt = Q32Ext8::ZERO;
+                            for d in 0..ell_t {
+                                wt = wt.add(eq_active[base + d].scale(bt_pows[d]));
+                            }
+                            let mut s_dot = Q32Ext8::ZERO;
+                            for s in 0..R64_SLOTS {
+                                s_dot =
+                                    s_dot.add(eq_slot[s].mul(c_k0[row][s]).mul(alpha_a[k_row][s]));
+                            }
+                            t_sum = t_sum.add(wt.mul(s_dot));
+                        }
+                    }
+                    sub.add(gamma.neg().mul(t_sum))
+                },
+                || bin1_w.eval_4base_lifts_at_k0(eta4_w, &g3_betas, &eq_slot, &w_eq, ntt),
+            )
         },
-        || bin1_next.eval_4base_lifts_at_k0(eta4_next, &g3_betas, &eq_slot, &eq_active, ntt),
     );
 
-    term_b.add(term_rest).add(term_bin1)
+    term_b.add(term_bin1).add(term_a_rest).add(term_bw)
 }
