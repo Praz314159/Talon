@@ -216,19 +216,7 @@ pub fn plan_fused_stage0(
                         )
                     }
                 }
-                TailMode::Fanned => {
-                    if joint_out_polys <= 1024 {
-                        (
-                            KnProjection::extraction_factor_with_threshold(
-                                kn_n,
-                                main_params.kn2_threshold,
-                            ) as f64,
-                            joint_rms_cap,
-                        )
-                    } else {
-                        (BIN1_2L_EXTRACTION_FACTOR as f64, joint_rms_cap)
-                    }
-                }
+                TailMode::Fanned => (BIN1_2L_EXTRACTION_FACTOR as f64, joint_rms_cap),
             };
             let beta_joint = ((kn_n as f64).sqrt() * rms_cap_joint).ceil() as u128;
             let (min_cl, min_pq) = main_params.profile.min_svp_targets();
@@ -581,8 +569,9 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
                     (u, None, Vec::new(), Vec::new())
                 };
 
-            if cont_start < cont_params.stages.len()
-                && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
+            if cont_params.tail_mode == TailMode::Fanned
+                || (cont_start < cont_params.stages.len()
+                    && cont_params.tail_mode == TailMode::Tucked)
             {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                     &mut tr,
@@ -1058,8 +1047,8 @@ pub fn verify_fused_with_seed_ext_inner(
             st0_proof.u_next.absorb_into(b"u_next", &mut tr);
         }
 
-        if cont_start < cont_params.stages.len()
-            && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
+        if cont_params.tail_mode == TailMode::Fanned
+            || (cont_start < cont_params.stages.len() && cont_params.tail_mode == TailMode::Tucked)
         {
             if st0_proof.y_next.len() != BIN1_OUT {
                 return Err(VerifyError::CommitmentMismatch(

@@ -971,8 +971,9 @@ pub(crate) fn open_remaining_stages_and_tail(
             dst_slice.copy_from_slice(&dst);
         });
 
-        // 4. If NOT final round, run Tail KN-reset + tiny linking sumcheck to refresh pure MLE `(cur_r, cur_claim)`!
+        // 4. If NOT final round, run Tail Bin1-reset + tiny linking sumcheck to refresh pure MLE `(cur_r, cur_claim)`!
         let kn_reset = if !is_last {
+            let rd_kappa = params.tail.round_kappas[rd_idx];
             let k_next = params.tail.arities[rd_idx + 1];
             let mat_next = &params.tail.flat_round_mats[rd_idx + 1];
             let next_chunk_sc = mat_next.n_polys * R128_D;
@@ -984,12 +985,19 @@ pub(crate) fn open_remaining_stages_and_tail(
             pending_tail_nodes = Some(nodes);
             let next_hash = Some(h);
 
-            let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
-            let y_t = kn_t.apply_i64(&next_w);
+            let (b_t, y_t) = Bin1Proj256::sample_and_apply_resampled(
+                &mut tr,
+                b"tail_bin1_pi",
+                &next_w,
+                chunk_scalars,
+                params.tail.round_betas[rd_idx],
+            );
+            let y_nonce = b_t.nonce;
+            tr.absorb_bytes(b"tail_bin1_nonce", &y_nonce.to_le_bytes());
             absorb_kn_y(b"tail_kn_y", &y_t, &mut tr);
-            let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
+            let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", BIN1_OUT);
             let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
-            let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", kappa * R128_D);
+            let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", rd_kappa * R128_D);
             let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
 
             // Linear vector `eq(r_poly_rest) (x) alpha_z + gamma_t * Pi_t^T eta_t + gamma_t^2 * A_rd^T alpha_u`
@@ -1001,7 +1009,7 @@ pub(crate) fn open_remaining_stages_and_tail(
                     row[coeff] = e.mul(alpha_z[coeff]);
                 }
             });
-            kn_t.add_scaled_transpose_into(&mut b_vec, &eta_t, gamma_t);
+            b_t.add_scaled_transpose_into_q64(&mut b_vec, &eta_t, gamma_t);
             let g2 = gamma_t.mul(gamma_t);
             let at_au = params.tail.flat_round_mats[rd_idx].expand_transpose_q64(&alpha_u);
             for i in 0..chunk_scalars {
@@ -1012,6 +1020,7 @@ pub(crate) fn open_remaining_stages_and_tail(
             cur_claim = sc_t.final_a;
             Some(KestrelTailKnReset {
                 next_hash,
+                y_nonce,
                 y: y_t,
                 sc: sc_t,
             })

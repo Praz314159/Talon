@@ -5,7 +5,9 @@ use talon_math::field::q64::{
     Challenge128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb, challenge_q64_ext,
     challenge_q64_ext_vec, eval_eq_q64_lsb, verify_deg2_q64,
 };
-use talon_math::projections::bin1::{BIN1_2L_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256};
+use talon_math::projections::bin1::{
+    BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256,
+};
 use talon_math::projections::kane_nelson::{KN_OUT, Kn32x32, KnProjection, absorb_kn_y, dot_eta_y};
 use talon_math::transcript::Transcript;
 
@@ -851,6 +853,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
         .enumerate()
     {
         let is_last = rd_idx + 1 == params.tail.arities.len();
+        let rd_kappa = params.tail.round_kappas[rd_idx];
         let sub_polys = cur_polys / k;
         let log_sub = sub_polys.trailing_zeros() as usize;
 
@@ -877,7 +880,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
                 "kestrel_reset: missing tail chunk hash",
             ))?;
             for u in &trd.chunk_nodes {
-                if u.kappa() != kappa || !u.is_canonical() {
+                if u.kappa() != rd_kappa || !u.is_canonical() {
                     return Err(VerifyError::CommitmentMismatch(
                         "kestrel_reset: tail node rank or canonicality mismatch",
                     ));
@@ -924,7 +927,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             ));
         }
         for u in &trd.chunk_nodes {
-            if u.kappa() != kappa || !u.is_canonical() {
+            if u.kappa() != rd_kappa || !u.is_canonical() {
                 return Err(VerifyError::CommitmentMismatch(
                     "kestrel_reset: tail node rank or canonicality mismatch",
                 ));
@@ -981,23 +984,29 @@ pub(crate) fn verify_remaining_stages_and_tail(
         tr.absorb_bytes(b"tail_next_hash", &nh);
         cur_u_hash = Some(nh);
 
-        if kn.y.len() != KN_OUT {
+        if kn.y.len() != BIN1_OUT {
             return Err(VerifyError::CommitmentMismatch(
-                "kestrel_reset: tail KN y length mismatch",
+                "kestrel_reset: tail Bin1 y length mismatch",
             ));
         }
         let chunk_scalars = sub_polys * R128_D;
-        let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
+        let seed_t = tr.challenge_seed(b"tail_bin1_pi");
+        let b_t = Bin1Proj256::try_from_seed_and_nonce(seed_t, kn.y_nonce, chunk_scalars).ok_or(
+            VerifyError::NormBoundExceeded("kestrel_reset: tail Bin1 nonce exceeds BIN1_MAX_NONCE"),
+        )?;
+        tr.absorb_bytes(b"tail_bin1_nonce", &kn.y_nonce.to_le_bytes());
         absorb_kn_y(b"tail_kn_y", &kn.y, &mut tr);
 
-        let max_l2 = 11u128.checked_mul(params.tail.round_betas[rd_idx]).ok_or(
-            VerifyError::NormBoundExceeded("kestrel_reset: tail KN norm bound overflow"),
+        check_bin1_norm(
+            &kn.y,
+            params.tail.round_betas[rd_idx],
+            BIN1_NORM_SQ_NUM,
+            "kestrel_reset: tail Bin1 norm bound exceeded",
         )?;
-        check_l2_and_linf_bound(&kn.y, max_l2, "kestrel_reset: tail KN norm bound exceeded")?;
 
-        let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
+        let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", BIN1_OUT);
         let alpha_z = challenge_q64_ext_vec(&mut tr, b"tail_alpha_z", R128_D);
-        let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", kappa * R128_D);
+        let alpha_u = challenge_q64_ext_vec(&mut tr, b"tail_alpha_u", rd_kappa * R128_D);
         let gamma_t = challenge_q64_ext(&mut tr, b"tail_gamma");
 
         let mut z_dot = Q64ExtAcc::ZERO;
@@ -1022,7 +1031,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
         }
         let expected_b = eval_eq_q64_lsb(r_poly_rest, &r_new[R128_LOG_D..])
             .mul(az_new.finalize())
-            .add(gamma_t.mul(kn_t.eval_transpose_at_q64(&eta_t, &r_new)))
+            .add(gamma_t.mul(b_t.eval_transpose_at_q64(&eta_t, &r_new)))
             .add(
                 g2.mul(params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new)),
             );
@@ -1081,9 +1090,10 @@ pub(crate) fn verify_remaining_stages_and_tail(
             },
         );
 
-        let mut sum_u = Q64SisNode::zero(kappa);
+        let last_kappa = *params.tail.round_kappas.last().unwrap();
+        let mut sum_u = Q64SisNode::zero(last_kappa);
         for j in 1..fr.k {
-            for r in 0..kappa {
+            for r in 0..last_kappa {
                 fr.cs[j - 1].mac_q64(&mut sum_u.polys[r], &fr.chunk_nodes[j - 1].polys[r]);
             }
         }

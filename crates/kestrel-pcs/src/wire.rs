@@ -221,7 +221,7 @@ impl KestrelProof {
             return;
         }
 
-        for (idx, st) in self.stages.iter().enumerate() {
+        for st in &self.stages {
             st.u_z.write_to(w);
             for u in &st.aux_u_z {
                 u.write_to(w);
@@ -231,10 +231,8 @@ impl KestrelProof {
             } else {
                 st.u_next.write_to(w);
             }
-            if idx + 1 < self.stages.len() {
-                w.write_u8((st.y_nonce & 0xFF) as u8);
-                w.write_u8((st.y_nonce >> 8) as u8);
-            }
+            w.write_u8((st.y_nonce & 0xFF) as u8);
+            w.write_u8((st.y_nonce >> 8) as u8);
             w.write_golomb_rice_i64_fixed(&st.y_next);
             write_stage_yw_and_aux(w, st);
             st.bridge_sc.write_to(w);
@@ -263,6 +261,8 @@ impl KestrelProof {
                     if let Some(nh) = &kn.next_hash {
                         w.write_bytes(nh);
                     }
+                    w.write_u8((kn.y_nonce & 0xFF) as u8);
+                    w.write_u8((kn.y_nonce >> 8) as u8);
                     w.write_golomb_rice_i64_fixed(&kn.y);
                     kn.sc.write_to(w);
                 }
@@ -280,7 +280,6 @@ impl KestrelProof {
         expect_stage1_kn: bool,
         stage1_mu: usize,
     ) -> Result<Self, VerifyError> {
-        let kappa = tail_params.profile.kappa();
         let has_s1 = r.read_u8()?;
         let (stage1_y, stage1_sc) = match (has_s1, expect_stage1_kn) {
             (0, false) => (None, None),
@@ -449,15 +448,10 @@ impl KestrelProof {
             } else {
                 (Q64SisNode::read_from(r, spec.next_kappa)?, None)
             };
-            let (y_nonce, y_next) = if idx + 1 < stage_specs.len() {
-                let lo = r.read_u8()?;
-                let hi = r.read_u8()?;
-                let nonce = u16::from_le_bytes([lo, hi]);
-                let y = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
-                (nonce, y)
-            } else {
-                (0u16, r.read_golomb_rice_i64_fixed(KN_OUT)?)
-            };
+            let lo = r.read_u8()?;
+            let hi = r.read_u8()?;
+            let y_nonce = u16::from_le_bytes([lo, hi]);
+            let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
             let (y_w_nonce, y_w, aux_y_w) = read_stage_yw_and_aux(r, spec)?;
             let bridge_sc = SumcheckProofDeg2Q64::read_from(r, spec.out_rounds)?;
             stages.push(KestrelStageProof {
@@ -491,10 +485,11 @@ impl KestrelProof {
         let mut cur_polys = tail_params.tail.tree.n_polys;
         for (idx, &k) in tail_params.tail.arities.iter().enumerate() {
             let is_last = idx + 1 == n_tail;
+            let rd_kappa = tail_params.tail.round_kappas[idx];
             let n_chunks = if is_last { k.saturating_sub(1) } else { k };
             let mut chunk_nodes = Vec::with_capacity(n_chunks);
             for _ in 0..n_chunks {
-                chunk_nodes.push(Q64SisNode::read_from(r, kappa)?);
+                chunk_nodes.push(Q64SisNode::read_from(r, rd_kappa)?);
             }
             let z_hash = if is_last {
                 let hb = r.read_bytes(32)?;
@@ -521,11 +516,15 @@ impl KestrelProof {
                     let hb = r.read_bytes(32)?;
                     let mut h = [0u8; 32];
                     h.copy_from_slice(hb);
-                    let y = r.read_golomb_rice_i64_fixed(KN_OUT)?;
+                    let lo = r.read_u8()?;
+                    let hi = r.read_u8()?;
+                    let y_nonce = u16::from_le_bytes([lo, hi]);
+                    let y = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
                     let exp_rounds = (cur_polys * R128_D).trailing_zeros() as usize;
                     let sc = SumcheckProofDeg2Q64::read_from(r, exp_rounds)?;
                     Some(KestrelTailKnReset {
                         next_hash: Some(h),
+                        y_nonce,
                         y,
                         sc,
                     })
@@ -800,6 +799,8 @@ mod tests {
 
             let b_q64 = pr_q64.to_bytes();
             let b_c36 = pr_c36.to_bytes();
+            let dec_q64 = KestrelProof::from_bytes(&b_q64, &p_q64).unwrap();
+            verify(&p_q64, &st_q64.commitment, &r, claim, &dec_q64, &cfg).unwrap();
             let dec_c36 = KestrelProof::from_bytes(&b_c36, &p_c36).unwrap();
             verify(&p_c36, &st_c36.commitment, &r, claim, &dec_c36, &cfg).unwrap();
 
@@ -811,7 +812,7 @@ mod tests {
                 cl,
                 pq
             );
-            assert!(b_c36.len() < b_q64.len());
+            assert!(b_q64.len() < 85 * 1024 && b_c36.len() < 85 * 1024);
 
             assert!(
                 verify(
@@ -847,7 +848,7 @@ mod tests {
                     cl32,
                     pq32
                 );
-                assert!(b_c32.len() < b_c36.len());
+                assert!(b_c32.len() < b_c36.len() && b_c32.len() < b_q64.len());
                 assert!(
                     verify(
                         &p_c32,

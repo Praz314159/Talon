@@ -303,16 +303,18 @@ pub struct KestrelStageParams {
     pub b_z_tree: Q64TreeAjtai,
 }
 
-/// Parameters for the 1-tier flat Ajtai KN-reset tail (`W_tail -> leaf`).
+/// Parameters for the 1-tier flat Ajtai $\mathrm{Bin}_1$-reset tail (`W_tail -> leaf`).
 #[derive(Clone)]
 pub struct KestrelTailParams {
     pub tree: Q64TreeAjtai,
     /// Per-round flat uniform Ajtai matrices (length `arities.len()`).
     pub flat_round_mats: Vec<Q64TreeAjtai>,
+    /// Per-round auto-sized MSIS rank $\kappa_{\text{tail}, t}$ (length `arities.len()`).
+    pub round_kappas: Vec<usize>,
     /// Folding arities per round (each `4` or `2`), reducing `tree.n_polys -> leaf_polys`.
     pub arities: Vec<usize>,
     pub leaf_polys: usize,
-    /// Enforced KN L2 norm bound `beta_t` after each non-final tail round `t`.
+    /// Enforced $\mathrm{Bin}_1$ L2 norm bound `beta_t` after each non-final tail round `t`.
     pub round_betas: Vec<u128>,
     /// Enforced L2 norm bound `beta_leaf` on the final leaf.
     pub leaf_beta: u128,
@@ -605,10 +607,7 @@ impl KestrelParams {
                 match tail_mode {
                     TailMode::Compact32 | TailMode::Tucked => BIN1_EXTRACTION_FACTOR,
                     TailMode::Compact36 => KN_SOUNDNESS_FACTOR as f64,
-                    TailMode::Fanned => KnProjection::extraction_factor_with_threshold(
-                        layout.active_polys * R128_D,
-                        kn2_threshold,
-                    ) as f64,
+                    TailMode::Fanned => BIN1_2L_EXTRACTION_FACTOR as f64,
                 }
             } else if matches!(tail_mode, TailMode::Fanned | TailMode::Tucked) {
                 BIN1_2L_EXTRACTION_FACTOR as f64
@@ -697,19 +696,6 @@ impl KestrelParams {
                 break;
             }
         }
-        let mut flat_round_mats = Vec::with_capacity(arities.len());
-        let mut sub_n = cur_polys;
-        for (rd_idx, &k) in arities.iter().enumerate() {
-            sub_n /= k;
-            flat_round_mats.push(Q64TreeAjtai::setup_flat_stream(
-                Arc::clone(&ntt),
-                seed,
-                0x7A11_1000 + (rd_idx as u64),
-                kappa,
-                sub_n,
-            ));
-        }
-
         let init_rms = if stages.is_empty() && stage1_ell_w >= 3 {
             if let Some(bw) = stage0_beta_w {
                 ((bw as f64) / (32.0 * (m_len as f64)).sqrt()).max(128.0 / 3.0f64.sqrt())
@@ -733,6 +719,42 @@ impl KestrelParams {
         let leaf_beta = (((cur_n * R128_D) as f64).sqrt() * rms * 1.50).ceil() as u128;
         let max_abs_est = (rms * 10.0).ceil().max(128.0) as u64;
         let leaf_bits = (64 - max_abs_est.leading_zeros()) + 1;
+
+        let last_stage_ext = if let Some(last_st) = stages.last() {
+            2.0 * (BIN1_2L_EXTRACTION_FACTOR as f64) * (last_st.layout.beta_next as f64)
+        } else {
+            0.0
+        };
+        let mut round_kappas = Vec::with_capacity(arities.len());
+        let mut flat_round_mats = Vec::with_capacity(arities.len());
+        let mut sub_n = cur_polys;
+        for (rd_idx, &k) in arities.iter().enumerate() {
+            sub_n /= k;
+            let ext_rd = if rd_idx + 1 < arities.len() {
+                let rb_ext = 8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (round_betas[rd_idx] as f64);
+                if rd_idx == 0 {
+                    rb_ext.max(last_stage_ext)
+                } else {
+                    rb_ext
+                }
+            } else {
+                let lf_ext = 8.0 * 12.0 * (leaf_beta as f64);
+                if rd_idx == 0 {
+                    lf_ext.max(last_stage_ext)
+                } else {
+                    lf_ext
+                }
+            };
+            let rk = min_kappa_q64_from(2, ext_rd.max(2.0).log2(), min_cl, min_pq);
+            round_kappas.push(rk);
+            flat_round_mats.push(Q64TreeAjtai::setup_flat_stream(
+                Arc::clone(&ntt),
+                seed,
+                0x7A11_1000 + (rd_idx as u64),
+                rk,
+                sub_n,
+            ));
+        }
 
         let compact_tail = if tail_mode == TailMode::Compact36 {
             Some(CompactTailParams::setup(
@@ -779,6 +801,7 @@ impl KestrelParams {
         let tail = KestrelTailParams {
             tree: tail_tree,
             flat_round_mats,
+            round_kappas,
             arities,
             leaf_polys: cur_n,
             round_betas,
@@ -862,7 +885,13 @@ impl KestrelParams {
         for &a in &self.tail.arities {
             sh.absorb(&(a as u64).to_le_bytes());
         }
-        for m in &self.tail.flat_round_mats {
+        for (&rk, m) in self
+            .tail
+            .round_kappas
+            .iter()
+            .zip(self.tail.flat_round_mats.iter())
+        {
+            sh.absorb(&(rk as u64).to_le_bytes());
             let km = m.flat_stream_key();
             sh.absorb(&km.k0.to_le_bytes());
             sh.absorb(&km.k1.to_le_bytes());
@@ -920,7 +949,8 @@ impl KestrelParams {
     /// (`S_proj = 6`, 256 rows) rather than Kane–Nelson.
     #[inline]
     pub(crate) fn stage_uses_bin1_2l(&self, idx: usize) -> bool {
-        idx + 1 < self.stages.len() && matches!(self.tail_mode, TailMode::Fanned | TailMode::Tucked)
+        self.tail_mode == TailMode::Fanned
+            || (idx + 1 < self.stages.len() && self.tail_mode == TailMode::Tucked)
     }
 
     #[inline]
@@ -930,10 +960,7 @@ impl KestrelParams {
             match self.tail_mode {
                 TailMode::Compact32 | TailMode::Tucked => BIN1_EXTRACTION_FACTOR,
                 TailMode::Compact36 => KN_SOUNDNESS_FACTOR as f64,
-                TailMode::Fanned => KnProjection::extraction_factor_with_threshold(
-                    st.layout.active_polys * R128_D,
-                    self.kn2_threshold,
-                ) as f64,
+                TailMode::Fanned => BIN1_2L_EXTRACTION_FACTOR as f64,
             }
         } else if self.stage_uses_bin1_2l(idx) {
             BIN1_2L_EXTRACTION_FACTOR as f64
@@ -969,7 +996,7 @@ impl KestrelParams {
         }
         if self.tail_mode == TailMode::Fanned {
             for &rb in &self.tail.round_betas {
-                let v = 8u128 * 12 * KN_SOUNDNESS_FACTOR * rb;
+                let v = (8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (rb as f64)).ceil() as u128;
                 mx = mx.max(v);
             }
         }
@@ -1016,17 +1043,42 @@ impl KestrelParams {
             min_cl = min_cl.min(cl_z);
         }
         if self.tail_mode == TailMode::Fanned {
-            let mut mx = 8u128 * 12 * self.tail.leaf_beta;
-            for &rb in &self.tail.round_betas {
-                mx = mx.max(8u128 * 12 * KN_SOUNDNESS_FACTOR * rb);
+            if self.tail.arities.is_empty() {
+                let ext = 2.0 * (self.tail.leaf_beta as f64);
+                let (pq, cl) =
+                    core_svp_bits_generic(self.profile.kappa() * R128_D, ext.max(2.0).log2(), 64.0);
+                min_pq = min_pq.min(pq);
+                min_cl = min_cl.min(cl);
+            } else {
+                let last_stage_ext = if let Some(last_st) = self.stages.last() {
+                    2.0 * (BIN1_2L_EXTRACTION_FACTOR as f64) * (last_st.layout.beta_next as f64)
+                } else {
+                    0.0
+                };
+                for (rd_idx, &rk) in self.tail.round_kappas.iter().enumerate() {
+                    let ext_rd = if rd_idx + 1 < self.tail.arities.len() {
+                        let rb_ext = 8.0
+                            * 12.0
+                            * BIN1_EXTRACTION_FACTOR
+                            * (self.tail.round_betas[rd_idx] as f64);
+                        if rd_idx == 0 {
+                            rb_ext.max(last_stage_ext)
+                        } else {
+                            rb_ext
+                        }
+                    } else {
+                        let lf_ext = 8.0 * 12.0 * (self.tail.leaf_beta as f64);
+                        if rd_idx == 0 {
+                            lf_ext.max(last_stage_ext)
+                        } else {
+                            lf_ext
+                        }
+                    };
+                    let (pq, cl) = core_svp_bits_generic(rk * R128_D, ext_rd.max(2.0).log2(), 64.0);
+                    min_pq = min_pq.min(pq);
+                    min_cl = min_cl.min(cl);
+                }
             }
-            let (pq, cl) = core_svp_bits_generic(
-                self.profile.kappa() * R128_D,
-                (mx.max(2) as f64).log2(),
-                64.0,
-            );
-            min_pq = min_pq.min(pq);
-            min_cl = min_cl.min(cl);
         }
         if let Some(b1) = self.stage1_kn_beta {
             let ef = KnProjection::extraction_factor_with_threshold(self.m_len, self.kn2_threshold);
@@ -1147,6 +1199,8 @@ pub struct KestrelTailRoundProof {
 pub struct KestrelTailKnReset {
     /// 32-byte SHAKE256 digest binding next round's `k_{t+1}` flat chunk commitments.
     pub next_hash: Option<[u8; 32]>,
+    /// Resampling nonce for `Bin1Proj256` (`<= BIN1_MAX_NONCE`).
+    pub y_nonce: u16,
     pub y: Vec<i64>,
     pub sc: SumcheckProofDeg2Q64,
 }
@@ -1299,7 +1353,7 @@ impl KestrelProof {
         if let (Some(y1), Some(sc1)) = (&self.stage1_y, &self.stage1_sc) {
             b.stage1_kn_bytes = golomb_rice_i64_bytes(y1) + sc1.wire_bytes();
         }
-        for (idx, st_proof) in self.stages.iter().enumerate() {
+        for st_proof in &self.stages {
             b.stage_nodes_bytes += st_proof.u_z.wire_bytes();
             for u in &st_proof.aux_u_z {
                 b.stage_nodes_bytes += u.wire_bytes();
@@ -1309,10 +1363,7 @@ impl KestrelProof {
             } else {
                 st_proof.u_next.wire_bytes()
             };
-            if idx + 1 < self.stages.len() {
-                b.stage_kn_bytes += 2;
-            }
-            b.stage_kn_bytes += golomb_rice_i64_bytes(&st_proof.y_next);
+            b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st_proof.y_next);
             if !st_proof.y_w.is_empty() {
                 b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st_proof.y_w);
             }
@@ -1339,7 +1390,7 @@ impl KestrelProof {
                 if kn.next_hash.is_some() {
                     b.tail_nodes_bytes += 32;
                 }
-                b.tail_kn_bytes += golomb_rice_i64_bytes(&kn.y);
+                b.tail_kn_bytes += 2 + golomb_rice_i64_bytes(&kn.y);
                 b.tail_sc_bytes += kn.sc.wire_bytes();
             }
         }
