@@ -22,7 +22,8 @@ use kestrel_pcs::{
     open_i8 as pcs_open_i8, open_i32_b16 as pcs_open_i32_b16, verify as pcs_verify,
 };
 use peregrine::{
-    EpochProof, FALCON_N, FALCON_Q, FalconSignature, Peregrine, StreamingProof, StreamingTargets,
+    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PrehashMode, StreamingProof,
+    StreamingTargets,
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
@@ -651,15 +652,15 @@ fn bench_peregrine(
             }
             ntt12289.forward(&mut target_ntt);
 
-            let mut pks = vec![[0i64; FALCON_N]; n_sigs];
+            let mut pks_i16 = vec![[0i16; FALCON_N]; n_sigs];
             let bitmask = vec![true; n_sigs];
-            let mut sigs = Vec::with_capacity(n_sigs);
+            let mut sigs_i16 = Vec::with_capacity(n_sigs);
             for i in 0..n_sigs {
-                let mut s1 = [0i64; FALCON_N];
-                let mut s2 = [0i64; FALCON_N];
+                let mut s1 = [0i16; FALCON_N];
+                let mut s2 = [0i16; FALCON_N];
                 for j in 0..FALCON_N {
-                    s1[j] = ((prng.next_u64() % 201) as i64) - 100;
-                    s2[j] = ((prng.next_u64() % 201) as i64) - 100;
+                    s1[j] = ((prng.next_u64() % 201) as i16) - 100;
+                    s2[j] = ((prng.next_u64() % 201) as i16) - 100;
                 }
                 let mut s1_ntt = [0i32; FALCON_N];
                 let mut s2_ntt = [0i32; FALCON_N];
@@ -685,24 +686,15 @@ fn bench_peregrine(
                 }
                 ntt12289.inverse(&mut h_ntt);
                 for j in 0..FALCON_N {
-                    pks[i][j] = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
+                    let m = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
+                    pks_i16[i][j] = (if m > 6144 { m - FALCON_Q } else { m }) as i16;
                 }
-                sigs.push(Some(FalconSignature { s1, s2 }));
+                sigs_i16.push(Some(FalconSignatureI16 { s1, s2 }));
             }
-            let pks_i16: Vec<[i16; FALCON_N]> = pks
-                .iter()
-                .map(|pk| {
-                    std::array::from_fn(|j| {
-                        let m = pk[j].rem_euclid(FALCON_Q);
-                        (if m > 6144 { m - FALCON_Q } else { m }) as i16
-                    })
-                })
-                .collect();
             let target_i16: [i16; FALCON_N] = std::array::from_fn(|j| {
                 let m = target[j].rem_euclid(FALCON_Q);
                 (if m > 6144 { m - FALCON_Q } else { m }) as i16
             });
-            let targets_per_rec_i16 = vec![target_i16; n_sigs];
 
             for &tail in &modes {
                 let tag = match tail {
@@ -716,17 +708,17 @@ fn bench_peregrine(
                 let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
                 let (pq_s, cl_s) = agg.pcs_streaming.core_svp_bits();
 
-                // 1. Streaming-PK mode (Common target, Aerie common-salt parity)
+                // 1. Streaming-PK mode (Common target, pure FIPS-202 SHAKE256 default)
                 let t0 = Instant::now();
                 let (proof_s, sprof) = agg
-                    .aggregate_streaming_i16(
+                    .aggregate_streaming_i16_compact(
                         &pks_i16,
                         StreamingTargets::Common(&target_i16),
                         &bitmask,
-                        &sigs,
+                        &sigs_i16,
                         cfg,
                     )
-                    .expect("aggregate_streaming_i16 failed");
+                    .expect("aggregate_streaming_i16_compact failed");
                 let pr_s_ms = t0.elapsed().as_secs_f64() * 1e3;
                 if show_prof {
                     println!(
@@ -769,18 +761,19 @@ fn bench_peregrine(
                     vf_s_dec_ms,
                 );
 
-                // 2. Streaming-PK mode (PerRecord distinct targets, Aerie per-record parity)
+                // 2. Streaming-PK PerRecord + optional BLAKE3 parity route at N = 32,768
                 if n_sigs == 32768 {
+                    let targets_per_rec_i16 = vec![target_i16; n_sigs];
                     let t_p = Instant::now();
                     let (proof_p, _) = agg
-                        .aggregate_streaming_i16(
+                        .aggregate_streaming_i16_compact(
                             &pks_i16,
                             StreamingTargets::PerRecord(&targets_per_rec_i16),
                             &bitmask,
-                            &sigs,
+                            &sigs_i16,
                             cfg,
                         )
-                        .expect("aggregate_streaming_i16 per-record failed");
+                        .expect("aggregate_streaming_i16_compact per-record failed");
                     let pr_p_ms = t_p.elapsed().as_secs_f64() * 1e3;
                     let bytes_p = proof_p.to_bytes();
                     let t_dec_p = Instant::now();
@@ -808,24 +801,133 @@ fn bench_peregrine(
                         vf_p_ms,
                         vf_p_dec_ms,
                     );
+
+                    // BLAKE3 statement-prehash parity route (Common + PerRecord)
+                    let agg_b3 = Peregrine::setup_128bit_pq(&seed, n_sigs, tail)
+                        .with_prehash_mode(PrehashMode::Blake3);
+                    let t_bc = Instant::now();
+                    let (proof_bc, b3prof) = agg_b3
+                        .aggregate_streaming_i16_compact(
+                            &pks_i16,
+                            StreamingTargets::Common(&target_i16),
+                            &bitmask,
+                            &sigs_i16,
+                            cfg,
+                        )
+                        .expect("aggregate_streaming_i16_compact blake3 common failed");
+                    let pr_bc_ms = t_bc.elapsed().as_secs_f64() * 1e3;
+                    if show_prof {
+                        println!(
+                            "  [B3-C   prof] stmt={:.1}ms h_ntt={:.1}ms wit={:.1}ms cm={:.1}ms bin1={:.1}ms h_tilde={:.1}ms piop_sc={:.1}ms pcs_op={:.1}ms",
+                            b3prof.stmt_hash_ms,
+                            b3prof.h_ntt_ms,
+                            b3prof.witness_ms,
+                            b3prof.commit_ms,
+                            b3prof.bin1_ms,
+                            b3prof.h_tilde_ms,
+                            b3prof.piop_sc_ms,
+                            b3prof.pcs_open_ms,
+                        );
+                    }
+                    let bytes_bc = proof_bc.to_bytes();
+                    let t_dec_bc = Instant::now();
+                    let dec_bc =
+                        StreamingProof::from_bytes(&bytes_bc, n_sigs, &agg_b3.pcs_streaming)
+                            .expect("StreamingProof blake3 common decode failed");
+                    let t_v_bc = Instant::now();
+                    agg_b3
+                        .verify_streaming_i16(
+                            &pks_i16,
+                            StreamingTargets::Common(&target_i16),
+                            &bitmask,
+                            &dec_bc,
+                            cfg,
+                        )
+                        .expect("verify_streaming_i16 blake3 common failed");
+                    let vf_bc_ms = t_v_bc.elapsed().as_secs_f64() * 1e3;
+                    let vf_bc_dec_ms = t_dec_bc.elapsed().as_secs_f64() * 1e3;
+                    println!(
+                        "N={n_sigs:<5} Strm-CB3 {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms dec)",
+                        cl_s,
+                        pq_s,
+                        (bytes_bc.len() as f64) / 1024.0,
+                        su_ms,
+                        pr_bc_ms,
+                        (n_sigs as f64) / (pr_bc_ms * 1e-3),
+                        vf_bc_ms,
+                        vf_bc_dec_ms,
+                    );
+
+                    let t_bp = Instant::now();
+                    let (proof_bp, _) = agg_b3
+                        .aggregate_streaming_i16_compact(
+                            &pks_i16,
+                            StreamingTargets::PerRecord(&targets_per_rec_i16),
+                            &bitmask,
+                            &sigs_i16,
+                            cfg,
+                        )
+                        .expect("aggregate_streaming_i16_compact blake3 per-record failed");
+                    let pr_bp_ms = t_bp.elapsed().as_secs_f64() * 1e3;
+                    let bytes_bp = proof_bp.to_bytes();
+                    let t_dec_bp = Instant::now();
+                    let dec_bp =
+                        StreamingProof::from_bytes(&bytes_bp, n_sigs, &agg_b3.pcs_streaming)
+                            .expect("StreamingProof blake3 per-record decode failed");
+                    let t_v_bp = Instant::now();
+                    agg_b3
+                        .verify_streaming_i16(
+                            &pks_i16,
+                            StreamingTargets::PerRecord(&targets_per_rec_i16),
+                            &bitmask,
+                            &dec_bp,
+                            cfg,
+                        )
+                        .expect("verify_streaming_i16 blake3 per-record failed");
+                    let vf_bp_ms = t_v_bp.elapsed().as_secs_f64() * 1e3;
+                    let vf_bp_dec_ms = t_dec_bp.elapsed().as_secs_f64() * 1e3;
+                    println!(
+                        "N={n_sigs:<5} Strm-PB3 {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms dec)",
+                        cl_s,
+                        pq_s,
+                        (bytes_bp.len() as f64) / 1024.0,
+                        su_ms,
+                        pr_bp_ms,
+                        (n_sigs as f64) / (pr_bp_ms * 1e-3),
+                        vf_bp_ms,
+                        vf_bp_dec_ms,
+                    );
                 }
 
-                // 3. Epoch-registry mode (0 raw PKs on verifier)
-                let reg = agg.build_epoch_registry(&pks, cfg);
+                // 3. Epoch-registry mode (0 raw PKs on verifier, zero-copy H-split Split-Root!)
+                let reg = agg.build_epoch_registry_i16(&pks_i16, cfg);
                 let vk = Peregrine::epoch_verifier_key(&reg);
                 let (pq_e, cl_e) = agg.pcs_epoch.core_svp_bits();
                 let t1 = Instant::now();
-                let proof_e = agg
-                    .aggregate_epoch(&reg, &target, &bitmask, &sigs, cfg)
-                    .expect("aggregate_epoch failed");
+                let (proof_e, eprof) = agg
+                    .aggregate_epoch_i16(&reg, &target_i16, &bitmask, &sigs_i16, cfg)
+                    .expect("aggregate_epoch_i16 failed");
                 let pr_e_ms = t1.elapsed().as_secs_f64() * 1e3;
+                if show_prof {
+                    println!(
+                        "  [Epoch  prof] wit={:.1}ms cm={:.1}ms stmt={:.1}ms bin1={:.1}ms h_tilde={:.1}ms piop_sc={:.1}ms off={:.1}ms pcs_op={:.1}ms",
+                        eprof.witness_ms,
+                        eprof.commit_ms,
+                        eprof.stmt_hash_ms,
+                        eprof.bin1_ms,
+                        eprof.h_tilde_ms,
+                        eprof.piop_sc_ms,
+                        eprof.offload_ms,
+                        eprof.pcs_open_ms,
+                    );
+                }
                 let bytes_e = proof_e.to_bytes();
                 let t_dec_e = Instant::now();
                 let dec_e = EpochProof::from_bytes(&bytes_e, n_sigs, &agg.pcs_epoch)
                     .expect("EpochProof decode failed");
                 let t_v_e = Instant::now();
-                agg.verify_epoch(&vk, &target, &bitmask, &dec_e, cfg)
-                    .expect("verify_epoch failed");
+                agg.verify_epoch_i16(&vk, &target_i16, &bitmask, &dec_e, cfg)
+                    .expect("verify_epoch_i16 failed");
                 let vf_e_ms = t_v_e.elapsed().as_secs_f64() * 1e3;
                 let vf_e_dec_ms = t_dec_e.elapsed().as_secs_f64() * 1e3;
 

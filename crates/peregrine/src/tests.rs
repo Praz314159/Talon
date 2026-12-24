@@ -4,8 +4,9 @@ use kestrel_pcs::{KestrelProfile, TailMode};
 use talon_math::config::ProverConfig;
 
 use crate::{
-    EpochProof, FALCON_BETA_SQ, FALCON_N, FALCON_Q, FalconRecord, FalconSignature, Peregrine,
-    StreamingProof, StreamingTargets, lagrange_four_squares,
+    EpochProof, FALCON_BETA_SQ, FALCON_N, FALCON_Q, FalconRecord, FalconSignature,
+    FalconSignatureI16, Peregrine, PrehashMode, StreamingProof, StreamingTargets,
+    lagrange_four_squares,
 };
 
 #[test]
@@ -410,4 +411,180 @@ fn test_peregrine_security_audit_regressions() {
             "HIGH-5: verify_streaming_i16 must reject uncentered per-record target={bad_val}"
         );
     }
+}
+
+#[test]
+fn test_peregrine_compact_i16_blake3_and_partial_bitmask() {
+    let cfg = ProverConfig::auto();
+    let seed = [0x5Cu8; 32];
+    let n_sigs = 256;
+    let (pks, target, sigs) = make_valid_falcon_batch(n_sigs, 123);
+    let pks_i16: Vec<[i16; FALCON_N]> = pks
+        .iter()
+        .map(|pk| {
+            std::array::from_fn(|j| {
+                let m = pk[j].rem_euclid(FALCON_Q);
+                (if m > 6144 { m - FALCON_Q } else { m }) as i16
+            })
+        })
+        .collect();
+    let tc_i16: [i16; FALCON_N] = std::array::from_fn(|j| {
+        let m = target[j].rem_euclid(FALCON_Q);
+        (if m > 6144 { m - FALCON_Q } else { m }) as i16
+    });
+    let sigs_i16: Vec<Option<FalconSignatureI16>> = sigs
+        .iter()
+        .map(|s| {
+            s.as_ref().map(|sig| FalconSignatureI16 {
+                s1: std::array::from_fn(|j| sig.s1[j] as i16),
+                s2: std::array::from_fn(|j| sig.s2[j] as i16),
+            })
+        })
+        .collect();
+
+    // Partial bitmask (75% active) with None on inactive slots
+    let bitmask: Vec<bool> = (0..n_sigs).map(|i| i % 4 != 3).collect();
+    let mut partial_sigs_i16 = sigs_i16.clone();
+    for i in 0..n_sigs {
+        if !bitmask[i] {
+            partial_sigs_i16[i] = None;
+        }
+    }
+
+    let agg_shake = Peregrine::setup_128bit_pq(&seed, n_sigs, TailMode::Tucked);
+    let agg_b3 = Peregrine::setup_128bit_pq(&seed, n_sigs, TailMode::Tucked)
+        .with_prehash_mode(PrehashMode::Blake3);
+
+    // 1. Compact i16 Streaming (Common & PerRecord) under BOTH Shake256 and Blake3
+    let (p_shake, _) = agg_shake
+        .aggregate_streaming_i16_compact(
+            &pks_i16,
+            StreamingTargets::Common(&tc_i16),
+            &bitmask,
+            &partial_sigs_i16,
+            &cfg,
+        )
+        .expect("compact shake streaming failed");
+    let b_shake = p_shake.to_bytes();
+    let d_shake = StreamingProof::from_bytes(&b_shake, n_sigs, &agg_shake.pcs_streaming)
+        .expect("compact shake decode failed");
+    agg_shake
+        .verify_streaming_i16(
+            &pks_i16,
+            StreamingTargets::Common(&tc_i16),
+            &bitmask,
+            &d_shake,
+            &cfg,
+        )
+        .expect("compact shake verify failed");
+
+    let tcs_i16 = vec![tc_i16; n_sigs];
+    let (p_b3_c, _) = agg_b3
+        .aggregate_streaming_i16_compact(
+            &pks_i16,
+            StreamingTargets::Common(&tc_i16),
+            &bitmask,
+            &partial_sigs_i16,
+            &cfg,
+        )
+        .expect("compact blake3 common streaming failed");
+    let b_b3_c = p_b3_c.to_bytes();
+    let d_b3_c = StreamingProof::from_bytes(&b_b3_c, n_sigs, &agg_b3.pcs_streaming)
+        .expect("compact blake3 common decode failed");
+    agg_b3
+        .verify_streaming_i16(
+            &pks_i16,
+            StreamingTargets::Common(&tc_i16),
+            &bitmask,
+            &d_b3_c,
+            &cfg,
+        )
+        .expect("compact blake3 common verify failed");
+
+    let (p_b3_p, _) = agg_b3
+        .aggregate_streaming_i16_compact(
+            &pks_i16,
+            StreamingTargets::PerRecord(&tcs_i16),
+            &bitmask,
+            &partial_sigs_i16,
+            &cfg,
+        )
+        .expect("compact blake3 per_record streaming failed");
+    agg_b3
+        .verify_streaming_i16(
+            &pks_i16,
+            StreamingTargets::PerRecord(&tcs_i16),
+            &bitmask,
+            &p_b3_p,
+            &cfg,
+        )
+        .expect("compact blake3 per_record verify failed");
+
+    // Cross-mode rejection: Blake3 proof MUST NOT verify under Shake256 and vice versa!
+    assert!(
+        agg_shake
+            .verify_streaming_i16(
+                &pks_i16,
+                StreamingTargets::Common(&tc_i16),
+                &bitmask,
+                &d_b3_c,
+                &cfg
+            )
+            .is_err(),
+        "Blake3 proof must fail Shake256 verifier"
+    );
+    assert!(
+        agg_b3
+            .verify_streaming_i16(
+                &pks_i16,
+                StreamingTargets::Common(&tc_i16),
+                &bitmask,
+                &d_shake,
+                &cfg
+            )
+            .is_err(),
+        "Shake256 proof must fail Blake3 verifier"
+    );
+
+    // Tampered Blake3 input must fail
+    let mut bad_pks = pks_i16.clone();
+    bad_pks[0][0] = if bad_pks[0][0] == 6144 {
+        -6144
+    } else {
+        bad_pks[0][0] + 1
+    };
+    assert!(
+        agg_b3
+            .verify_streaming_i16(
+                &bad_pks,
+                StreamingTargets::Common(&tc_i16),
+                &bitmask,
+                &d_b3_c,
+                &cfg
+            )
+            .is_err(),
+        "tampered pk must fail Blake3 verifier"
+    );
+
+    // 2. Compact i16 Epoch mode with partial bitmask + wire roundtrip + tamper
+    let reg = agg_shake.build_epoch_registry_i16(&pks_i16, &cfg);
+    let vk = Peregrine::epoch_verifier_key(&reg);
+    let (p_ep, _) = agg_shake
+        .aggregate_epoch_i16(&reg, &tc_i16, &bitmask, &partial_sigs_i16, &cfg)
+        .expect("compact epoch aggregate failed");
+    let b_ep = p_ep.to_bytes();
+    let d_ep =
+        EpochProof::from_bytes(&b_ep, n_sigs, &agg_shake.pcs_epoch).expect("epoch decode failed");
+    agg_shake
+        .verify_epoch_i16(&vk, &tc_i16, &bitmask, &d_ep, &cfg)
+        .expect("compact epoch verify failed");
+
+    let mut bad_bm = bitmask.clone();
+    bad_bm[0] = !bad_bm[0];
+    assert!(
+        agg_shake
+            .verify_epoch_i16(&vk, &tc_i16, &bad_bm, &d_ep, &cfg)
+            .is_err(),
+        "tampered bitmask must fail epoch verifier"
+    );
 }

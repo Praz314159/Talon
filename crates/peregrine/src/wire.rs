@@ -12,7 +12,7 @@ use crate::{EpochProof, OffloadBatchProofQ64, StreamingProof};
 
 const MAGIC_EPOCH_V5: [u8; 4] = *b"PG5E";
 const MAGIC_STREAM_V5: [u8; 4] = *b"PG5S";
-const WIRE_VERSION: u8 = 1;
+const WIRE_VERSION: u8 = 2;
 
 fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
     w.write_u8(sc.rounds.len() as u8);

@@ -13,6 +13,21 @@ use crate::{FALCON_N, FALCON_Q};
 
 const HALF_GL: u64 = GOLDILOCKS_P / 2;
 
+/// Exact multiplicative inverse of `FALCON_Q = 12289` modulo `2^64` (for division-free exact
+/// quotient extraction: `k = (num as u64).wrapping_mul(INV_12289_U64) as i64`, verified via
+/// `(k as i128) * 12289 == num as i128` with ZERO hardware `idiv`s!).
+const INV_12289_U64: u64 = {
+    let q = FALCON_Q as u64;
+    let mut x = 1u64;
+    let mut i = 0;
+    while i < 6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(q.wrapping_mul(x)));
+        i += 1;
+    }
+    x
+};
+const _: () = assert!((FALCON_Q as u64).wrapping_mul(INV_12289_U64) == 1);
+
 /// Convert a canonical Goldilocks residue `v in [0, p_GL)` representing a small signed integer
 /// `|x| < p_GL / 2` back to exact signed `i64`.
 #[inline(always)]
@@ -35,7 +50,39 @@ pub fn negacyclic_reverse_q64(v: &[Q64Ext; FALCON_N]) -> [Q64Ext; FALCON_N] {
     out
 }
 
-/// Forward 512-pt Goldilocks NTT of a small signed integer polynomial `h` (e.g. `h_i in [-6144, 6144]`).
+/// Forward 512-pt Goldilocks NTT of a small signed integer polynomial `h`, pre-multiplied by
+/// `ntt.n_inv` in the frequency domain so EVERY downstream convolution (`compute_falcon_quotient_*`
+/// and all 4 inverse NTTs in `compute_h_tilde_from_hat`) skips the final `* n_inv` scaling loop!
+#[inline]
+pub fn forward_i64_gl512_scaled(ntt: &GlNttPlan, poly: &[i64; FALCON_N]) -> [u64; FALCON_N] {
+    let mut buf = [0u64; FALCON_N];
+    for j in 0..FALCON_N {
+        buf[j] = gl_from_i64(poly[j]);
+    }
+    ntt.forward_nc(&mut buf);
+    let n_inv = ntt.n_inv;
+    for v in &mut buf {
+        *v = gl_canon(gl_mul_nc(*v, n_inv));
+    }
+    buf
+}
+
+/// Compact `i16` variant of [`forward_i64_gl512_scaled`].
+#[inline]
+pub fn forward_i16_gl512_scaled(ntt: &GlNttPlan, poly: &[i16; FALCON_N]) -> [u64; FALCON_N] {
+    let mut buf = [0u64; FALCON_N];
+    for j in 0..FALCON_N {
+        buf[j] = gl_from_i64(poly[j] as i64);
+    }
+    ntt.forward_nc(&mut buf);
+    let n_inv = ntt.n_inv;
+    for v in &mut buf {
+        *v = gl_canon(gl_mul_nc(*v, n_inv));
+    }
+    buf
+}
+
+/// Forward 512-pt Goldilocks NTT of a small signed integer polynomial `h` (unscaled).
 #[inline]
 pub fn forward_i64_gl512(ntt: &GlNttPlan, poly: &[i64; FALCON_N]) -> [u64; FALCON_N] {
     let mut buf = [0u64; FALCON_N];
@@ -46,36 +93,85 @@ pub fn forward_i64_gl512(ntt: &GlNttPlan, poly: &[i64; FALCON_N]) -> [u64; FALCO
     buf
 }
 
-/// Compute exact integer Falcon quotient `k = (s1 + (h * s2 mod X^512+1) - target_c) / 12289`
-/// using precomputed `h_ntt_gl = NTT_GL512(h)`.
+/// Exact division-free `num / 12289` returning `None` if `num` is not exactly divisible by `12289`.
+#[inline(always)]
+fn exact_div_falcon_q(num: i64) -> Option<i64> {
+    let k = (num as u64).wrapping_mul(INV_12289_U64) as i64;
+    if (k as i128) * (FALCON_Q as i128) == (num as i128) {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+/// Compute exact Falcon quotient `k = (s1 + (h * s2 mod X^512+1) - target_c) / 12289` directly
+/// into compact `i16` using pre-scaled `h_ntt_scaled = n_inv * NTT_GL512(h)` (zero `idiv`s,
+/// zero `n_inv` pass on inverse NTT!).
 ///
-/// Returns `None` if any coefficient is not divisible by `12289` (invalid signature).
-pub fn compute_falcon_quotient_gl(
+/// Returns `false` if any coefficient is not divisible by `12289` or exceeds `i16` capacity.
+#[inline]
+pub fn compute_falcon_quotient_i16_gl(
     ntt: &GlNttPlan,
-    h_ntt_gl: &[u64; FALCON_N],
+    h_ntt_scaled: &[u64; FALCON_N],
+    s1: &[i16; FALCON_N],
+    s2: &[i16; FALCON_N],
+    target_c: &[i16; FALCON_N],
+    k_out: &mut [i16],
+) -> bool {
+    let mut s2_hat = [0u64; FALCON_N];
+    for j in 0..FALCON_N {
+        s2_hat[j] = gl_from_i64(s2[j] as i64);
+    }
+    ntt.forward_nc(&mut s2_hat);
+    for j in 0..FALCON_N {
+        s2_hat[j] = gl_mul_nc(h_ntt_scaled[j], s2_hat[j]);
+    }
+    ntt.inverse_unscaled(&mut s2_hat);
+    for j in 0..FALCON_N {
+        let prod = gl_to_centered_i64(s2_hat[j]);
+        let num = (s1[j] as i64) + prod - (target_c[j] as i64);
+        let Some(k) = exact_div_falcon_q(num) else {
+            return false;
+        };
+        if !(i16::MIN as i64..=i16::MAX as i64).contains(&k) {
+            return false;
+        }
+        k_out[j] = k as i16;
+    }
+    true
+}
+
+/// `i64`-input variant of [`compute_falcon_quotient_i16_gl`] (for legacy `i64` APIs).
+#[inline]
+pub fn compute_falcon_quotient_from_i64_gl(
+    ntt: &GlNttPlan,
+    h_ntt_scaled: &[u64; FALCON_N],
     s1: &[i64; FALCON_N],
     s2: &[i64; FALCON_N],
-    target_c: &[i64; FALCON_N],
-) -> Option<[i64; FALCON_N]> {
+    target_c: &[i16; FALCON_N],
+    k_out: &mut [i16],
+) -> bool {
     let mut s2_hat = [0u64; FALCON_N];
     for j in 0..FALCON_N {
         s2_hat[j] = gl_from_i64(s2[j]);
     }
     ntt.forward_nc(&mut s2_hat);
     for j in 0..FALCON_N {
-        s2_hat[j] = gl_mul_nc(h_ntt_gl[j], s2_hat[j]);
+        s2_hat[j] = gl_mul_nc(h_ntt_scaled[j], s2_hat[j]);
     }
-    ntt.inverse(&mut s2_hat);
-    let mut k_out = [0i64; FALCON_N];
+    ntt.inverse_unscaled(&mut s2_hat);
     for j in 0..FALCON_N {
-        let prod = gl_to_centered_i64(gl_canon(s2_hat[j]));
-        let num = s1[j] + prod - target_c[j];
-        if num % FALCON_Q != 0 {
-            return None;
+        let prod = gl_to_centered_i64(s2_hat[j]);
+        let num = s1[j] + prod - (target_c[j] as i64);
+        let Some(k) = exact_div_falcon_q(num) else {
+            return false;
+        };
+        if !(i16::MIN as i64..=i16::MAX as i64).contains(&k) {
+            return false;
         }
-        k_out[j] = num / FALCON_Q;
+        k_out[j] = k as i16;
     }
-    Some(k_out)
+    true
 }
 
 /// Precompute the 4 Goldilocks NTTs of the 32-bit limbs of `negacyclic_reverse(eq_coef)`.
@@ -100,11 +196,11 @@ pub fn precompute_eq_coef_limbs_hat(
     hats
 }
 
-/// Compute `h_tilde_i = rev(rev(eq_coef) * h_i) in Q64Ext^512` from `h_ntt_gl` and `eq_hat`
-/// (takes 4 512-pt Goldilocks inverse NTTs).
+/// Compute `h_tilde_i = rev(rev(eq_coef) * h_i) in Q64Ext^512` from pre-scaled
+/// `h_ntt_scaled = n_inv * NTT_GL512(h_i)` and `eq_hat` (4 unscaled 512-pt inverse NTTs!).
 pub fn compute_h_tilde_from_hat(
     ntt: &GlNttPlan,
-    h_ntt_gl: &[u64; FALCON_N],
+    h_ntt_scaled: &[u64; FALCON_N],
     eq_hat: &[[u64; FALCON_N]; 4],
     out: &mut [Q64Ext; FALCON_N],
 ) {
@@ -114,27 +210,34 @@ pub fn compute_h_tilde_from_hat(
     let mut b3 = [0u64; FALCON_N];
     if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
         avx.gl_mul4_slice(
-            h_ntt_gl, &eq_hat[0], &eq_hat[1], &eq_hat[2], &eq_hat[3], &mut b0, &mut b1, &mut b2,
+            h_ntt_scaled,
+            &eq_hat[0],
+            &eq_hat[1],
+            &eq_hat[2],
+            &eq_hat[3],
+            &mut b0,
+            &mut b1,
+            &mut b2,
             &mut b3,
         );
     } else {
         for k in 0..FALCON_N {
-            let hk = h_ntt_gl[k];
+            let hk = h_ntt_scaled[k];
             b0[k] = gl_mul_nc(hk, eq_hat[0][k]);
             b1[k] = gl_mul_nc(hk, eq_hat[1][k]);
             b2[k] = gl_mul_nc(hk, eq_hat[2][k]);
             b3[k] = gl_mul_nc(hk, eq_hat[3][k]);
         }
     }
-    ntt.inverse(&mut b0);
-    ntt.inverse(&mut b1);
-    ntt.inverse(&mut b2);
-    ntt.inverse(&mut b3);
+    ntt.inverse_unscaled(&mut b0);
+    ntt.inverse_unscaled(&mut b1);
+    ntt.inverse_unscaled(&mut b2);
+    ntt.inverse_unscaled(&mut b3);
 
     #[inline(always)]
     fn recombine_2x32_to_q64(lo_gl: u64, hi_gl: u64) -> u64 {
-        let lo = gl_to_centered_i64(gl_canon(lo_gl));
-        let hi = gl_to_centered_i64(gl_canon(hi_gl));
+        let lo = gl_to_centered_i64(lo_gl);
+        let hi = gl_to_centered_i64(hi_gl);
         let lo_q = q_from_i64(lo);
         let hi_q = q_from_i64(hi);
         // Since 2^64 == 59 (mod Q64_P), `hi_q * 2^32 == ((hi_q & 0xFFFF_FFFF) << 32) + 59 * (hi_q >> 32)`.
@@ -314,10 +417,31 @@ mod tests {
         }
         let lhs = lhs.finalize();
 
-        let h_hat = forward_i64_gl512(&ntt, &h);
+        let h_hat = forward_i64_gl512_scaled(&ntt, &h);
         let eq_hat = precompute_eq_coef_limbs_hat(&ntt, &eq_c);
         let mut h_tilde = [Q64Ext::ZERO; FALCON_N];
         compute_h_tilde_from_hat(&ntt, &h_hat, &eq_hat, &mut h_tilde);
+
+        // Also test exact zero-idiv Falcon quotient directly into compact i16!
+        let mut s1 = [0i16; FALCON_N];
+        let mut s2_16 = [0i16; FALCON_N];
+        let mut tc_16 = [0i16; FALCON_N];
+        for j in 0..FALCON_N {
+            s1[j] = ((prng.next_u64() % 401) as i16) - 200;
+            s2_16[j] = s2[j] as i16;
+            let r = (s1[j] as i64 + prod[j]).rem_euclid(FALCON_Q);
+            tc_16[j] = (if r > 6144 { r - FALCON_Q } else { r }) as i16;
+        }
+        let mut k16 = [0i16; FALCON_N];
+        assert!(compute_falcon_quotient_i16_gl(
+            &ntt, &h_hat, &s1, &s2_16, &tc_16, &mut k16,
+        ));
+        for j in 0..FALCON_N {
+            assert_eq!(
+                (k16[j] as i64) * FALCON_Q,
+                (s1[j] as i64) + prod[j] - (tc_16[j] as i64)
+            );
+        }
 
         let mut rhs = Q64ExtAcc::ZERO;
         for a in 0..FALCON_N {
