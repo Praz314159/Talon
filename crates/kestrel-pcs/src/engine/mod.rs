@@ -491,6 +491,30 @@ mod tests {
             expected_i32.mul(c_i32)
         );
 
+        let mut f_i32_edge = f_i32.clone();
+        f_i32_edge[0] = i32::MIN;
+        f_i32_edge[1] = i32::MAX;
+        f_i32_edge[2] = -32768;
+        f_i32_edge[3] = 32768;
+        let w_i32_b16 = crate::gadget::decompose_i32_poly_b16(&f_i32_edge);
+        for i in 0..len {
+            let d0 = w_i32_b16[i];
+            let d1 = w_i32_b16[len + i];
+            assert!((-32768..=32767).contains(&d0) && (-32768..=32768).contains(&d1));
+            assert_eq!(d0 + (d1 << 16), f_i32_edge[i] as i64);
+        }
+        let mut expected_edge = Q64Ext::ZERO;
+        for i in 0..len {
+            expected_edge = expected_edge.add(eq_poly[i].scale_i64(f_i32_edge[i] as i64));
+        }
+        let (r_gad_b16, c_b16) = crate::gadget::gadget_b16_point_i32();
+        let mut r_full_b16 = r_poly.clone();
+        r_full_b16.push(r_gad_b16);
+        assert_eq!(
+            eval_mle_i64_q64_lsb(&w_i32_b16, &r_full_b16),
+            expected_edge.mul(c_b16)
+        );
+
         let f_base: Vec<u64> = (0..len).map(|_| q_canon(prng.next_u64())).collect();
         let w_base = decompose_q64_poly_b8(&f_base);
         let mut expected_base = Q64Ext::ZERO;
@@ -795,7 +819,7 @@ mod tests {
             let mut tail_nodes = None;
             let (u_next, u_next_hash, y_next, kn_opt) = if tail_mode == TailMode::Tucked {
                 let ul_p = params.ultra_tail.as_ref().unwrap();
-                ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+                ul_pre = Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
                 (Q64SisNode::zero(0), None, Vec::new(), None)
             } else {
                 let k0 = params.tail.arities[0];

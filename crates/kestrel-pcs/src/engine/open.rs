@@ -271,7 +271,8 @@ fn open_inner_impl(
                 } else if let Some(ct32_p) = &params.compact32_tail {
                     stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
                 } else if let Some(ul_p) = &params.ultra_tail {
-                    stage0_ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+                    stage0_ul_pre =
+                        Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
                 }
                 (
                     Q64SisNode::zero(0),
@@ -541,7 +542,7 @@ pub(crate) fn open_remaining_stages_and_tail(
                 } else if let Some(ct32_p) = &params.compact32_tail {
                     ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
                 } else if let Some(ul_p) = &params.ultra_tail {
-                    ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+                    ul_pre = Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
                 }
                 (
                     Q64SisNode::zero(0),
@@ -752,7 +753,14 @@ pub(crate) fn open_remaining_stages_and_tail(
     if let Some(ul_p) = &params.ultra_tail {
         let (pre, bin1_0) = ul_pre.expect("ultra_tail precommit missing");
         let _ = cur_claim;
-        let ul_proof = prove_ultra_tail(ul_p, pre, &bin1_0, &cur_w, &cur_r, &mut tr);
+        let ul_proof = prove_ultra_tail(
+            ul_p,
+            pre,
+            &bin1_0,
+            &cur_w[..ul_p.n_scalars],
+            &cur_r,
+            &mut tr,
+        );
         return KestrelProof {
             stage1_y,
             stage1_sc,

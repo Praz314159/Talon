@@ -33,9 +33,10 @@ pub use wire::{UltraPreCommit, UltraTailProof, UltraWireBreakdown};
 
 use talon_math::ring::r64_q36::R64_SLOT_DEG;
 
-/// Balanced base-41 digits (`[-20, 20]`, `41^6 = 4_750_104_241 > Q32_P`).
-pub(crate) const ULTRA_BASE_T: i64 = 41;
-pub(crate) const ULTRA_ELL_T: usize = 6;
+/// Candidate per-stage balanced decomposition bases `(ell_t, base_t)` covering `[-Q32_P/2, Q32_P/2]`
+/// exactly (`base_t^ell_t > Q32_P`): `(4, 257)`, `(5, 85)`, `(6, 41)`.
+pub(crate) const ULTRA_MAX_ELL_T: usize = 6;
+pub(crate) const ULTRA_BASE_CHOICES: [(usize, i64); 3] = [(4, 257), (5, 85), (6, 41)];
 /// Number of independent base-field lifts for 128-bit soundness (`4 * 32 = 128` bits).
 pub(crate) const ULTRA_LIFTS: usize = 4;
 /// Number of non-constant base-field coefficients per $\K_0$ constant-term lift (`deg(K_0) - 1 = 7`).
@@ -111,12 +112,13 @@ mod tests {
         assert_eq!(bytes.len(), bd.total_bytes);
 
         eprintln!(
-            "Ultra tail proof (524K sc): {:.2} KiB (u_init={:.1}K, y0={:.2}K, limb={:.2}K, st_u={:.1}K, st_y={:.2}K, st_l={:.1}K, st_sc={:.1}K, lf_u={:.1}K, lf_z={:.1}K, lf={:.1}K) | op={:.1}ms",
+            "Ultra tail proof (524K sc): {:.2} KiB (u_init={:.1}K, y0={:.2}K, limb={:.2}K, st_u={:.1}K, st_z={:.1}K, st_y={:.2}K, st_l={:.1}K, st_sc={:.1}K, lf_u={:.1}K, lf_z={:.1}K, lf={:.1}K) | op={:.1}ms",
             bytes.len() as f64 / 1024.0,
             bd.u_init_bytes as f64 / 1024.0,
             bd.y0_bytes as f64 / 1024.0,
             bd.limb_bridge_bytes as f64 / 1024.0,
             bd.stage_nodes_bytes as f64 / 1024.0,
+            bd.stage_zs_bytes as f64 / 1024.0,
             bd.stage_kn_bytes as f64 / 1024.0,
             bd.stage_lifts_bytes as f64 / 1024.0,
             bd.stage_sc_bytes as f64 / 1024.0,

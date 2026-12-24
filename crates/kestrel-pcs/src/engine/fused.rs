@@ -438,7 +438,8 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             } else if let Some(ct32_p) = &cont_params.compact32_tail {
                 stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
             } else if let Some(ul_p) = &cont_params.ultra_tail {
-                stage0_ul_pre = Some(precommit_ultra_tail(ul_p, &w_next, &mut tr));
+                stage0_ul_pre =
+                    Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
             }
             (
                 Q64SisNode::zero(0),

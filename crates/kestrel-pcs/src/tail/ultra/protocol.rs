@@ -160,26 +160,24 @@ pub fn prove_ultra_tail(
         add_limb_chunk(0, &mut v4_0);
     }
 
-    let (limb_lifts_hi, _) = compute_4base_lifts_from_v4(ntt, &v4_0, w0, params.in_polys_r64);
-    absorb_lifts_hi(b"u32_pl0", &limb_lifts_hi, tr);
-    let betas0_v = challenge_q32_ext8_vec(tr, b"u32_bet0", ULTRA_LIFTS);
-    let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
-
     let st0 = &params.stages[0];
-    let w0_grid = witness_to_grid_k0(
+    let (w0_grid, limb_lifts_hi, v0_slots) = compute_w_grid_and_4base_lifts(
         ntt,
+        &v4_0,
         w0,
         params.in_polys_r64,
         st0.n_i,
         st0.in_n_stride,
         st0.in_r_stride,
     );
+    absorb_lifts_hi(b"u32_pl0", &limb_lifts_hi, tr);
+    let betas0_v = challenge_q32_ext8_vec(tr, b"u32_bet0", ULTRA_LIFTS);
+    let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
+
     let mut l0_grid = vec![Q32Ext8::ZERO; st0.in_r_stride * st0.in_n_stride * R64_SLOTS];
-    add_4base_lifts_into_grid_k0(
-        ntt,
-        &v4_0,
+    add_cached_v_slots_into_grid_k0(
+        &v0_slots,
         &betas0,
-        params.in_polys_r64,
         st0.n_i,
         st0.in_n_stride,
         &mut l0_grid,
@@ -273,7 +271,15 @@ pub fn prove_ultra_tail(
                 }
             }
         }
-        let (lifts_hi, _) = compute_4base_lifts_from_v4(ntt, &v4_comb, &s_next, st.active_next);
+        let (w_grid, lifts_hi, v_slots_comb) = compute_w_grid_and_4base_lifts(
+            ntt,
+            &v4_comb,
+            &s_next,
+            st.active_next,
+            st.next_n,
+            st.next_n_stride,
+            st.next_r_stride,
+        );
         absorb_lifts_hi(b"u32_pln", &lifts_hi, tr);
 
         let betas_v = challenge_q32_ext8_vec(tr, b"u32_betn", ULTRA_LIFTS);
@@ -283,14 +289,6 @@ pub fn prove_ultra_tail(
         let alpha_z = challenge_k0_polys(tr, b"u32_az", 1)[0];
         let gamma = challenge_q32_ext8(tr, b"u32_gam");
 
-        let w_grid = witness_to_grid_k0(
-            ntt,
-            &s_next,
-            st.active_next,
-            st.next_n,
-            st.next_n_stride,
-            st.next_r_stride,
-        );
         let l_grid = build_ultra_bridge_linear_grid(
             ntt,
             st,
@@ -299,7 +297,7 @@ pub fn prove_ultra_tail(
             &alpha_b,
             &alpha_a,
             &alpha_z,
-            &v4_comb,
+            &v_slots_comb,
             &betas_next,
             gamma,
         );

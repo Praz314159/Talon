@@ -1,8 +1,9 @@
 //! `UltraTailParams`, `UltraStageParams`, and strict Module-SIS Core-SVP sizing.
 
 use super::tree::*;
-use super::{ULTRA_BASE_T, ULTRA_ELL_T, ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
-use std::sync::Arc;
+use super::{ULTRA_BASE_CHOICES, ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use talon_math::projections::bin1::{BIN1_EXTRACTION_FACTOR, BIN1_OUT};
 use talon_math::ring::r64_q32::{PartialNtt64Q32, Q32_BITS, Q32_P};
@@ -70,6 +71,9 @@ pub struct UltraStageParams {
     pub in_r_stride: usize,
     pub k1: usize,
     pub k2: usize,
+    /// Per-stage balanced decomposition digit count `ell_t in {4, 5, 6}` and base `base_t in {257, 85, 41}`.
+    pub ell_t: usize,
+    pub base_t: i64,
     /// 2-digit witness decomposition base `b_w` (`w_folded = d0 + b_w * d1`).
     pub b_w: i64,
     pub t_off: usize,
@@ -108,13 +112,15 @@ pub struct UltraTailParams {
     pub leaf_a: Q32TruncatedTreeAjtai,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PlanStage {
     in_polys: usize,
     r_i: usize,
     n_i: usize,
     k1: usize,
     k2: usize,
+    ell_t: usize,
+    base_t: i64,
     b_w: i64,
     active_next: usize,
     rms_in: f64,
@@ -122,121 +128,170 @@ pub(crate) struct PlanStage {
     beta_next: u128,
 }
 
-impl UltraTailParams {
-    pub fn setup(
-        seed: &[u8; 32],
-        n_scalars: usize,
-        profile: KestrelProfile,
-        init_rms: f64,
-    ) -> Self {
-        assert!(n_scalars.is_power_of_two() && n_scalars >= 4096);
-        let ntt = Arc::new(PartialNtt64Q32::new());
-        let in_polys_r64 = n_scalars / R64_D;
+impl PlanStage {
+    const EMPTY: Self = Self {
+        in_polys: 0,
+        r_i: 0,
+        n_i: 0,
+        k1: 0,
+        k2: 0,
+        ell_t: 0,
+        base_t: 0,
+        b_w: 0,
+        active_next: 0,
+        rms_in: 0.0,
+        beta_w: 0,
+        beta_next: 0,
+    };
+}
 
-        let (min_cl, min_pq) = match profile {
-            KestrelProfile::Profile128 => (128.0, 116.0),
-            KestrelProfile::Profile160 => (141.0, 128.0),
-            KestrelProfile::Profile192 => (160.0, 145.0),
-        };
+type CachedUltraPlan = (Vec<PlanStage>, usize, usize, usize, u128);
 
-        let beta_0 = ((n_scalars as f64).sqrt() * init_rms * 1.15).ceil() as u128;
-        let (limb_bits, limbs_per_coord, max_limb_dig) = if n_scalars > 262_144 {
-            (4u32, 16usize, 8.0f64)
-        } else {
-            (5u32, 13usize, 16.0f64)
-        };
-        let max_limb_dot =
-            (max_limb_dig * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
-        assert!(
-            ((max_limb_dot as f64) * BIN1_EXTRACTION_FACTOR) < (Q32_P as f64) / 2.0,
-            "ultra limb bridge would wrap mod Q32_P!"
-        );
+/// Pure seed-independent 3D Pareto-frontier DP schedule solver, memoized by
+/// `(in_polys_r64, profile.kappa(), init_rms.to_bits())`.
+fn solve_ultra_plan(
+    in_polys_r64: usize,
+    profile: KestrelProfile,
+    init_rms: f64,
+) -> CachedUltraPlan {
+    static PLAN_CACHE: OnceLock<Mutex<HashMap<(usize, usize, u64), CachedUltraPlan>>> =
+        OnceLock::new();
+    let key = (in_polys_r64, profile.kappa(), init_rms.to_bits());
+    let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
 
-        let rms_dig = ((ULTRA_BASE_T as f64) / 2.0) / 3.0f64.sqrt();
-        let op = CHALLENGE64_OP_BOUND_F64;
-        let l2sq = Challenge64::L2_SQ as f64;
-        let slack = BIN1_EXTRACTION_FACTOR;
+    let (min_cl, min_pq) = match profile {
+        KestrelProfile::Profile128 => (128.0, 116.0),
+        KestrelProfile::Profile160 => (141.0, 128.0),
+        KestrelProfile::Profile192 => (160.0, 145.0),
+    };
+    let op = CHALLENGE64_OP_BOUND_F64;
+    let l2sq = Challenge64::L2_SQ as f64;
+    let slack = BIN1_EXTRACTION_FACTOR;
 
-        let log2_delta_prev = log2_delta_threshold(min_cl, min_pq);
-        type BestUltraPlan = (f64, Vec<PlanStage>, usize, usize, usize, f64);
-        let mut best: Option<BestUltraPlan> = None;
-        let min_st = if in_polys_r64 <= 256 { 1usize } else { 2usize };
+    let log2_delta_prev = log2_delta_threshold(min_cl, min_pq);
+    type BestUltraPlan = (f64, Vec<PlanStage>, usize, usize, usize, f64);
+    let mut best: Option<BestUltraPlan> = None;
+    let min_st = if in_polys_r64 <= 256 { 1usize } else { 2usize };
+    const MAX_ST: usize = 5;
+    // Strictly admissible wire-byte lower bounds per remaining internal stage & leaf:
+    // stage: u_b>=768 + z_b>=768 + y_b>=365 + p_b=112 + sc_b>=320 = 2333; leaf: 32 + 768 + 288 = 1088.
+    const MIN_STAGE_B: f64 = 2300.0;
+    const MIN_LEAF_B: f64 = 1080.0;
 
-        for max_st in min_st..=4usize {
-            #[allow(clippy::too_many_arguments)]
-            fn search(
-                act: usize,
-                rms: f64,
-                st: usize,
-                max_st: usize,
-                acc_b: f64,
-                plan: &mut Vec<PlanStage>,
-                log2_delta_prev: f64,
-                rms_dig: f64,
-                op: f64,
-                l2sq: f64,
-                slack: f64,
-                best: &mut Option<BestUltraPlan>,
-            ) {
-                if let Some((b_tot, ..)) = best
-                    && acc_b >= *b_tot
-                {
-                    return;
+    #[derive(Clone, Copy)]
+    struct FrontierState {
+        act: usize,
+        rms: f64,
+        acc_b: f64,
+        len: usize,
+        plan: [PlanStage; MAX_ST],
+    }
+
+    let init_b = 2.0
+        + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * init_rms)
+        + 150.0
+        + (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64
+        + (((in_polys_r64.next_power_of_two().trailing_zeros() as usize) + 4) * 2 + 2) as f64
+            * 32.0;
+
+    let mut cur = vec![FrontierState {
+        act: in_polys_r64,
+        rms: init_rms,
+        acc_b: init_b,
+        len: 0,
+        plan: [PlanStage::EMPTY; MAX_ST],
+    }];
+    let mut next_raw: Vec<FrontierState> = Vec::with_capacity(2048);
+
+    for st in 0..=MAX_ST {
+        // 1. Evaluate leaf closure for all states in the current layer when `st >= min_st`.
+        if st >= min_st {
+            for s in &cur {
+                if best.as_ref().is_some_and(|b| s.acc_b + MIN_LEAF_B >= b.0) {
+                    continue;
                 }
-                if st == max_st {
-                    for ar in 2..=8usize {
-                        let lp = act.div_ceil(ar);
-                        let rms_lf = rms * (1.0 + ((ar - 1) as f64) * l2sq).sqrt();
-                        let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * 1.15;
-                        let ext_lf = 8.0 * op * beta_lf;
-                        let Some(k_lf) = min_kappa_q32_fast(ext_lf.log2(), log2_delta_prev) else {
-                            continue;
-                        };
-                        let lf_u = ((ar - 1) * k_lf * 256) as f64;
-                        let lf_z = ((ar - 1) * 256 + 32) as f64;
-                        let lf_v = est_gr_bytes(lp * R64_D, rms_lf);
-                        let tot = acc_b + lf_u + lf_z + lf_v;
-                        if best.as_ref().is_none_or(|b| tot < b.0) {
-                            *best = Some((tot, plan.clone(), ar, lp, k_lf, beta_lf));
-                        }
-                    }
-                    return;
-                }
-
-                let mut cands = Vec::new();
-                let min_n_i = if act <= 256 { 8usize } else { 16usize };
-                for r_i in 3..=20usize {
-                    let n_i = act.div_ceil(r_i);
-                    if n_i < min_n_i {
-                        continue;
-                    }
-                    let rms_z = rms * (1.0 + ((r_i - 1) as f64) * l2sq).sqrt();
-                    let beta_w_f = ((n_i * R64_D) as f64).sqrt() * rms_z * 1.15;
-                    if beta_w_f * slack >= (Q32_P as f64) / 512.0 {
-                        continue;
-                    }
-                    let ext_a = 8.0 * op * slack * beta_w_f;
-                    let Some(k1) = min_kappa_q32_fast(ext_a.log2(), log2_delta_prev) else {
+                for ar in 2..=10usize {
+                    let lp = s.act.div_ceil(ar);
+                    let c_lf = if lp * R64_D >= 4096 { 1.12 } else { 1.18 };
+                    let rms_lf = s.rms * (1.0 + ((ar - 1) as f64) * l2sq).sqrt();
+                    let beta_lf = ((lp * R64_D) as f64).sqrt() * rms_lf * c_lf;
+                    let ext_lf = 8.0 * op * beta_lf;
+                    let Some(k_lf) = min_kappa_q32_fast(ext_lf.log2(), log2_delta_prev) else {
                         continue;
                     };
-                    let b_w = ULTRA_BASE_T.max((rms_z * 10.0).sqrt().ceil() as i64);
-                    let rms_w = ((b_w as f64) / 2.0) / 3.0f64.sqrt();
-                    let t_p = r_i * k1 * ULTRA_ELL_T;
+                    let lf_u = ((ar - 1) * k_lf * 256) as f64;
+                    let lf_z = ((ar - 1) * 256 + 32) as f64;
+                    let lf_v = est_gr_bytes(lp * R64_D, rms_lf);
+                    // Include the final-stage 32-byte leaf commitment hash overhead.
+                    let tot = s.acc_b + 32.0 + lf_u + lf_z + lf_v;
+                    if best.as_ref().is_none_or(|b| tot < b.0) {
+                        *best.get_or_insert_with(|| (f64::INFINITY, Vec::new(), 0, 0, 0, 0.0)) =
+                            (tot, s.plan[..s.len].to_vec(), ar, lp, k_lf, beta_lf);
+                    }
+                }
+            }
+        }
+        if st == MAX_ST {
+            break;
+        }
+
+        // 2. Expand all surviving states across `(r_i in 3..=22, base in ULTRA_BASE_CHOICES)`.
+        next_raw.clear();
+        for s in &cur {
+            if best
+                .as_ref()
+                .is_some_and(|b| s.acc_b + MIN_STAGE_B + MIN_LEAF_B >= b.0)
+            {
+                continue;
+            }
+            let act = s.act;
+            let rms = s.rms;
+            let min_n_i = if act <= 256 { 8usize } else { 16usize };
+            for r_i in 3..=22usize {
+                let n_i = act.div_ceil(r_i);
+                if n_i < min_n_i {
+                    continue;
+                }
+                let c_w = if n_i * R64_D >= 4096 { 1.12 } else { 1.18 };
+                let rms_z = rms * (1.0 + ((r_i - 1) as f64) * l2sq).sqrt();
+                let beta_w_f = ((n_i * R64_D) as f64).sqrt() * rms_z * c_w;
+                if beta_w_f * slack >= (Q32_P as f64) / 512.0 {
+                    continue;
+                }
+                let ext_a = 8.0 * op * slack * beta_w_f;
+                let Some(k1) = min_kappa_q32_fast(ext_a.log2(), log2_delta_prev) else {
+                    continue;
+                };
+                // MSE-optimal 2-digit split balancing d0 (rms bw/sqrt(12)) and d1 (rms rms_z/bw).
+                let b_w = ((rms_z * 12.0f64.sqrt()).sqrt().round() as i64).max(4);
+                let bw_f = b_w as f64;
+                let rms_w = (((bw_f * bw_f) / 12.0 + (rms_z / bw_f).powi(2)) / 2.0).sqrt();
+                let gw_op = (1.0 + bw_f * bw_f).sqrt();
+                let z_b = (r_i * 256) as f64;
+                let y_w_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_z);
+                let p_b = (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64;
+
+                for &(ell_t, base_t) in &ULTRA_BASE_CHOICES {
+                    let rms_dig = ((base_t as f64) / 2.0) / 3.0f64.sqrt();
+                    let t_p = r_i * k1 * ell_t;
                     let w_p = n_i * 2;
                     let nxt = t_p + w_p;
-                    if nxt >= (act * 90) / 100 && act > 256 {
+                    if nxt >= (act * 92) / 100 && act > 256 {
                         continue;
                     }
+                    let c_nxt = if nxt * R64_D >= 4096 { 1.12 } else { 1.18 };
                     let rms_nxt = (((w_p as f64) * rms_w * rms_w
                         + (t_p as f64) * rms_dig * rms_dig)
                         / (nxt as f64))
                         .sqrt();
-                    let beta_nxt_f = ((nxt * R64_D) as f64).sqrt() * rms_nxt * 1.15;
+                    let beta_nxt_f = ((nxt * R64_D) as f64).sqrt() * rms_nxt * c_nxt;
                     if beta_nxt_f * slack >= (Q32_P as f64) / 512.0 {
                         continue;
                     }
                     // Unconditional Lemma 4.4 no-wrap check: ||G_w||_op * slack * beta_next < Q32_P / 2
-                    let gw_op = (1.0 + (b_w as f64) * (b_w as f64)).sqrt();
                     if gw_op * slack * beta_nxt_f >= (Q32_P as f64) / 2.0 {
                         continue;
                     }
@@ -246,109 +301,118 @@ impl UltraTailParams {
                     else {
                         continue;
                     };
-                    let is_last = st + 1 == max_st;
-                    // Every stage pays its own `k2 * 256` commitment (`u_init` for st=0, `u_next` for st>0),
-                    // plus 32B flat leaf hash on the final stage.
-                    let u_b = (k2 * 256) as f64 + if is_last { 32.0 } else { 0.0 };
-                    // Clear pre-challenge `Z_0..Z_{r_i-1}` (256B each; eliminates z_hat from S_next!).
-                    let z_b = (r_i * 256) as f64;
-                    let y_b = 2.0
-                        + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_nxt)
-                        + 2.0
-                        + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_z);
-                    let p_b = (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64;
+                    let u_b = (k2 * 256) as f64;
+                    let y_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_nxt) + y_w_b;
                     let mu_sc = (nxt.next_power_of_two().trailing_zeros() as usize) + 3 + 1;
                     let sc_b = ((mu_sc * 2 + 2) * 32) as f64;
-                    let rd_b = u_b + z_b + y_b + p_b + sc_b;
-                    let score = (nxt as f64) * 10.0 + rd_b / 40.0;
-                    cands.push((
-                        score,
-                        nxt,
-                        rms_nxt,
-                        rd_b,
-                        r_i,
-                        n_i,
-                        k1,
-                        k2,
-                        b_w,
-                        beta_w_f.ceil() as u128,
-                        beta_nxt_f.ceil() as u128,
-                    ));
-                }
-                cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for &(
-                    _,
-                    nxt,
-                    rms_nxt,
-                    rd_b,
-                    r_i,
-                    n_i,
-                    k1,
-                    k2,
-                    b_w,
-                    beta_w,
-                    beta_next,
-                ) in cands.iter().take(8)
-                {
-                    plan.push(PlanStage {
+                    let new_acc = s.acc_b + u_b + z_b + y_b + p_b + sc_b;
+                    if best.as_ref().is_some_and(|b| new_acc + MIN_LEAF_B >= b.0) {
+                        continue;
+                    }
+                    let mut plan = s.plan;
+                    plan[s.len] = PlanStage {
                         in_polys: act,
                         r_i,
                         n_i,
                         k1,
                         k2,
+                        ell_t,
+                        base_t,
                         b_w,
                         active_next: nxt,
                         rms_in: rms,
-                        beta_w,
-                        beta_next,
-                    });
-                    search(
-                        nxt,
-                        rms_nxt,
-                        st + 1,
-                        max_st,
-                        acc_b + rd_b,
+                        beta_w: beta_w_f.ceil() as u128,
+                        beta_next: beta_nxt_f.ceil() as u128,
+                    };
+                    next_raw.push(FrontierState {
+                        act: nxt,
+                        rms: rms_nxt,
+                        acc_b: new_acc,
+                        len: s.len + 1,
                         plan,
-                        log2_delta_prev,
-                        rms_dig,
-                        op,
-                        l2sq,
-                        slack,
-                        best,
-                    );
-                    plan.pop();
+                    });
                 }
             }
-
-            let init_b = 2.0
-                + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * init_rms)
-                + 150.0
-                + (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64
-                + (((in_polys_r64.trailing_zeros() as usize) + 4) * 2 + 2) as f64 * 32.0;
-            let mut plan = Vec::new();
-            search(
-                in_polys_r64,
-                init_rms,
-                0,
-                max_st,
-                init_b,
-                &mut plan,
-                log2_delta_prev,
-                rms_dig,
-                op,
-                l2sq,
-                slack,
-                &mut best,
-            );
         }
 
-        let (_, plan_stages, leaf_arity, leaf_polys, leaf_kappa, leaf_beta_f) =
-            best.expect("UltraTailParams schedule search failed");
-        let leaf_beta = leaf_beta_f.ceil() as u128;
+        // 3. 3D Pareto-frontier memoization in `(acc_b, act, rms)`: sorting by `acc_b`
+        // ascending guarantees every previously kept state `p` already satisfies
+        // `p.acc_b <= state.acc_b`, so `p.act <= state.act * 1.01 && p.rms <= state.rms * 1.01`
+        // dominates `state` up to sub-percent granularity across all future stages.
+        next_raw.sort_unstable_by(|a, b| {
+            a.acc_b
+                .total_cmp(&b.acc_b)
+                .then_with(|| a.act.cmp(&b.act))
+                .then_with(|| a.rms.total_cmp(&b.rms))
+        });
+        cur.clear();
+        for state in &next_raw {
+            let act_tol = state.act + state.act / 100;
+            let rms_tol = state.rms * 1.01;
+            if !cur.iter().any(|p| p.act <= act_tol && p.rms <= rms_tol) {
+                cur.push(*state);
+            }
+        }
+        if cur.is_empty() {
+            break;
+        }
+    }
+
+    let (_, plan_stages, leaf_arity, leaf_polys, leaf_kappa, leaf_beta_f) =
+        best.expect("UltraTailParams schedule search failed");
+    let res = (
+        plan_stages,
+        leaf_arity,
+        leaf_polys,
+        leaf_kappa,
+        leaf_beta_f.ceil() as u128,
+    );
+    cache.lock().unwrap().insert(key, res.clone());
+    res
+}
+
+impl UltraTailParams {
+    pub fn setup(
+        seed: &[u8; 32],
+        n_scalars: usize,
+        profile: KestrelProfile,
+        init_rms: f64,
+    ) -> Self {
+        assert!(n_scalars >= 4096 && n_scalars % R64_D == 0);
+        let ntt = Arc::new(PartialNtt64Q32::new());
+        let in_polys_r64 = n_scalars / R64_D;
+
+        let c_init = if n_scalars >= 32_768 { 1.12 } else { 1.18 };
+        let beta_0 = ((n_scalars as f64).sqrt() * init_rms * c_init).ceil() as u128;
+        let max_limb_dot_5 = (16.0f64 * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
+        let (limb_bits, limbs_per_coord, max_limb_dot) =
+            if (max_limb_dot_5 as f64) * BIN1_EXTRACTION_FACTOR < (Q32_P as f64) / 2.0 {
+                (5u32, 13usize, max_limb_dot_5)
+            } else {
+                let md4 = (8.0f64 * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
+                (4u32, 16usize, md4)
+            };
+        assert!(
+            ((max_limb_dot as f64) * BIN1_EXTRACTION_FACTOR) < (Q32_P as f64) / 2.0,
+            "ultra limb bridge would wrap mod Q32_P!"
+        );
+
+        let slack = BIN1_EXTRACTION_FACTOR;
+        let (plan_stages, leaf_arity, leaf_polys, leaf_kappa, leaf_beta) =
+            solve_ultra_plan(in_polys_r64, profile, init_rms);
+
+        let mut mat_specs: Vec<(u64, usize, usize)> = Vec::with_capacity(plan_stages.len() * 2 + 1);
+        for (idx, ps) in plan_stages.iter().enumerate() {
+            let t_polys = ps.r_i * ps.k1 * ps.ell_t;
+            mat_specs.push((0xC28A_0000 + (idx as u64) * 2, ps.k1, ps.n_i));
+            mat_specs.push((0xC28A_0000 + (idx as u64) * 2 + 1, ps.k2, t_polys));
+        }
+        mat_specs.push((0xC28F_0000, leaf_kappa, leaf_polys));
+        let mut mats = Q32TruncatedTreeAjtai::setup_batch(&ntt, seed, &mat_specs).into_iter();
 
         let mut stages = Vec::with_capacity(plan_stages.len());
         for (idx, ps) in plan_stages.iter().enumerate() {
-            let t_polys = ps.r_i * ps.k1 * ULTRA_ELL_T;
+            let t_polys = ps.r_i * ps.k1 * ps.ell_t;
             let t_off = ps.n_i * 2;
             debug_assert_eq!(t_off + t_polys, ps.active_next);
 
@@ -369,20 +433,8 @@ impl UltraTailParams {
                 (((ps.in_polys * R64_D) as f64).sqrt() * ps.rms_in * 1.15).ceil() as u128
             };
 
-            let a_mat = Q32TruncatedTreeAjtai::setup(
-                Arc::clone(&ntt),
-                seed,
-                0xC28A_0000 + (idx as u64) * 2,
-                ps.k1,
-                ps.n_i,
-            );
-            let b_mat = Q32TruncatedTreeAjtai::setup(
-                Arc::clone(&ntt),
-                seed,
-                0xC28A_0000 + (idx as u64) * 2 + 1,
-                ps.k2,
-                t_polys,
-            );
+            let a_mat = mats.next().unwrap();
+            let b_mat = mats.next().unwrap();
 
             stages.push(UltraStageParams {
                 in_polys: ps.in_polys,
@@ -392,6 +444,8 @@ impl UltraTailParams {
                 in_r_stride: ps.r_i.next_power_of_two(),
                 k1: ps.k1,
                 k2: ps.k2,
+                ell_t: ps.ell_t,
+                base_t: ps.base_t,
                 b_w: ps.b_w,
                 t_off,
                 t_polys,
@@ -408,13 +462,7 @@ impl UltraTailParams {
             });
         }
 
-        let leaf_a = Q32TruncatedTreeAjtai::setup(
-            Arc::clone(&ntt),
-            seed,
-            0xC28F_0000,
-            leaf_kappa,
-            leaf_polys,
-        );
+        let leaf_a = mats.next().unwrap();
 
         Self {
             ntt,

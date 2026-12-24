@@ -61,6 +61,131 @@ pub fn hash_r64_polys(label: &[u8], polys: &[[u32; R64_D]]) -> [u8; 32] {
 }
 
 impl Q32TruncatedTreeAjtai {
+    #[inline]
+    fn gen_row_scalar(
+        ntt: &PartialNtt64Q32,
+        seed: &[u8; 32],
+        domain_id: u64,
+        k: usize,
+        n_polys: usize,
+    ) -> (Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>) {
+        let mut xof = Shake256::new();
+        xof.absorb(b"KESTREL_Q32_TRUNC_ROW_V1:");
+        xof.absorb(seed);
+        xof.absorb(&domain_id.to_le_bytes());
+        xof.absorb(&(k as u64).to_le_bytes());
+        let mut row_ntt = Vec::with_capacity(n_polys);
+        let mut row_k0 = Vec::with_capacity(n_polys);
+        let mut buf = [0u8; R64_D * 4];
+        for _ in 0..n_polys {
+            xof.squeeze(&mut buf);
+            let mut p = [0u32; R64_D];
+            for c in 0..R64_D {
+                let mut v = u32::from_le_bytes([
+                    buf[4 * c],
+                    buf[4 * c + 1],
+                    buf[4 * c + 2],
+                    buf[4 * c + 3],
+                ]);
+                while v >= Q32_P {
+                    v = xof.squeeze_u32();
+                }
+                p[c] = v;
+            }
+            ntt.forward(&mut p);
+            let k0 = ntt.r64_ntt_to_k0_slots(&p);
+            row_ntt.push(p);
+            row_k0.push(k0);
+        }
+        (row_ntt, row_k0)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn gen_row_group_x8(
+        ntt: &PartialNtt64Q32,
+        seed: &[u8; 32],
+        domain_id: u64,
+        k_start: usize,
+        count: usize,
+        n_polys: usize,
+    ) -> Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> {
+        debug_assert!((1..=8).contains(&count));
+        const PREFIX: &[u8; 25] = b"KESTREL_Q32_TRUNC_ROW_V1:";
+        let dom_le = domain_id.to_le_bytes();
+        let mut inputs = [[0u8; 73]; 8];
+        for l in 0..8 {
+            let row_k = k_start + l.min(count - 1);
+            inputs[l][0..25].copy_from_slice(PREFIX);
+            inputs[l][25..57].copy_from_slice(seed);
+            inputs[l][57..65].copy_from_slice(&dom_le);
+            inputs[l][65..73].copy_from_slice(&(row_k as u64).to_le_bytes());
+        }
+        let in_refs: [&[u8]; 8] = std::array::from_fn(|l| inputs[l].as_slice());
+        let byte_len = n_polys * R64_D * 4;
+        let mut raw_bufs: [Vec<u8>; 8] = std::array::from_fn(|_| vec![0u8; byte_len]);
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut raw_bufs;
+            let mut out_refs: [&mut [u8]; 8] = [
+                b0.as_mut_slice(),
+                b1.as_mut_slice(),
+                b2.as_mut_slice(),
+                b3.as_mut_slice(),
+                b4.as_mut_slice(),
+                b5.as_mut_slice(),
+                b6.as_mut_slice(),
+                b7.as_mut_slice(),
+            ];
+            unsafe {
+                talon_math::arch::avx512::x86::shake256_x8_squeeze(in_refs, &mut out_refs);
+            }
+        }
+        let mut out = Vec::with_capacity(count);
+        for l in 0..count {
+            let bytes = &raw_bufs[l];
+            let mut rejected = false;
+            let mut row_ntt = Vec::with_capacity(n_polys);
+            let mut row_k0 = Vec::with_capacity(n_polys);
+            for j in 0..n_polys {
+                let mut p = [0u32; R64_D];
+                let base = j * (R64_D * 4);
+                for c in 0..R64_D {
+                    let bo = base + 4 * c;
+                    let v = u32::from_le_bytes([
+                        bytes[bo],
+                        bytes[bo + 1],
+                        bytes[bo + 2],
+                        bytes[bo + 3],
+                    ]);
+                    if v >= Q32_P {
+                        rejected = true;
+                        break;
+                    }
+                    p[c] = v;
+                }
+                if rejected {
+                    break;
+                }
+                ntt.forward(&mut p);
+                let k0 = ntt.r64_ntt_to_k0_slots(&p);
+                row_ntt.push(p);
+                row_k0.push(k0);
+            }
+            if rejected {
+                // Rare (~0.8%) rejection sampling event: exact scalar fallback preserves bit-exactness.
+                out.push(Self::gen_row_scalar(
+                    ntt,
+                    seed,
+                    domain_id,
+                    k_start + l,
+                    n_polys,
+                ));
+            } else {
+                out.push((row_ntt, row_k0));
+            }
+        }
+        out
+    }
+
     /// Setup an arbitrary-width flat uniform unstructured Ajtai matrix sampled in parallel from 256-bit SHAKE256 XOF.
     pub fn setup(
         ntt: Arc<PartialNtt64Q32>,
@@ -69,61 +194,110 @@ impl Q32TruncatedTreeAjtai {
         kappa: usize,
         n_polys: usize,
     ) -> Self {
-        assert!(n_polys >= 1 && kappa >= 1);
+        let mut batch = Self::setup_batch(&ntt, seed, &[(domain_id, kappa, n_polys)]);
+        batch.pop().unwrap()
+    }
 
-        let gen_row = |k: usize| -> (Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>) {
-            let mut xof = Shake256::new();
-            xof.absorb(b"KESTREL_Q32_TRUNC_ROW_V1:");
-            xof.absorb(seed);
-            xof.absorb(&domain_id.to_le_bytes());
-            xof.absorb(&(k as u64).to_le_bytes());
-            let mut row_ntt = Vec::with_capacity(n_polys);
-            let mut row_k0 = Vec::with_capacity(n_polys);
-            let mut buf = [0u8; R64_D * 4];
-            for _ in 0..n_polys {
-                xof.squeeze(&mut buf);
-                let mut p = [0u32; R64_D];
-                for c in 0..R64_D {
-                    let mut v = u32::from_le_bytes([
-                        buf[4 * c],
-                        buf[4 * c + 1],
-                        buf[4 * c + 2],
-                        buf[4 * c + 3],
-                    ]);
-                    while v >= Q32_P {
-                        v = xof.squeeze_u32();
+    /// Setup a batch of `(domain_id, kappa, n_polys)` flat Ajtai matrices in a single parallel pass
+    /// (with bit-exact 8-way AVX-512 SHAKE256 XOF when available).
+    pub fn setup_batch(
+        ntt: &Arc<PartialNtt64Q32>,
+        seed: &[u8; 32],
+        specs: &[(u64, usize, usize)],
+    ) -> Vec<Self> {
+        for &(_, kappa, n_polys) in specs {
+            assert!(n_polys >= 1 && kappa >= 1);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_x8 = talon_math::arch::avx512::has_avx512_q64();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_x8 = false;
+
+        if use_x8 {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut tasks: Vec<(usize, u64, usize, usize, usize)> = Vec::new();
+                for (mi, &(dom, kappa, np)) in specs.iter().enumerate() {
+                    let mut k = 0usize;
+                    while k < kappa {
+                        let cnt = (kappa - k).min(8);
+                        tasks.push((mi, dom, k, cnt, np));
+                        k += cnt;
                     }
-                    p[c] = v;
                 }
-                ntt.forward(&mut p);
-                let k0 = ntt.r64_ntt_to_k0_slots(&p);
-                row_ntt.push(p);
-                row_k0.push(k0);
+                let run_task = |ti: usize| {
+                    let (mi, dom, k, cnt, np) = tasks[ti];
+                    let rows = if cnt >= 2 {
+                        Self::gen_row_group_x8(ntt, seed, dom, k, cnt, np)
+                    } else {
+                        vec![Self::gen_row_scalar(ntt, seed, dom, k, np)]
+                    };
+                    (mi, rows)
+                };
+                let groups: Vec<_> = if tasks.len() >= 2 && num_threads() > 1 {
+                    par_map_range(tasks.len(), run_task)
+                } else {
+                    (0..tasks.len()).map(run_task).collect()
+                };
+                let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
+                    .iter()
+                    .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
+                    .collect();
+                for (mi, rows) in groups {
+                    let (ref mut a_ntt, ref mut a_k0) = mats[mi];
+                    for (mut rn, mut rk) in rows {
+                        a_ntt.append(&mut rn);
+                        a_k0.append(&mut rk);
+                    }
+                }
+                return specs
+                    .iter()
+                    .zip(mats)
+                    .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
+                        ntt: Arc::clone(ntt),
+                        kappa,
+                        n_polys,
+                        a_ntt,
+                        a_k0,
+                    })
+                    .collect();
             }
-            (row_ntt, row_k0)
-        };
+        }
 
-        let rows: Vec<_> = if kappa * n_polys >= 64 && num_threads() > 1 {
-            par_map_range(kappa, gen_row)
+        let mut tasks: Vec<(usize, u64, usize, usize)> = Vec::new();
+        for (mi, &(dom, kappa, np)) in specs.iter().enumerate() {
+            for k in 0..kappa {
+                tasks.push((mi, dom, k, np));
+            }
+        }
+        let run_row = |ti: usize| {
+            let (mi, dom, k, np) = tasks[ti];
+            (mi, Self::gen_row_scalar(ntt, seed, dom, k, np))
+        };
+        let rows: Vec<_> = if tasks.len() >= 2 && num_threads() > 1 {
+            par_map_range(tasks.len(), run_row)
         } else {
-            (0..kappa).map(gen_row).collect()
+            (0..tasks.len()).map(run_row).collect()
         };
-
-        let total = kappa * n_polys;
-        let mut a_ntt = Vec::with_capacity(total);
-        let mut a_k0 = Vec::with_capacity(total);
-        for (mut rn, mut rk) in rows {
-            a_ntt.append(&mut rn);
-            a_k0.append(&mut rk);
+        let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
+            .iter()
+            .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
+            .collect();
+        for (mi, (mut rn, mut rk)) in rows {
+            mats[mi].0.append(&mut rn);
+            mats[mi].1.append(&mut rk);
         }
-
-        Self {
-            ntt,
-            kappa,
-            n_polys,
-            a_ntt,
-            a_k0,
-        }
+        specs
+            .iter()
+            .zip(mats)
+            .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
+                ntt: Arc::clone(ntt),
+                kappa,
+                n_polys,
+                a_ntt,
+                a_k0,
+            })
+            .collect()
     }
 
     /// Commit to `w` (up to `n_polys * 64` signed scalars; shorter slices are zero-padded).
@@ -217,6 +391,21 @@ impl Q32TruncatedTreeAjtai {
 
         let eval_row = |row: usize| -> Q32Ext8 {
             let base = row * np;
+            let al_r = &alpha[row];
+            #[cfg(target_arch = "x86_64")]
+            if talon_math::arch::avx512::has_avx512_q64() && len <= 4_000_000 {
+                let dots = unsafe {
+                    talon_math::arch::avx512::x86::avx512_q32ext8_eval_row_slots(
+                        &weights[..len],
+                        &self.a_k0[base..base + len],
+                    )
+                };
+                let mut row_tot = Q32Ext8::ZERO;
+                for s in 0..R64_SLOTS {
+                    row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dots[s]));
+                }
+                return row_tot;
+            }
             let mut acc = [[0u128; 15]; R64_SLOTS];
             for j in 0..len {
                 let w = weights[j];
@@ -245,7 +434,6 @@ impl Q32TruncatedTreeAjtai {
                     }
                 }
             }
-            let al_r = &alpha[row];
             let mut row_tot = Q32Ext8::ZERO;
             for s in 0..R64_SLOTS {
                 let dot = Q32Ext8::reduce_conv15(&acc[s]);
@@ -267,6 +455,29 @@ impl Q32TruncatedTreeAjtai {
                 tot = tot.add(eval_row(row));
             }
             tot
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_setup_batch_bit_exact_vs_scalar() {
+        let ntt = Arc::new(PartialNtt64Q32::new());
+        let seed = [0x5Cu8; 32];
+        let specs = [(0xC28A_0000u64, 10usize, 17usize), (0xC28A_0001u64, 1usize, 9usize)];
+        let batch = Q32TruncatedTreeAjtai::setup_batch(&ntt, &seed, &specs);
+        for (mat, &(dom, kappa, np)) in batch.iter().zip(&specs) {
+            assert_eq!(mat.kappa, kappa);
+            assert_eq!(mat.n_polys, np);
+            for k in 0..kappa {
+                let (exp_ntt, exp_k0) =
+                    Q32TruncatedTreeAjtai::gen_row_scalar(&ntt, &seed, dom, k, np);
+                assert_eq!(&mat.a_ntt[k * np..(k + 1) * np], exp_ntt.as_slice());
+                assert_eq!(&mat.a_k0[k * np..(k + 1) * np], exp_k0.as_slice());
+            }
         }
     }
 }

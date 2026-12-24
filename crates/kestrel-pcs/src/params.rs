@@ -81,9 +81,9 @@ impl KestrelProfile {
     }
 }
 
-/// Pick minimal rank `k >= 3` over $R_{128, q_{64}}$ meeting `(min_cl, min_pq)` Core-SVP.
+/// Pick minimal rank `k >= 2` over $R_{128, q_{64}}$ meeting `(min_cl, min_pq)` Core-SVP.
 fn min_kappa_q64_z(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
-    min_kappa_q64_from(3, log2_beta, min_cl, min_pq)
+    min_kappa_q64_from(2, log2_beta, min_cl, min_pq)
 }
 
 /// Pick minimal rank `k >= k_min` over $R_{128, q_{64}}$ meeting `(min_cl, min_pq)` Core-SVP.
@@ -251,7 +251,10 @@ impl KestrelStageLayout {
         debug_assert_eq!(cursor, active_polys);
 
         let active_scalars = (active_polys * R128_D) as f64;
-        let beta_next = (active_scalars.sqrt() * 128.0).ceil() as u128;
+        // Tight honest-complete L2 bound on balanced base-256 digits (uniform RMS = 73.9; 92.0 gives
+        // 1.245x headroom even under adversarial-honest worst-case w_hat alongside random t_hat/z_hat).
+        let rms_cap = if active_polys >= 512 { 92.0 } else { 108.0 };
+        let beta_next = (active_scalars.sqrt() * rms_cap).ceil() as u128;
 
         let beta_w = if ell_w > 1 {
             beta_w_override.unwrap_or_else(|| Self::default_beta_w(in_polys, ell_w))
@@ -570,6 +573,12 @@ impl KestrelParams {
 
             let ext_bz = 2.0 * ef_next * (layout.beta_next as f64);
             layout.kappa_z = min_kappa_q64_z(ext_bz.log2(), min_cl, min_pq);
+            // Auto-size internal stage commitment rank (`B_i` for `i >= 1`, i.e., `u_next` inside proof)
+            // directly from its exact MSIS collision norm `2 * ef_next * beta_next`, while preserving
+            // `stages[0].layout.kappa == profile.kappa()` for the outer commitment `comm.root`.
+            if idx >= 1 {
+                layout.kappa = layout.kappa_z.min(kappa);
+            }
 
             let base_dom = 0xA100_0000 + (idx as u64) * 4;
             let a_tree = Q64TreeAjtai::setup_flat_stream(
@@ -583,7 +592,7 @@ impl KestrelParams {
                 Arc::clone(&ntt),
                 seed,
                 base_dom + 1,
-                kappa,
+                layout.kappa,
                 layout.t_block.size,
             );
             let b_tree_b = layout.tb_block.map(|tb| {
@@ -591,7 +600,7 @@ impl KestrelParams {
                     Arc::clone(&ntt),
                     seed,
                     base_dom + 2,
-                    kappa,
+                    layout.kappa,
                     tb.size,
                 )
             });
@@ -686,9 +695,17 @@ impl KestrelParams {
             None
         };
         let ultra_tail = if tail_mode == TailMode::Tucked {
+            // When >= 2 outer stages exist, the last outer stage is never fused with auxiliary Stage-0
+            // slots, so entries beyond `active_polys * 128` are identically zero — hand off the exact
+            // unpadded active slice directly to `UltraTail` (eliminating 25-45% zero-padding waste!).
+            let handoff_scalars = if stages.len() >= 2 {
+                stages.last().unwrap().layout.active_polys * R128_D
+            } else {
+                cur_polys * R128_D
+            };
             Some(UltraTailParams::setup(
                 seed,
-                cur_polys * R128_D,
+                handoff_scalars,
                 profile,
                 init_rms,
             ))
@@ -799,6 +816,8 @@ impl KestrelParams {
                 sh.absorb(&(s.n_i as u64).to_le_bytes());
                 sh.absorb(&(s.k1 as u64).to_le_bytes());
                 sh.absorb(&(s.k2 as u64).to_le_bytes());
+                sh.absorb(&(s.ell_t as u64).to_le_bytes());
+                sh.absorb(&s.base_t.to_le_bytes());
                 sh.absorb(&s.b_w.to_le_bytes());
                 sh.absorb(&s.beta_w.to_le_bytes());
                 sh.absorb(&s.beta_next.to_le_bytes());

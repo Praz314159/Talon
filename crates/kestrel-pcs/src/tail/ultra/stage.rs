@@ -1,9 +1,9 @@
 //! Per-stage $\K_0$ ring-CRT sumcheck prover & verifier helpers for `TailMode::Tucked`.
 
 use super::params::*;
-use super::{ULTRA_BASE_T, ULTRA_ELL_T, ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN, ULTRA_MAX_ELL_T};
 
-use talon_math::config::{num_threads, par_for_chunks_mut, par_join3, par_map_range};
+use talon_math::config::{num_threads, par_for_chunks_mut, par_join3, par_map_range, par_scope};
 use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
 use talon_math::projections::bin1::{
     Bin1Proj256, BIN1_OUT,
@@ -80,129 +80,131 @@ pub(crate) fn absorb_r64_polys(label: &[u8], polys: &[[u32; R64_D]], tr: &mut Tr
     tr.absorb_bytes(label, &buf);
 }
 
-/// Convert a flat signed witness `w` (`active_polys * 64` scalars) into the `(r_stride * n_stride) * 8`
-/// $\K_0$ sumcheck vector placed at `(idx / n_cols) * n_stride + (idx % n_cols)`.
-pub(crate) fn witness_to_grid_k0(
+/// Compute `w_grid`, `lifts_hi`, AND cached `v_slots` (`active_polys × 4 × 8` $\K_0$ slots) in ONE
+/// parallel pass over `(w, v4)`, halving `r64_to_k0_slots` and `r64_base_to_k0_lift_slots` NTT work!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_w_grid_and_4base_lifts(
     ntt: &PartialNtt64Q32,
+    v4: &[[u32; ULTRA_LIFTS]],
     w: &[i64],
     active_polys: usize,
     n_cols: usize,
     n_stride: usize,
     r_stride: usize,
-) -> Vec<Q32Ext8> {
-    let total_slots = r_stride * n_stride * R64_SLOTS;
-    let poly_slots: Vec<[Q32Ext8; R64_SLOTS]> = if active_polys >= 64 && num_threads() > 1 {
-        par_map_range(active_polys, |p| {
-            let mut coeff = [0u32; R64_D];
-            let lo = p * R64_D;
-            let hi = (lo + R64_D).min(w.len());
-            for t in lo..hi {
-                coeff[t - lo] = q32_from_i64(w[t]);
-            }
-            ntt.r64_to_k0_slots(&coeff)
-        })
-    } else {
-        (0..active_polys)
-            .map(|p| {
-                let mut coeff = [0u32; R64_D];
-                let lo = p * R64_D;
-                let hi = (lo + R64_D).min(w.len());
-                for t in lo..hi {
-                    coeff[t - lo] = q32_from_i64(w[t]);
-                }
-                ntt.r64_to_k0_slots(&coeff)
-            })
-            .collect()
-    };
-    let mut out = vec![Q32Ext8::ZERO; total_slots];
-    for p in 0..active_polys {
-        let hc = (p / n_cols) * n_stride + (p % n_cols);
-        out[hc * R64_SLOTS..(hc + 1) * R64_SLOTS].copy_from_slice(&poly_slots[p]);
-    }
-    out
-}
-
-/// Compute `P_b = sum_{p,s} lift_s(V^{(b)}_p) * W_{p,s} in K_0` for `b = 0..4`
-/// (`P_b.c[0] == <V^{(b)}, W> mod Q32_P`!), returning `(lifts_hi: [[u32; 7]; 4], P_k0: [Q32Ext8; 4])`.
-pub(crate) fn compute_4base_lifts_from_v4(
-    ntt: &PartialNtt64Q32,
-    v4: &[[u32; ULTRA_LIFTS]],
-    w: &[i64],
-    active_polys: usize,
-) -> ([[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS], [Q32Ext8; ULTRA_LIFTS]) {
-    let run_range = |p_lo: usize, p_hi: usize| -> [Q32Ext8; ULTRA_LIFTS] {
-        let mut acc = [Q32Ext8::ZERO; ULTRA_LIFTS];
-        for p in p_lo..p_hi {
-            let mut w_poly = [0u32; R64_D];
-            let lo = p * R64_D;
-            let hi = (lo + R64_D).min(w.len());
-            for t in lo..hi {
-                w_poly[t - lo] = q32_from_i64(w[t]);
-            }
-            let w_slots = ntt.r64_to_k0_slots(&w_poly);
-            for b in 0..ULTRA_LIFTS {
-                let mut v_poly = [0u32; R64_D];
-                let v_hi = (lo + R64_D).min(v4.len());
-                for t in lo..v_hi {
-                    v_poly[t - lo] = v4[t][b];
-                }
-                let v_slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
-                for s in 0..R64_SLOTS {
-                    acc[b] = acc[b].add(v_slots[s].mul(w_slots[s]));
-                }
-            }
-        }
-        acc
-    };
+) -> (
+    Vec<Q32Ext8>,
+    [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
+    Vec<[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]>,
+) {
+    let mut v_slots = vec![[[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS]; active_polys];
+    let mut w_polys = vec![[Q32Ext8::ZERO; R64_SLOTS]; active_polys];
     let sum_k0 = if active_polys >= 64 && num_threads() > 1 {
         let nt = num_threads().min(active_polys / 16).max(1);
         let blk = active_polys.div_ceil(nt);
-        let parts = par_map_range(nt, |tid| {
-            let lo = tid * blk;
-            let hi = (lo + blk).min(active_polys);
-            if lo < hi { run_range(lo, hi) } else { [Q32Ext8::ZERO; ULTRA_LIFTS] }
+        let mut partials = vec![[Q32Ext8::ZERO; ULTRA_LIFTS]; nt];
+        par_scope(|s| {
+            for (tid, ((vs_ch, wp_ch), acc_slot)) in v_slots
+                .chunks_mut(blk)
+                .zip(w_polys.chunks_mut(blk))
+                .zip(partials.iter_mut())
+                .enumerate()
+            {
+                let p_base = tid * blk;
+                s.spawn(move || {
+                    let mut acc = [Q32Ext8::ZERO; ULTRA_LIFTS];
+                    for (loc, (vs_out, wp_out)) in
+                        vs_ch.iter_mut().zip(wp_ch.iter_mut()).enumerate()
+                    {
+                        let p = p_base + loc;
+                        let lo = p * R64_D;
+                        let mut w_poly = [0u32; R64_D];
+                        let hi = (lo + R64_D).min(w.len());
+                        for t in lo..hi {
+                            w_poly[t - lo] = q32_from_i64(w[t]);
+                        }
+                        let ws = ntt.r64_to_k0_slots(&w_poly);
+                        *wp_out = ws;
+                        let v_hi = (lo + R64_D).min(v4.len());
+                        for b in 0..ULTRA_LIFTS {
+                            let mut v_poly = [0u32; R64_D];
+                            for t in lo..v_hi {
+                                v_poly[t - lo] = v4[t][b];
+                            }
+                            let vs = ntt.r64_base_to_k0_lift_slots(&v_poly);
+                            vs_out[b] = vs;
+                            for sl in 0..R64_SLOTS {
+                                acc[b] = acc[b].add(vs[sl].mul(ws[sl]));
+                            }
+                        }
+                    }
+                    *acc_slot = acc;
+                });
+            }
         });
         let mut tot = [Q32Ext8::ZERO; ULTRA_LIFTS];
-        for pt in parts {
+        for pt in partials {
             for b in 0..ULTRA_LIFTS {
                 tot[b] = tot[b].add(pt[b]);
             }
         }
         tot
     } else {
-        run_range(0, active_polys)
+        let mut acc = [Q32Ext8::ZERO; ULTRA_LIFTS];
+        for p in 0..active_polys {
+            let lo = p * R64_D;
+            let mut w_poly = [0u32; R64_D];
+            let hi = (lo + R64_D).min(w.len());
+            for t in lo..hi {
+                w_poly[t - lo] = q32_from_i64(w[t]);
+            }
+            let ws = ntt.r64_to_k0_slots(&w_poly);
+            w_polys[p] = ws;
+            let v_hi = (lo + R64_D).min(v4.len());
+            for b in 0..ULTRA_LIFTS {
+                let mut v_poly = [0u32; R64_D];
+                for t in lo..v_hi {
+                    v_poly[t - lo] = v4[t][b];
+                }
+                let vs = ntt.r64_base_to_k0_lift_slots(&v_poly);
+                v_slots[p][b] = vs;
+                for sl in 0..R64_SLOTS {
+                    acc[b] = acc[b].add(vs[sl].mul(ws[sl]));
+                }
+            }
+        }
+        acc
     };
+
     let mut lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
     for b in 0..ULTRA_LIFTS {
         lifts_hi[b].copy_from_slice(&sum_k0[b].c[1..R64_SLOT_DEG]);
     }
-    (lifts_hi, sum_k0)
+    let total_slots = r_stride * n_stride * R64_SLOTS;
+    let mut w_grid = vec![Q32Ext8::ZERO; total_slots];
+    for p in 0..active_polys {
+        let hc = (p / n_cols) * n_stride + (p % n_cols);
+        w_grid[hc * R64_SLOTS..(hc + 1) * R64_SLOTS].copy_from_slice(&w_polys[p]);
+    }
+    (w_grid, lifts_hi, v_slots)
 }
 
-/// Add `sum_{b=0}^3 betas_k0[b] * lift_s(V^{(b)}_p)` into `l_grid` (indexed by `(p/n_cols)*n_stride + p%n_cols`)!
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_4base_lifts_into_grid_k0(
-    ntt: &PartialNtt64Q32,
-    v4: &[[u32; ULTRA_LIFTS]],
+/// Add `sum_{b=0}^3 betas_k0[b] * v_slots[p][b][s]` into `l_grid` using cached lift slots (zero NTTs!).
+pub(crate) fn add_cached_v_slots_into_grid_k0(
+    v_slots: &[[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]],
     betas_k0: &[Q32Ext8; ULTRA_LIFTS],
-    active_polys: usize,
     n_cols: usize,
     n_stride: usize,
     l_grid: &mut [Q32Ext8],
 ) {
-    let poly_contribs: Vec<[Q32Ext8; R64_SLOTS]> = if active_polys >= 64 && num_threads() > 1 {
+    let active_polys = v_slots.len();
+    let poly_contribs: Vec<[Q32Ext8; R64_SLOTS]> = if active_polys >= 256 && num_threads() > 1 {
         par_map_range(active_polys, |p| {
-            let lo = p * R64_D;
-            let hi = (lo + R64_D).min(v4.len());
             let mut out = [Q32Ext8::ZERO; R64_SLOTS];
+            let vp = &v_slots[p];
             for b in 0..ULTRA_LIFTS {
-                let mut v_poly = [0u32; R64_D];
-                for t in lo..hi {
-                    v_poly[t - lo] = v4[t][b];
-                }
-                let slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
+                let bt = betas_k0[b];
                 for s in 0..R64_SLOTS {
-                    out[s] = out[s].add(betas_k0[b].mul(slots[s]));
+                    out[s] = out[s].add(bt.mul(vp[b][s]));
                 }
             }
             out
@@ -210,17 +212,12 @@ pub(crate) fn add_4base_lifts_into_grid_k0(
     } else {
         (0..active_polys)
             .map(|p| {
-                let lo = p * R64_D;
-                let hi = (lo + R64_D).min(v4.len());
                 let mut out = [Q32Ext8::ZERO; R64_SLOTS];
+                let vp = &v_slots[p];
                 for b in 0..ULTRA_LIFTS {
-                    let mut v_poly = [0u32; R64_D];
-                    for t in lo..hi {
-                        v_poly[t - lo] = v4[t][b];
-                    }
-                    let slots = ntt.r64_base_to_k0_lift_slots(&v_poly);
+                    let bt = betas_k0[b];
                     for s in 0..R64_SLOTS {
-                        out[s] = out[s].add(betas_k0[b].mul(slots[s]));
+                        out[s] = out[s].add(bt.mul(vp[b][s]));
                     }
                 }
                 out
@@ -311,7 +308,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     let lo_bits = 6usize; // 64 scalars = exactly 1 R_64 polynomial!!
     let eq64_lo = build_eq_table_q64_lsb(&r_q64[..lo_bits]);
     let eq64_hi = build_eq_table_q64_lsb(&r_q64[lo_bits..]);
-    debug_assert_eq!(eq64_hi.len(), n_polys);
+    debug_assert!(eq64_hi.len() >= n_polys);
 
     // Precompute `t_tbl[b][t] = betas_k0[b] * sum_s eq_slot[s] * lift_s(e_t)` ONCE!
     let mut t_tbl = [[Q32Ext8::ZERO; R64_D]; ULTRA_LIFTS];
@@ -651,19 +648,20 @@ pub(crate) fn commit_ultra_stage_t(st: &UltraStageParams, w: &[i64]) -> (Q32SisN
 
     let mut t_hat = vec![[0i64; R64_D]; st.t_polys];
     let mut b_buf = vec![0i64; st.t_polys * R64_D];
-    let mut digs = [0i64; ULTRA_ELL_T];
+    let ell_t = st.ell_t;
+    let mut digs = [0i64; ULTRA_MAX_ELL_T];
     for row in 0..st.r_i {
         for k_row in 0..st.k1 {
             let poly = &t_nodes[row].polys[k_row];
-            let mut d_polys = [[0i64; R64_D]; ULTRA_ELL_T];
+            let mut d_polys = [[0i64; R64_D]; ULTRA_MAX_ELL_T];
             for c in 0..R64_D {
-                gadget_decompose_q32_base(poly[c], ULTRA_BASE_T, ULTRA_ELL_T, &mut digs);
-                for d in 0..ULTRA_ELL_T {
+                gadget_decompose_q32_base(poly[c], st.base_t, ell_t, &mut digs[..ell_t]);
+                for d in 0..ell_t {
                     d_polys[d][c] = digs[d];
                 }
             }
-            for d in 0..ULTRA_ELL_T {
-                let p_idx = (row * st.k1 + k_row) * ULTRA_ELL_T + d;
+            for d in 0..ell_t {
+                let p_idx = (row * st.k1 + k_row) * ell_t + d;
                 t_hat[p_idx] = d_polys[d];
                 b_buf[p_idx * R64_D..(p_idx + 1) * R64_D].copy_from_slice(&d_polys[d]);
             }
@@ -777,7 +775,7 @@ pub(crate) fn build_ultra_bridge_linear_grid(
     alpha_b: &[[Q32Ext8; R64_SLOTS]],
     alpha_a: &[[Q32Ext8; R64_SLOTS]],
     alpha_z: &[Q32Ext8; R64_SLOTS],
-    v4_comb: &[[u32; ULTRA_LIFTS]],
+    v_slots_comb: &[[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]],
     betas_next: &[Q32Ext8; ULTRA_LIFTS],
     gamma: Q32Ext8,
 ) -> Vec<Q32Ext8> {
@@ -828,9 +826,10 @@ pub(crate) fn build_ultra_bridge_linear_grid(
     }
 
     // 2b. -gamma * sum c_row * t_row (`idx in t_off .. t_off + t_polys`)
-    let bt_u32 = ULTRA_BASE_T as u32;
-    let mut bt_pows = [1u32; ULTRA_ELL_T];
-    for d in 1..ULTRA_ELL_T {
+    let ell_t = st.ell_t;
+    let bt_u32 = st.base_t as u32;
+    let mut bt_pows = [1u32; ULTRA_MAX_ELL_T];
+    for d in 1..ell_t {
         bt_pows[d] = q32_mul(bt_pows[d - 1], bt_u32);
     }
     let neg_g = gamma.neg();
@@ -840,24 +839,22 @@ pub(crate) fn build_ultra_bridge_linear_grid(
             for s in 0..R64_SLOTS {
                 prod[s] = neg_g.mul(c_k0[row][s]).mul(alpha_a[k_row][s]);
             }
-            for d in 0..ULTRA_ELL_T {
+            for d in 0..ell_t {
                 let mut v = [Q32Ext8::ZERO; R64_SLOTS];
                 for s in 0..R64_SLOTS {
                     v[s] = prod[s].scale(bt_pows[d]);
                 }
-                let p_idx = (row * st.k1 + k_row) * ULTRA_ELL_T + d;
+                let p_idx = (row * st.k1 + k_row) * ell_t + d;
                 put(&mut l_grid, st.t_off + p_idx, &v);
             }
         }
     }
 
-    // 3. g3 * (Bin1_next + Bin1_w * G_w) combined 4-base lifts
+    // 3. g3 * (Bin1_next + Bin1_w * G_w) combined 4-base lifts (reuses cached NTT slots!)
     let g3_betas: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| g3.mul(betas_next[b]));
-    add_4base_lifts_into_grid_k0(
-        ntt,
-        v4_comb,
+    add_cached_v_slots_into_grid_k0(
+        v_slots_comb,
         &g3_betas,
-        st.active_next,
         st.next_n,
         st.next_n_stride,
         &mut l_grid,
@@ -933,9 +930,10 @@ pub(crate) fn eval_ultra_bridge_linear_at(
             for c in cs {
                 c_k0.push(ntt.r64_to_k0_slots(&challenge64_to_q32_poly(c)));
             }
-            let bt_u32 = ULTRA_BASE_T as u32;
-            let mut bt_pows = [1u32; ULTRA_ELL_T];
-            for d in 1..ULTRA_ELL_T {
+            let ell_t = st.ell_t;
+            let bt_u32 = st.base_t as u32;
+            let mut bt_pows = [1u32; ULTRA_MAX_ELL_T];
+            for d in 1..ell_t {
                 bt_pows[d] = q32_mul(bt_pows[d - 1], bt_u32);
             }
 
@@ -943,9 +941,9 @@ pub(crate) fn eval_ultra_bridge_linear_at(
             let mut t_sum = Q32Ext8::ZERO;
             for row in 0..st.r_i {
                 for k_row in 0..st.k1 {
-                    let base = st.t_off + (row * st.k1 + k_row) * ULTRA_ELL_T;
+                    let base = st.t_off + (row * st.k1 + k_row) * ell_t;
                     let mut wt = Q32Ext8::ZERO;
-                    for d in 0..ULTRA_ELL_T {
+                    for d in 0..ell_t {
                         wt = wt.add(eq_active[base + d].scale(bt_pows[d]));
                     }
                     let mut s_dot = Q32Ext8::ZERO;
