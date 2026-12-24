@@ -5,10 +5,12 @@ use std::sync::{Arc, OnceLock};
 
 use crate::flat_ajtai::{
     FlatStreamKey, FlatWitness, flat_commit_many_cols_i64, flat_commit_many_cols_view,
-    flat_commit_single_i64, flat_eval_transpose_masked_parts, flat_eval_transpose_parts,
+    flat_commit_single_i64, flat_contract_rows_masked_q64, flat_contract_rows_q64,
+    flat_eval_transpose_masked_parts, flat_eval_transpose_parts,
     flat_eval_transpose_split_masked_parts, flat_eval_transpose_split_parts,
     flat_expand_transpose_masked_q64, flat_expand_transpose_q64,
-    flat_expand_transpose_split_masked_q64, flat_expand_transpose_split_q64,
+    flat_expand_transpose_split_masked_q64, flat_expand_transpose_split_prefix_masked_q64,
+    flat_expand_transpose_split_q64,
 };
 #[cfg(target_arch = "x86_64")]
 use talon_math::arch::avx512::Avx512IfmaToken;
@@ -124,7 +126,7 @@ impl Q64TreeAjtai {
         kappa: usize,
         n_polys: usize,
     ) -> Self {
-        assert!(n_polys.is_power_of_two() && n_polys >= 1);
+        assert!(n_polys >= 1);
         Self {
             kappa,
             n_polys,
@@ -201,14 +203,19 @@ impl Q64TreeAjtai {
     pub fn commit_half_i64(&self, w_half: &[i64]) -> Q64SisNode {
         assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
         let half_polys = self.n_polys / 2;
-        debug_assert_eq!(w_half.len(), half_polys * R128_D);
+        self.commit_prefix_i64(w_half, half_polys)
+    }
+
+    /// Commit a prefix of `prefix_polys` polynomials under columns `0 .. prefix_polys`.
+    pub(crate) fn commit_prefix_i64(&self, w_prefix: &[i64], prefix_polys: usize) -> Q64SisNode {
+        debug_assert_eq!(w_prefix.len(), prefix_polys * R128_D);
         flat_commit_single_i64(
             self.flat_stream,
             &self.ntt,
             &self.ifma_ntt,
             self.kappa,
-            half_polys,
-            w_half,
+            prefix_polys,
+            w_prefix,
             true,
         )
     }
@@ -308,6 +315,51 @@ impl Q64TreeAjtai {
             &self.ifma_ntt,
             self.kappa,
             self.n_polys / 2,
+            alpha_left,
+            alpha_right,
+            Some((active_in_stride, stride)),
+        )
+    }
+
+    /// Split-root transpose expansion with arbitrary active right prefix `right_polys <= left_polys`.
+    pub(crate) fn expand_transpose_split_prefix_q64(
+        &self,
+        alpha_left: &[Q64Ext],
+        alpha_right: &[Q64Ext],
+        left_polys: usize,
+        right_polys: usize,
+    ) -> Vec<Q64Ext> {
+        flat_expand_transpose_split_prefix_masked_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            left_polys,
+            right_polys,
+            alpha_left,
+            alpha_right,
+            None,
+        )
+    }
+
+    /// Masked split-root transpose expansion with arbitrary active right prefix `right_polys <= left_polys`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_transpose_split_prefix_masked_q64(
+        &self,
+        alpha_left: &[Q64Ext],
+        alpha_right: &[Q64Ext],
+        left_polys: usize,
+        right_polys: usize,
+        active_in_stride: usize,
+        stride: usize,
+    ) -> Vec<Q64Ext> {
+        flat_expand_transpose_split_prefix_masked_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            left_polys,
+            right_polys,
             alpha_left,
             alpha_right,
             Some((active_in_stride, stride)),
@@ -573,5 +625,32 @@ impl Q64TreeAjtai {
             Some((active_in_stride, stride)),
         );
         self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
+    }
+
+    /// Verifier MLE contraction for an explicit polynomial weight vector `eq_poly` (supporting
+    /// non-power-of-2 active column prefixes and arbitrary offsets), with optional periodic mask.
+    pub(crate) fn eval_transpose_with_eq_q64(
+        &self,
+        alpha_flat: &[Q64Ext],
+        eq_poly: &[Q64Ext],
+        eq_coeff: &[Q64Ext],
+        mask: Option<(usize, usize)>,
+    ) -> Q64Ext {
+        debug_assert_eq!(alpha_flat.len(), self.kappa * R128_D);
+        debug_assert_eq!(eq_coeff.len(), R128_D);
+        if eq_poly.is_empty() {
+            return Q64Ext::ZERO;
+        }
+        let mut cur = vec![[Q64Ext::ZERO; R128_D]; self.kappa];
+        for k in 0..self.kappa {
+            cur[k].copy_from_slice(&alpha_flat[k * R128_D..(k + 1) * R128_D]);
+        }
+        let aks = match mask {
+            Some((act, st)) if act < st => {
+                flat_contract_rows_masked_q64(self.flat_stream, self.kappa, eq_poly, act, st)
+            }
+            _ => flat_contract_rows_q64(self.flat_stream, self.kappa, eq_poly),
+        };
+        self.eval_leaf_ntt_dot(&aks, &cur, eq_coeff)
     }
 }

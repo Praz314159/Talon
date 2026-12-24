@@ -5,9 +5,10 @@ use crate::bridge::{
     commit_2tier_stage_view,
 };
 use crate::flat_ajtai::FlatWitness;
-use crate::gadget::decompose_i32_poly_b16;
+use crate::gadget::{KR_ELL_G, decompose_i32_poly_b16};
 use crate::params::{KestrelCommitState, KestrelCommitment, KestrelParams};
 use crate::tree_ajtai::Q64SisNode;
+use talon_math::field::q64::R128_D;
 
 /// Commit to a witness `w in Z^{m_len}` under `params`.
 pub fn commit_inner(params: &KestrelParams, w: &[i64]) -> KestrelCommitState {
@@ -62,10 +63,24 @@ pub fn combine_half_states_inner(
         .stages
         .first()
         .expect("combine_half_states requires at least 1 2-tier stage");
+    let lay0 = &st0.layout;
+    let half_m = lay0.m_i / 2;
+    assert!(
+        lay0.active_m >= half_m,
+        "combine_half_states requires Stage-0 active_m >= m_i / 2"
+    );
+    let right_active_m = lay0.active_m - half_m;
+    let right_ta_len = right_active_m * lay0.kappa_a * KR_ELL_G * R128_D;
+    let right_tb_len = right_active_m * lay0.kappa_b_pad * KR_ELL_G * R128_D;
+    assert!(
+        right.stage0_t_hat_a[right_ta_len..].iter().all(|&x| x == 0)
+            && right.stage0_t_hat_b[right_tb_len..].iter().all(|&x| x == 0),
+        "combine_half_states: right half has non-zero entries beyond active_m"
+    );
     let mut stage0_t_hat_a = left.stage0_t_hat_a;
-    stage0_t_hat_a.extend_from_slice(&right.stage0_t_hat_a);
+    stage0_t_hat_a.extend_from_slice(&right.stage0_t_hat_a[..right_ta_len]);
     let mut stage0_t_hat_b = left.stage0_t_hat_b;
-    stage0_t_hat_b.extend_from_slice(&right.stage0_t_hat_b);
+    stage0_t_hat_b.extend_from_slice(&right.stage0_t_hat_b[..right_tb_len]);
     let mut root = st0.b_tree.commit_i64(&stage0_t_hat_a);
     if let Some(bb) = &st0.b_tree_b {
         root = root.add(&bb.commit_i64(&stage0_t_hat_b));

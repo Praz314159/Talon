@@ -140,6 +140,11 @@ pub(crate) fn commit_2tier_stage_one_hot(
     let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
         .div_euclid(col_scalars)
         .min(lay.m_i);
+    assert!(
+        active_m <= lay.active_m,
+        "commit_2tier_stage_one_hot: witness active_m ({active_m}) exceeds layout.active_m ({})",
+        lay.active_m
+    );
 
     let key = st.a_tree.flat_stream_key();
     // Partition `r_i` across threads in ONE parallel region (replacing `2 * n_tiles` barriers with 1!).
@@ -326,6 +331,7 @@ pub(crate) fn compute_stage_zs_one_hot(
     witness: &SparseOneHotWitness,
     r_i: usize,
     m_i: usize,
+    out_active_m: usize,
     r_poly: &[Q64Ext],
 ) -> Vec<[Q64Ext; R128_D]> {
     witness.validate_shape(r_i * m_i * R128_D);
@@ -339,6 +345,10 @@ pub(crate) fn compute_stage_zs_one_hot(
     let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
         .div_euclid(col_scalars)
         .min(m_i);
+    assert!(
+        active_m <= out_active_m && out_active_m <= m_i,
+        "compute_stage_zs_one_hot: active_m ({active_m}) > out_active_m ({out_active_m})"
+    );
 
     let mut out = par_map_range(active_m, |j| {
         let start_idx = j * col_scalars;
@@ -369,7 +379,7 @@ pub(crate) fn compute_stage_zs_one_hot(
         }
         res
     });
-    out.resize(m_i, [Q64Ext::ZERO; R128_D]);
+    out.resize(out_active_m, [Q64Ext::ZERO; R128_D]);
     out
 }
 
@@ -393,6 +403,11 @@ pub(crate) fn fold_and_decompose_w_one_hot(
     let active_m = ((witness.num_cols * poly_scalars) + col_scalars - 1)
         .div_euclid(col_scalars)
         .min(m_i);
+    assert!(
+        active_m <= cs.len(),
+        "fold_and_decompose_w_one_hot: witness active_m ({active_m}) exceeds cs.len() ({})",
+        cs.len()
+    );
     assert!(
         active_m <= (u16::MAX as usize),
         "fold_and_decompose_w_one_hot: active_m exceeds u16 column index capacity"
@@ -504,11 +519,39 @@ pub(crate) fn commit_2tier_stage_view(
     w: FlatWitness<'_>,
 ) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
+    let col_scalars = lay.r_i * R128_D;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     debug_assert_eq!(w.logical_len(), lay.in_polys * R128_D);
 
-    let col_nodes = st.a_tree.commit_many_cols_view(w, lay.m_i);
+    let active_w = if lay.active_m < lay.m_i {
+        let act_sc = lay.active_m * col_scalars;
+        match w {
+            FlatWitness::I64(ws) => {
+                assert!(
+                    ws[act_sc..].iter().all(|&x| x == 0),
+                    "commit_2tier_stage: non-zero entry beyond Stage-0 active_m ({})",
+                    lay.active_m
+                );
+                FlatWitness::I64(&ws[..act_sc])
+            }
+            FlatWitness::I8(ws) => {
+                assert!(
+                    ws[act_sc..].iter().all(|&x| x == 0),
+                    "commit_2tier_stage: non-zero i8 entry beyond Stage-0 active_m ({})",
+                    lay.active_m
+                );
+                FlatWitness::I8(&ws[..act_sc])
+            }
+            FlatWitness::I32B16(_) => {
+                panic!("commit_2tier_stage: streaming I32B16 requires active_m == m_i");
+            }
+        }
+    } else {
+        w
+    };
+
+    let col_nodes = st.a_tree.commit_many_cols_view(active_w, lay.active_m);
     let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
     let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
     let nodes_ref = &col_nodes;
@@ -566,6 +609,11 @@ pub(crate) fn commit_2tier_stage_half(
 ) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
     let half_m = lay.m_i / 2;
+    assert!(
+        lay.active_m >= half_m,
+        "commit_2tier_stage_half: split-root requires active_m ({}) >= m_i / 2 ({half_m})",
+        lay.active_m
+    );
     let col_scalars = lay.r_i * R128_D;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
@@ -598,16 +646,18 @@ pub(crate) fn commit_2tier_stage_half(
         }
         (da, db)
     });
-    let mut t_hat_a = Vec::with_capacity((lay.t_block.size / 2) * R128_D);
-    let mut t_hat_b = Vec::with_capacity(lay.tb_block.map(|b| (b.size / 2) * R128_D).unwrap_or(0));
+    let mut t_hat_a = Vec::with_capacity(half_m * col_ta_scalars);
+    let mut t_hat_b = Vec::with_capacity(half_m * col_tb_scalars);
     for (mut da, mut db) in col_pairs {
         t_hat_a.append(&mut da);
         t_hat_b.append(&mut db);
     }
 
-    let mut u = st.b_tree.commit_half_i64(&t_hat_a);
+    let half_ta_polys = half_m * lay.kappa_a * KR_ELL_G;
+    let mut u = st.b_tree.commit_prefix_i64(&t_hat_a, half_ta_polys);
     if let Some(bb) = &st.b_tree_b {
-        u = u.add(&bb.commit_half_i64(&t_hat_b));
+        let half_tb_polys = half_m * lay.kappa_b_pad * KR_ELL_G;
+        u = u.add(&bb.commit_prefix_i64(&t_hat_b, half_tb_polys));
     }
     (u, t_hat_a, t_hat_b)
 }
@@ -1349,6 +1399,13 @@ pub(crate) fn build_bridge_linear_vec_core(
 
     // ---- 2a. `t_block` (`k = 0..kappa_a`): Term 0 (`B_a^T alpha_b`) + Term 1 (`-g1 * G * c_i^adj alpha_a`) ----
     let b_t_alpha = match alpha_b_right {
+        Some(abr) if lay.active_m < lay.m_i => {
+            let unit_a = lay.kappa_a * KR_ELL_G;
+            let left_polys = (lay.m_i / 2) * unit_a;
+            let right_polys = (lay.active_m - lay.m_i / 2) * unit_a;
+            st.b_tree
+                .expand_transpose_split_prefix_q64(alpha_b, abr, left_polys, right_polys)
+        }
         Some(abr) => st.b_tree.expand_transpose_split_q64(alpha_b, abr),
         None => st.b_tree.expand_transpose_q64(alpha_b),
     };
@@ -1381,6 +1438,18 @@ pub(crate) fn build_bridge_linear_vec_core(
         let act_b = lay.kappa_b * KR_ELL_G;
         let stride_b = lay.kappa_b_pad * KR_ELL_G;
         let bb_t_alpha = match alpha_b_right {
+            Some(abr) if lay.active_m < lay.m_i => {
+                let left_polys = (lay.m_i / 2) * stride_b;
+                let right_polys = (lay.active_m - lay.m_i / 2) * stride_b;
+                bb.expand_transpose_split_prefix_masked_q64(
+                    alpha_b,
+                    abr,
+                    left_polys,
+                    right_polys,
+                    act_b,
+                    stride_b,
+                )
+            }
             Some(abr) => bb.expand_transpose_split_masked_q64(alpha_b, abr, act_b, stride_b),
             None => bb.expand_transpose_masked_q64(alpha_b, act_b, stride_b),
         };
@@ -1515,6 +1584,30 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
     l_vec
 }
 
+/// Build column weights `col_eq` (`active_m` elements) and polynomial weights `poly_eq`
+/// (`active_m * unit` elements) for a contiguous block at `block_offset` (multiple of power-of-2
+/// `unit`) inside `r_poly`.
+pub(crate) fn build_block_col_eq(
+    r_poly: &[Q64Ext],
+    block_offset: usize,
+    unit: usize,
+    active_m: usize,
+) -> (Vec<Q64Ext>, Vec<Q64Ext>) {
+    debug_assert!(unit.is_power_of_two() && block_offset.is_multiple_of(unit));
+    let log_u = unit.trailing_zeros() as usize;
+    let eq_lo = build_eq_table_q64_lsb(&r_poly[..log_u]);
+    let eq_hi = build_eq_table_q64_lsb(&r_poly[log_u..]);
+    let base_col = block_offset >> log_u;
+    let col_eq = eq_hi[base_col..base_col + active_m].to_vec();
+    let mut poly_eq = Vec::with_capacity(active_m * unit);
+    for &ce in &col_eq {
+        for &le in &eq_lo {
+            poly_eq.push(ce.mul(le));
+        }
+    }
+    (col_eq, poly_eq)
+}
+
 /// Verifier-side evaluation of Bridge `i` Terms 0–5 (excluding `W_{i+1}` projection Term 6 at `g6`).
 pub(crate) fn eval_bridge_linear_at_core(
     st: &KestrelStageParams,
@@ -1547,11 +1640,11 @@ pub(crate) fn eval_bridge_linear_at_core(
     let r_cur_poly = &r_cur[R128_LOG_D..R128_LOG_D + log_r];
     let r_cur_col = &r_cur[R128_LOG_D + log_r..];
 
-    let eval_combined_c_adj = |r_j: &[Q64Ext], target: &[Q64Ext]| -> Q64Ext {
-        let eq_j = build_eq_table_q64_lsb(r_j);
+    let eval_combined_c_adj_weights = |col_w: &[Q64Ext], target: &[Q64Ext]| -> Q64Ext {
+        debug_assert_eq!(col_w.len(), lay.active_m);
         let mut c_comb = [Q64Ext::ZERO; R128_D];
-        for j in 0..lay.m_i {
-            let ej = eq_j[j];
+        for j in 0..lay.active_m {
+            let ej = col_w[j];
             let cj = &cs[j];
             for t in 0..32 {
                 let idx = cj.nz_idx[t] as usize;
@@ -1564,6 +1657,10 @@ pub(crate) fn eval_bridge_linear_at_core(
         }
         let target_arr: &[Q64Ext; R128_D] = target.try_into().unwrap();
         negacyclic_conv_dot_q64ext(&c_comb, &eq_next_coeff, &eq_nc_c0, &eq_nc_c1, target_arr)
+    };
+    let eval_combined_c_adj = |r_j: &[Q64Ext], target: &[Q64Ext]| -> Q64Ext {
+        let eq_j = build_eq_table_q64_lsb(r_j);
+        eval_combined_c_adj_weights(&eq_j[..lay.active_m], target)
     };
 
     let eval_w_block = || -> Q64Ext {
@@ -1602,11 +1699,57 @@ pub(crate) fn eval_bridge_linear_at_core(
     };
 
     let eval_t_block = || -> Q64Ext {
-        let b = lay.t_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
         let r_l = &r_next_poly[..KR_LOG_ELL_G];
         let log_ka = lay.kappa_a.trailing_zeros() as usize;
         let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_ka];
+        let eq_k = build_eq_table_q64_lsb(r_k);
+        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
+        for k in 0..lay.kappa_a {
+            let ek = eq_k[k];
+            for i in 0..R128_D {
+                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
+            }
+        }
+        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+
+        if lay.active_m < lay.m_i {
+            let unit = lay.kappa_a * KR_ELL_G;
+            let (col_eq, poly_eq) =
+                build_block_col_eq(r_next_poly, lay.t_block.offset, unit, lay.active_m);
+            let b_eval = match alpha_b_right {
+                Some(abr) => {
+                    let half_p = (lay.m_i / 2) * unit;
+                    let (bl, br) = par_join(
+                        || {
+                            st.b_tree.eval_transpose_with_eq_q64(
+                                alpha_b,
+                                &poly_eq[..half_p],
+                                &eq_next_coeff,
+                                None,
+                            )
+                        },
+                        || {
+                            st.b_tree.eval_transpose_with_eq_q64(
+                                abr,
+                                &poly_eq[half_p..],
+                                &eq_next_coeff,
+                                None,
+                            )
+                        },
+                    );
+                    bl.add(br)
+                }
+                None => {
+                    st.b_tree
+                        .eval_transpose_with_eq_q64(alpha_b, &poly_eq, &eq_next_coeff, None)
+                }
+            };
+            let c_a_eval = eval_combined_c_adj_weights(&col_eq, &alpha_a_comb);
+            return b_eval.sub(g1.mul(gad_l).mul(c_a_eval));
+        }
+
+        let b = lay.t_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
         let r_j = &r_next_poly[KR_LOG_ELL_G + log_ka..b];
         debug_assert_eq!(r_j.len(), log_m);
 
@@ -1617,18 +1760,7 @@ pub(crate) fn eval_bridge_linear_at_core(
             Some(abr) => st.b_tree.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
             None => st.b_tree.eval_transpose_at_q64(alpha_b, &r_b),
         };
-
-        let eq_k = build_eq_table_q64_lsb(r_k);
-        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
-        for k in 0..lay.kappa_a {
-            let ek = eq_k[k];
-            for i in 0..R128_D {
-                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
-            }
-        }
         let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-
         blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
     };
 
@@ -1636,24 +1768,9 @@ pub(crate) fn eval_bridge_linear_at_core(
         let Some((tb, bb)) = lay.tb_block.zip(st.b_tree_b.as_ref()) else {
             return Q64Ext::ZERO;
         };
-        let b = tb.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
         let r_l = &r_next_poly[..KR_LOG_ELL_G];
         let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
         let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
-        let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
-        debug_assert_eq!(r_j.len(), log_m);
-
-        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
-        r_b.extend_from_slice(r_next_coeff);
-        r_b.extend_from_slice(&r_next_poly[..b]);
-        let act_b = lay.kappa_b * KR_ELL_G;
-        let stride_b = lay.kappa_b_pad * KR_ELL_G;
-        let b_eval = match alpha_b_right {
-            Some(abr) => bb.eval_transpose_split_masked_at_q64(alpha_b, abr, &r_b, act_b, stride_b),
-            None => bb.eval_transpose_masked_at_q64(alpha_b, &r_b, act_b, stride_b),
-        };
-
         let eq_k = build_eq_table_q64_lsb(r_k);
         let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
         for kb in 0..lay.kappa_b {
@@ -1663,17 +1780,94 @@ pub(crate) fn eval_bridge_linear_at_core(
                 alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
             }
         }
-        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
         let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+        let act_b = lay.kappa_b * KR_ELL_G;
+        let stride_b = lay.kappa_b_pad * KR_ELL_G;
 
+        if lay.active_m < lay.m_i {
+            let (col_eq, poly_eq) =
+                build_block_col_eq(r_next_poly, tb.offset, stride_b, lay.active_m);
+            let mask = Some((act_b, stride_b));
+            let b_eval = match alpha_b_right {
+                Some(abr) => {
+                    let half_p = (lay.m_i / 2) * stride_b;
+                    let (bl, br) = par_join(
+                        || {
+                            bb.eval_transpose_with_eq_q64(
+                                alpha_b,
+                                &poly_eq[..half_p],
+                                &eq_next_coeff,
+                                mask,
+                            )
+                        },
+                        || {
+                            bb.eval_transpose_with_eq_q64(
+                                abr,
+                                &poly_eq[half_p..],
+                                &eq_next_coeff,
+                                mask,
+                            )
+                        },
+                    );
+                    bl.add(br)
+                }
+                None => bb.eval_transpose_with_eq_q64(alpha_b, &poly_eq, &eq_next_coeff, mask),
+            };
+            let c_a_eval = eval_combined_c_adj_weights(&col_eq, &alpha_a_comb);
+            return b_eval.sub(g1.mul(gad_l).mul(c_a_eval));
+        }
+
+        let b = tb.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
+        let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
+        debug_assert_eq!(r_j.len(), log_m);
+
+        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
+        r_b.extend_from_slice(r_next_coeff);
+        r_b.extend_from_slice(&r_next_poly[..b]);
+        let b_eval = match alpha_b_right {
+            Some(abr) => bb.eval_transpose_split_masked_at_q64(alpha_b, abr, &r_b, act_b, stride_b),
+            None => bb.eval_transpose_masked_at_q64(alpha_b, &r_b, act_b, stride_b),
+        };
+        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
         blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
     };
 
     let eval_z_block = || -> Q64Ext {
-        let b = lay.z_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
         let r_l = &r_next_poly[..KR_LOG_ELL_G];
         let r_s = r_next_poly[KR_LOG_ELL_G];
+        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+        let u_ext = Q64Ext { c0: 0, c1: 1 };
+        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
+
+        if lay.active_m < lay.m_i {
+            let unit = 2 * KR_ELL_G;
+            let (col_eq, poly_eq) =
+                build_block_col_eq(r_next_poly, lay.z_block.offset, unit, lay.active_m);
+            let bz_eval = if !alpha_bz.is_empty() {
+                st.b_z_tree
+                    .eval_transpose_with_eq_q64(alpha_bz, &poly_eq, &eq_next_coeff, None)
+            } else {
+                Q64Ext::ZERO
+            };
+            let c_z_eval = eval_combined_c_adj_weights(&col_eq, alpha_z);
+            let eq_cur_col = build_eq_table_q64_lsb(r_cur_col);
+            let mut col_dot = Q64ExtAcc::ZERO;
+            for j in 0..lay.active_m {
+                col_dot.add_mul(eq_cur_col[j], col_eq[j]);
+            }
+            let t4_eval = col_dot
+                .finalize()
+                .mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
+            return g4.mul(bz_eval).add(
+                gad_l
+                    .mul(s_weight)
+                    .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
+            );
+        }
+
+        let b = lay.z_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
         let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
         debug_assert_eq!(r_j.len(), log_m);
 
@@ -1685,10 +1879,6 @@ pub(crate) fn eval_bridge_linear_at_core(
         } else {
             Q64Ext::ZERO
         };
-
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-        let u_ext = Q64Ext { c0: 0, c1: 1 };
-        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
 
         let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
         let t4_eval =

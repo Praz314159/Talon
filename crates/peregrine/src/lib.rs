@@ -319,7 +319,7 @@ impl Peregrine {
             tail_mode,
             Some(beta_w_streaming),
         );
-        let pcs_epoch = KestrelParams::setup_with_tail_mode_and_beta_w(
+        let pcs_epoch = KestrelParams::setup_with_tail_mode_and_active(
             seed,
             m_epoch,
             profile,
@@ -327,6 +327,7 @@ impl Peregrine {
             None,
             tail_mode,
             Some(beta_w_epoch),
+            Some(5 * n_sigs * FALCON_N),
         );
 
         Self {

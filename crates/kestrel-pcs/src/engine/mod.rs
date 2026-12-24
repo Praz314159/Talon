@@ -1635,4 +1635,220 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_stage0_active_m_dense_onehot_fused_and_split_root() {
+        use crate::bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
+        use crate::engine::fused::{
+            FusedAuxOpenItem, FusedAuxVerifyItem, open_fused_one_hot_with_seed_ext_inner,
+            plan_fused_stage0, verify_fused_with_seed_ext_inner,
+        };
+
+        let seed = [0x83u8; 32];
+        let ext_seed = [0x94u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 0xAC71);
+
+        // 1. Dense + Split-Root with exact 5/8 active prefix (matching Peregrine Epoch layout!)
+        let m_len = 1usize << 20;
+        let mu = 20usize;
+        let active_scalars = (5 * m_len) / 8;
+        let mut w = vec![0i64; m_len];
+        for v in &mut w[..active_scalars] {
+            *v = (prng.next_u64() % 255) as i64 - 127;
+        }
+        let mut tr = Transcript::new(b"active_m_test");
+        let r = challenge_q64_ext_vec(&mut tr, b"r", mu);
+        let claim = eval_mle_i64_q64_lsb(&w, &r);
+
+        let p_fan = KestrelParams::setup_with_tail_mode_and_active(
+            &seed,
+            m_len,
+            KestrelProfile::Profile160,
+            2,
+            None,
+            TailMode::Fanned,
+            None,
+            Some(active_scalars),
+        );
+        let p_tuck = KestrelParams::setup_with_tail_mode_and_active(
+            &seed,
+            m_len,
+            KestrelProfile::Profile160,
+            2,
+            None,
+            TailMode::Tucked,
+            None,
+            Some(active_scalars),
+        );
+        assert!(p_fan.stages[0].layout.active_m < p_fan.stages[0].layout.m_i);
+        assert_eq!(
+            p_fan.stages[0].layout.active_m,
+            p_tuck.stages[0].layout.active_m
+        );
+
+        let st_fan = commit_inner(&p_fan, &w);
+        let st_tuck = commit_inner(&p_tuck, &w);
+        assert_eq!(
+            st_fan.commitment, st_tuck.commitment,
+            "strict tail decoupling must hold with active_m < m_i"
+        );
+
+        for (params, state) in [(&p_fan, &st_fan), (&p_tuck, &st_tuck)] {
+            // Dense open + wire round-trip + verify + tamper
+            let pf = open_inner(params, state, &w, &r, claim);
+            let bytes = pf.to_bytes();
+            let dec = KestrelProof::from_bytes(&bytes, params).expect("dense active_m decode");
+            verify_inner(params, &state.commitment, &r, claim, &dec)
+                .expect("dense active_m verify");
+            assert!(
+                verify_inner(params, &state.commitment, &r, claim.add(Q64Ext::ONE), &dec).is_err()
+            );
+
+            // Split-Root open + wire round-trip + verify + tamper
+            let left = commit_half_inner(params, &w[..m_len / 2]);
+            let right = commit_half_inner(params, &w[m_len / 2..]);
+            let pf_sp =
+                open_split_with_seed_inner(params, &left, &right, &w, &r, claim, Some(&ext_seed));
+            let bytes_sp = pf_sp.to_bytes();
+            let dec_sp =
+                KestrelProof::from_bytes(&bytes_sp, params).expect("split active_m decode");
+            verify_split_with_seed_inner(
+                params,
+                &left.root,
+                &right.root,
+                &r,
+                claim,
+                &dec_sp,
+                Some(&ext_seed),
+            )
+            .expect("split active_m verify");
+            assert!(
+                verify_split_with_seed_inner(
+                    params,
+                    &left.root,
+                    &right.root,
+                    &r,
+                    claim.add(Q64Ext::ONE),
+                    &dec_sp,
+                    Some(&ext_seed),
+                )
+                .is_err()
+            );
+        }
+
+        // 2. Fused OneHot (`20/32 = 5/8` active cols) + two-tier auxiliary
+        let t_len = 1usize << 11;
+        let k_len = 16usize;
+        let num_cols = 20usize;
+        let oh_len = num_cols.next_power_of_two() * t_len * k_len; // 2^20
+        let oh_active = num_cols * t_len * k_len; // 5/8 of 2^20
+        let mut hot_indices = vec![vec![ONE_HOT_ABSENT; t_len]; num_cols];
+        for col in &mut hot_indices {
+            for slot in col.iter_mut() {
+                if (prng.next_u64() & 3) != 0 {
+                    *slot = (prng.next_u64() % k_len as u64) as u16;
+                }
+            }
+        }
+        let oh = SparseOneHotWitness {
+            num_cols,
+            t_len,
+            k_len,
+            hot_indices,
+        };
+        let oh_dense = oh.to_dense_i64(oh_len);
+        let aux_len = 1usize << 18;
+        let aux_w: Vec<i64> = (0..aux_len)
+            .map(|_| (prng.next_u64() % 17) as i64 - 8)
+            .collect();
+
+        let r_oh = challenge_q64_ext_vec(&mut tr, b"roh", oh_len.trailing_zeros() as usize);
+        let r_aux = challenge_q64_ext_vec(&mut tr, b"raux", 18);
+        let claim_oh = eval_mle_i64_q64_lsb(&oh_dense, &r_oh);
+        let claim_aux = eval_mle_i64_q64_lsb(&aux_w, &r_aux);
+
+        for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+            let main_p = KestrelParams::setup_with_tail_mode_and_active(
+                &seed,
+                oh_len,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                tm,
+                None,
+                Some(oh_active),
+            );
+            assert!(main_p.stages[0].layout.active_m < main_p.stages[0].layout.m_i);
+            let aux_p = KestrelParams::setup_with_tail_mode(
+                &seed,
+                aux_len,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                tm,
+            );
+            let plan = plan_fused_stage0(&main_p, &[&aux_p]).expect("fused plan must succeed");
+            let ov = if plan.joint_out_polys > main_p.stages[0].layout.out_polys {
+                Some(KestrelParams::setup_fused_continuation(
+                    &seed,
+                    plan.joint_out_polys,
+                    KestrelProfile::Profile160,
+                    tm,
+                ))
+            } else {
+                None
+            };
+            let main_st = commit_one_hot_inner(&main_p, &oh);
+            let aux_st = commit_inner(&aux_p, &aux_w);
+            let pf = open_fused_one_hot_with_seed_ext_inner(
+                &main_p,
+                ov.as_ref(),
+                &main_st,
+                &oh,
+                &r_oh,
+                claim_oh,
+                &[FusedAuxOpenItem {
+                    params: &aux_p,
+                    state: &aux_st,
+                    witness: &aux_w,
+                    r_query: &r_aux,
+                    claim: claim_aux,
+                }],
+                &ext_seed,
+            );
+            let bytes = pf.to_bytes();
+            let dec = KestrelProof::from_bytes_fused(&bytes, &main_p, &plan, ov.as_ref())
+                .expect("fused active_m decode");
+            let v_items = [FusedAuxVerifyItem {
+                params: &aux_p,
+                commitment: &aux_st.commitment,
+                r_query: &r_aux,
+                claim: claim_aux,
+            }];
+            verify_fused_with_seed_ext_inner(
+                &main_p,
+                ov.as_ref(),
+                &main_st.commitment,
+                &r_oh,
+                claim_oh,
+                &v_items,
+                &dec,
+                &ext_seed,
+            )
+            .expect("fused active_m verify");
+            assert!(
+                verify_fused_with_seed_ext_inner(
+                    &main_p,
+                    ov.as_ref(),
+                    &main_st.commitment,
+                    &r_oh,
+                    claim_oh.add(Q64Ext::ONE),
+                    &v_items,
+                    &dec,
+                    &ext_seed,
+                )
+                .is_err()
+            );
+        }
+    }
 }

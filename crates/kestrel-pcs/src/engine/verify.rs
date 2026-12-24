@@ -247,7 +247,7 @@ fn verify_inner_impl(
             && (params.compact_tail.is_some()
                 || params.compact32_tail.is_some()
                 || params.ultra_tail.is_some());
-        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.active_m);
 
         enum NextProj {
             None,
@@ -538,7 +538,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             && (params.compact_tail.is_some()
                 || params.compact32_tail.is_some()
                 || params.ultra_tail.is_some());
-        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.active_m);
 
         enum NextProj {
             None,

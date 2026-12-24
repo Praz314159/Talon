@@ -17,7 +17,7 @@ use crate::bridge::{
     fold_and_decompose_w_view, hash_q64_nodes, hash_z_polys_q64, prove_stage_y_w,
 };
 use crate::flat_ajtai::FlatWitness;
-use crate::gadget::decompose_i32_poly_b16;
+use crate::gadget::{KR_ELL_G, decompose_i32_poly_b16};
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
     KestrelTailKnReset, KestrelTailRoundProof,
@@ -87,12 +87,28 @@ pub fn open_split_with_seed_inner(
         !params.stages.is_empty(),
         "open_split requires at least one 2-tier outer stage"
     );
-    let mut t_a = Vec::with_capacity(left.stage0_t_hat_a.len() + right.stage0_t_hat_a.len());
+    let lay0 = &params.stages[0].layout;
+    let half_m = lay0.m_i / 2;
+    assert!(
+        lay0.active_m >= half_m,
+        "open_split requires Stage-0 active_m ({}) >= m_i / 2 ({half_m})",
+        lay0.active_m
+    );
+    let right_active_m = lay0.active_m - half_m;
+    let right_ta_len = right_active_m * lay0.kappa_a * KR_ELL_G * R128_D;
+    let right_tb_len = right_active_m * lay0.kappa_b_pad * KR_ELL_G * R128_D;
+    assert!(
+        right.stage0_t_hat_a[right_ta_len..].iter().all(|&x| x == 0)
+            && right.stage0_t_hat_b[right_tb_len..].iter().all(|&x| x == 0),
+        "open_split: right half has non-zero entries beyond Stage-0 active_m ({})",
+        lay0.active_m
+    );
+    let mut t_a = Vec::with_capacity(left.stage0_t_hat_a.len() + right_ta_len);
     t_a.extend_from_slice(&left.stage0_t_hat_a);
-    t_a.extend_from_slice(&right.stage0_t_hat_a);
-    let mut t_b = Vec::with_capacity(left.stage0_t_hat_b.len() + right.stage0_t_hat_b.len());
+    t_a.extend_from_slice(&right.stage0_t_hat_a[..right_ta_len]);
+    let mut t_b = Vec::with_capacity(left.stage0_t_hat_b.len() + right_tb_len);
     t_b.extend_from_slice(&left.stage0_t_hat_b);
-    t_b.extend_from_slice(&right.stage0_t_hat_b);
+    t_b.extend_from_slice(&right.stage0_t_hat_b[..right_tb_len]);
     let combined_state = KestrelCommitState {
         commitment: KestrelCommitment {
             root: left.root.clone(),
@@ -321,36 +337,56 @@ fn open_inner_impl(
         let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
 
         // CRIT-1: commit & absorb `u_z = B_z * z_hat` STRICTLY BEFORE sampling `fold_c`!
+        let act_sc = lay.active_m * lay.r_i * R128_D;
         let zs = match &source {
-            Stage0Source::Dense(w) => compute_stage_zs(w, lay.r_i, lay.m_i, r_poly),
+            Stage0Source::Dense(w) => {
+                if lay.active_m < lay.m_i {
+                    assert!(
+                        w[act_sc..].iter().all(|&x| x == 0),
+                        "open: dense witness has non-zero entry beyond Stage-0 active_m ({})",
+                        lay.active_m
+                    );
+                }
+                compute_stage_zs(&w[..act_sc], lay.r_i, lay.active_m, r_poly)
+            }
             Stage0Source::DenseI8(w) => {
-                compute_stage_zs_view(FlatWitness::I8(w), lay.r_i, lay.m_i, r_poly)
+                if lay.active_m < lay.m_i {
+                    assert!(
+                        w[act_sc..].iter().all(|&x| x == 0),
+                        "open: i8 witness has non-zero entry beyond Stage-0 active_m ({})",
+                        lay.active_m
+                    );
+                }
+                compute_stage_zs_view(FlatWitness::I8(&w[..act_sc]), lay.r_i, lay.active_m, r_poly)
             }
             Stage0Source::DenseI32B16(w) => {
+                assert_eq!(lay.active_m, lay.m_i, "I32B16 requires active_m == m_i");
                 compute_stage_zs_view(FlatWitness::I32B16(w), lay.r_i, lay.m_i, r_poly)
             }
-            Stage0Source::OneHot(oh) => compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, r_poly),
+            Stage0Source::OneHot(oh) => {
+                compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, lay.active_m, r_poly)
+            }
         };
         let z_hat = decompose_zs(&zs);
         let u_z = st0.b_z_tree.commit_i64(&z_hat);
         u_z.absorb_into(b"u_z", &mut tr);
 
-        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.active_m);
 
         let w_hat = match &source {
             Stage0Source::Dense(w) => fold_and_decompose_w(
-                w,
+                &w[..act_sc],
                 lay.r_i,
-                lay.m_i,
+                lay.active_m,
                 &cs,
                 lay.ell_w,
                 lay.ell_w_pad,
                 &st0.a_tree.ntt,
             ),
             Stage0Source::DenseI8(w) => fold_and_decompose_w_view(
-                FlatWitness::I8(w),
+                FlatWitness::I8(&w[..act_sc]),
                 lay.r_i,
-                lay.m_i,
+                lay.active_m,
                 &cs,
                 lay.ell_w,
                 lay.ell_w_pad,

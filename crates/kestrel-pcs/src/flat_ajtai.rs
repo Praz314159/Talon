@@ -1194,11 +1194,12 @@ pub(crate) fn flat_expand_transpose_split_q64(
     alpha_left: &[Q64Ext],
     alpha_right: &[Q64Ext],
 ) -> Vec<Q64Ext> {
-    flat_expand_transpose_split_masked_q64(
+    flat_expand_transpose_split_prefix_masked_q64(
         key,
         ntt,
         ifma_ntt,
         kappa,
+        half_polys,
         half_polys,
         alpha_left,
         alpha_right,
@@ -1217,6 +1218,32 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
     alpha_right: &[Q64Ext],
     mask: Option<(usize, usize)>,
 ) -> Vec<Q64Ext> {
+    flat_expand_transpose_split_prefix_masked_q64(
+        key,
+        ntt,
+        ifma_ntt,
+        kappa,
+        half_polys,
+        half_polys,
+        alpha_left,
+        alpha_right,
+        mask,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flat_expand_transpose_split_prefix_masked_q64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    half_polys: usize,
+    right_polys: usize,
+    alpha_left: &[Q64Ext],
+    alpha_right: &[Q64Ext],
+    mask: Option<(usize, usize)>,
+) -> Vec<Q64Ext> {
+    debug_assert!(right_polys <= half_polys);
     debug_assert_eq!(alpha_left.len(), kappa * R128_D);
     debug_assert_eq!(alpha_right.len(), kappa * R128_D);
     let mask_active = mask.filter(|&(act, st)| act < st);
@@ -1248,6 +1275,7 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
             {
                 return ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
             }
+            let do_right = j < right_polys;
             let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
             for k in 0..kappa {
                 raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
@@ -1279,19 +1307,25 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
                     ifma.ifma_ntt128_fwd(&mut m_adj, plan);
                     ifma.ifma_deferred_mac_128(&mut l0_lo, &mut l0_hi, &m_adj, &l0_ntt[r][k]);
                     ifma.ifma_deferred_mac_128(&mut l1_lo, &mut l1_hi, &m_adj, &l1_ntt[r][k]);
-                    ifma.ifma_deferred_mac_128(&mut r0_lo, &mut r0_hi, &m_adj, &r0_ntt[r][k]);
-                    ifma.ifma_deferred_mac_128(&mut r1_lo, &mut r1_hi, &m_adj, &r1_ntt[r][k]);
+                    if do_right {
+                        ifma.ifma_deferred_mac_128(&mut r0_lo, &mut r0_hi, &m_adj, &r0_ntt[r][k]);
+                        ifma.ifma_deferred_mac_128(&mut r1_lo, &mut r1_hi, &m_adj, &r1_ntt[r][k]);
+                    }
                 }
                 for i in 0..R128_D {
                     lc0[r][i] = reduce_ifma_acc(l0_lo[i], l0_hi[i], plan.p, plan.c);
                     lc1[r][i] = reduce_ifma_acc(l1_lo[i], l1_hi[i], plan.p, plan.c);
-                    rc0[r][i] = reduce_ifma_acc(r0_lo[i], r0_hi[i], plan.p, plan.c);
-                    rc1[r][i] = reduce_ifma_acc(r1_lo[i], r1_hi[i], plan.p, plan.c);
                 }
                 ifma.ifma_ntt128_inv(&mut lc0[r], plan);
                 ifma.ifma_ntt128_inv(&mut lc1[r], plan);
-                ifma.ifma_ntt128_inv(&mut rc0[r], plan);
-                ifma.ifma_ntt128_inv(&mut rc1[r], plan);
+                if do_right {
+                    for i in 0..R128_D {
+                        rc0[r][i] = reduce_ifma_acc(r0_lo[i], r0_hi[i], plan.p, plan.c);
+                        rc1[r][i] = reduce_ifma_acc(r1_lo[i], r1_hi[i], plan.p, plan.c);
+                    }
+                    ifma.ifma_ntt128_inv(&mut rc0[r], plan);
+                    ifma.ifma_ntt128_inv(&mut rc1[r], plan);
+                }
             }
             let mut pl = [Q64Ext::ZERO; R128_D];
             let mut pr = [Q64Ext::ZERO; R128_D];
@@ -1300,10 +1334,14 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
                     c0: crt_ifma3_to_q(lc0[0][i], lc0[1][i], lc0[2][i]),
                     c1: crt_ifma3_to_q(lc1[0][i], lc1[1][i], lc1[2][i]),
                 };
-                pr[i] = Q64Ext {
-                    c0: crt_ifma3_to_q(rc0[0][i], rc0[1][i], rc0[2][i]),
-                    c1: crt_ifma3_to_q(rc1[0][i], rc1[1][i], rc1[2][i]),
-                };
+            }
+            if do_right {
+                for i in 0..R128_D {
+                    pr[i] = Q64Ext {
+                        c0: crt_ifma3_to_q(rc0[0][i], rc0[1][i], rc0[2][i]),
+                        c1: crt_ifma3_to_q(rc1[0][i], rc1[1][i], rc1[2][i]),
+                    };
+                }
             }
             (pl, pr)
         };
@@ -1312,11 +1350,13 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
         } else {
             (0..half_polys).map(eval_pair).collect()
         };
-        let mut flat = vec![Q64Ext::ZERO; 2 * half_polys * R128_D];
+        let mut flat = vec![Q64Ext::ZERO; (half_polys + right_polys) * R128_D];
         let right_base = half_polys * R128_D;
         for (j, (pl, pr)) in pairs.into_iter().enumerate() {
             flat[j * R128_D..(j + 1) * R128_D].copy_from_slice(&pl);
-            flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+            if j < right_polys {
+                flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+            }
         }
         return flat;
     }
@@ -1342,17 +1382,24 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
         {
             return ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
         }
+        let do_right = j < right_polys;
         let mut acc_l = [[0u64; R128_D]; 8];
         let mut acc_r = [[0u64; R128_D]; 8];
         for k in 0..kappa {
             let adj = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
             let (ap1, ap2) = ntt.precompute_q(&adj);
             ntt_ext_mac_dual(&mut acc_l, &ap1, &ap2, &al_ntt[k]);
-            ntt_ext_mac_dual(&mut acc_r, &ap1, &ap2, &ar_ntt[k]);
+            if do_right {
+                ntt_ext_mac_dual(&mut acc_r, &ap1, &ap2, &ar_ntt[k]);
+            }
         }
         (
             intt_ext_poly_dual(ntt, &mut acc_l),
-            intt_ext_poly_dual(ntt, &mut acc_r),
+            if do_right {
+                intt_ext_poly_dual(ntt, &mut acc_r)
+            } else {
+                [Q64Ext::ZERO; R128_D]
+            },
         )
     };
     let pairs: Vec<([Q64Ext; R128_D], [Q64Ext; R128_D])> = if half_polys >= 8 {
@@ -1360,11 +1407,13 @@ pub(crate) fn flat_expand_transpose_split_masked_q64(
     } else {
         (0..half_polys).map(eval_pair).collect()
     };
-    let mut flat = vec![Q64Ext::ZERO; 2 * half_polys * R128_D];
+    let mut flat = vec![Q64Ext::ZERO; (half_polys + right_polys) * R128_D];
     let right_base = half_polys * R128_D;
     for (j, (pl, pr)) in pairs.into_iter().enumerate() {
         flat[j * R128_D..(j + 1) * R128_D].copy_from_slice(&pl);
-        flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+        if j < right_polys {
+            flat[right_base + j * R128_D..right_base + (j + 1) * R128_D].copy_from_slice(&pr);
+        }
     }
     flat
 }

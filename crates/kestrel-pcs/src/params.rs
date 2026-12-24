@@ -119,6 +119,9 @@ pub struct KestrelStageLayout {
     pub in_polys: usize,
     pub r_i: usize,
     pub m_i: usize,
+    /// Number of active leading columns (`1 <= active_m <= m_i`); columns `active_m..m_i` are
+    /// structurally zero and omitted from `t_block`, `tb_block`, and `z_block`.
+    pub active_m: usize,
     pub ell_w: usize,
     pub ell_w_pad: usize,
     /// Output commitment rank $\kappa$ of $\bm B_i$ / $\bm u_i$ (`profile.kappa()`).
@@ -173,12 +176,34 @@ impl KestrelStageLayout {
         ell_w: usize,
         beta_w_override: Option<u128>,
     ) -> Self {
+        Self::choose_with_ranks_and_active(
+            in_polys,
+            kappa,
+            kappa_a_mat,
+            ell_w,
+            beta_w_override,
+            None,
+        )
+    }
+
+    /// Choose optimal power-of-2 `(r_i, m_i)` with optional non-power-of-2 active input prefix
+    /// `active_in_polys` (`1 <= active_in_polys <= in_polys`), shrinking `t_block`, `tb_block`,
+    /// and `z_block` to `active_m = ceil(active_in_polys / r_i)` columns.
+    pub fn choose_with_ranks_and_active(
+        in_polys: usize,
+        kappa: usize,
+        kappa_a_mat: usize,
+        ell_w: usize,
+        beta_w_override: Option<u128>,
+        active_in_polys: Option<usize>,
+    ) -> Self {
         assert!(in_polys.is_power_of_two() && in_polys >= 4);
         assert!(
             (1..=KR_ELL_G).contains(&ell_w),
             "ell_w must lie in 1..=KR_ELL_G"
         );
         assert!(kappa_a_mat >= kappa && kappa_a_mat >= 4);
+        let act_in = active_in_polys.unwrap_or(in_polys).clamp(1, in_polys);
         let kappa_a = kappa_a_mat.min(4);
         let kappa_b = kappa_a_mat.saturating_sub(4);
         let kappa_b_pad = if kappa_b == 0 {
@@ -189,71 +214,104 @@ impl KestrelStageLayout {
         let ell_w_pad = ell_w.next_power_of_two();
         let log_in = in_polys.trailing_zeros() as usize;
 
-        let mut best: Option<(usize, usize, usize, usize)> = None;
+        let place_blocks = |r_i: usize,
+                            m_i: usize,
+                            active_m: usize|
+         -> (usize, PolyBlock, PolyBlock, Option<PolyBlock>, PolyBlock) {
+            let w_sz = r_i * ell_w_pad;
+            let ta_unit = kappa_a * KR_ELL_G;
+            let tb_unit = kappa_b_pad * KR_ELL_G;
+            let z_unit = 2 * KR_ELL_G;
+            let ta_sz = active_m * ta_unit;
+            let tb_sz = active_m * tb_unit;
+            let z_sz = active_m * z_unit;
+
+            let mut w_block = PolyBlock {
+                offset: 0,
+                size: w_sz,
+                log_size: w_sz.trailing_zeros() as usize,
+            };
+            let mut t_block = PolyBlock {
+                offset: 0,
+                size: ta_sz,
+                log_size: ta_sz.trailing_zeros() as usize,
+            };
+            let mut z_block = PolyBlock {
+                offset: 0,
+                size: z_sz,
+                log_size: z_sz.trailing_zeros() as usize,
+            };
+            let mut tb_block = if tb_sz > 0 {
+                Some(PolyBlock {
+                    offset: 0,
+                    size: tb_sz,
+                    log_size: tb_sz.trailing_zeros() as usize,
+                })
+            } else {
+                None
+            };
+
+            let mut cursor = 0usize;
+            if active_m == m_i {
+                let mut order: Vec<(u8, usize)> = vec![(0, w_sz), (1, ta_sz), (2, z_sz)];
+                if tb_sz > 0 {
+                    order.push((3, tb_sz));
+                }
+                order.sort_by_key(|b| std::cmp::Reverse(b.1));
+                for (id, sz) in order {
+                    debug_assert_eq!(cursor % sz, 0);
+                    match id {
+                        0 => w_block.offset = cursor,
+                        1 => t_block.offset = cursor,
+                        2 => z_block.offset = cursor,
+                        3 => tb_block.as_mut().unwrap().offset = cursor,
+                        _ => unreachable!(),
+                    }
+                    cursor += sz;
+                }
+            } else {
+                // Place power-of-2 `w_block` at offset 0, then pack `(t, tb, z)` by descending
+                // power-of-2 column unit (`32`, `kappa_b_pad * 8`, `16`) so each block's offset
+                // is naturally aligned to its column unit with zero gap whenever `w_sz >= 32`.
+                w_block.offset = 0;
+                cursor = w_sz;
+                let mut cols: Vec<(u8, usize, usize)> =
+                    vec![(1, ta_unit, ta_sz), (2, z_unit, z_sz)];
+                if tb_sz > 0 {
+                    cols.push((3, tb_unit, tb_sz));
+                }
+                cols.sort_by_key(|b| std::cmp::Reverse((b.1, b.2)));
+                for (id, unit, sz) in cols {
+                    cursor = cursor.next_multiple_of(unit);
+                    match id {
+                        1 => t_block.offset = cursor,
+                        2 => z_block.offset = cursor,
+                        3 => tb_block.as_mut().unwrap().offset = cursor,
+                        _ => unreachable!(),
+                    }
+                    cursor += sz;
+                }
+            }
+            (cursor, w_block, t_block, tb_block, z_block)
+        };
+
+        let mut best: Option<(usize, usize, usize, usize, usize)> = None;
         for log_m in 1..log_in {
             let m_i = 1usize << log_m;
             let r_i = in_polys / m_i;
-            let w_sz = r_i * ell_w_pad;
-            let ta_sz = m_i * kappa_a * KR_ELL_G;
-            let tb_sz = m_i * kappa_b_pad * KR_ELL_G;
-            let z_sz = m_i * 2 * KR_ELL_G;
-            let active = w_sz + ta_sz + tb_sz + z_sz;
+            let active_m = act_in.div_ceil(r_i).min(m_i).max(1);
+            let (active, _, _, _, _) = place_blocks(r_i, m_i, active_m);
             let out = active.next_power_of_two();
             let better = match best {
                 None => true,
-                Some((b_out, b_act, _, _)) => out < b_out || (out == b_out && active < b_act),
+                Some((b_out, b_act, _, _, _)) => out < b_out || (out == b_out && active < b_act),
             };
             if better {
-                best = Some((out, active, r_i, m_i));
+                best = Some((out, active, r_i, m_i, active_m));
             }
         }
-        let (out_polys, active_polys, r_i, m_i) = best.unwrap();
-        let w_sz = r_i * ell_w_pad;
-        let ta_sz = m_i * kappa_a * KR_ELL_G;
-        let tb_sz = m_i * kappa_b_pad * KR_ELL_G;
-        let z_sz = m_i * 2 * KR_ELL_G;
-
-        let mut order: Vec<(u8, usize)> = vec![(0, w_sz), (1, ta_sz), (2, z_sz)];
-        if tb_sz > 0 {
-            order.push((3, tb_sz));
-        }
-        order.sort_by_key(|b| std::cmp::Reverse(b.1));
-        let mut cursor = 0usize;
-        let mut w_block = PolyBlock {
-            offset: 0,
-            size: w_sz,
-            log_size: w_sz.trailing_zeros() as usize,
-        };
-        let mut t_block = PolyBlock {
-            offset: 0,
-            size: ta_sz,
-            log_size: ta_sz.trailing_zeros() as usize,
-        };
-        let mut z_block = PolyBlock {
-            offset: 0,
-            size: z_sz,
-            log_size: z_sz.trailing_zeros() as usize,
-        };
-        let mut tb_block = if tb_sz > 0 {
-            Some(PolyBlock {
-                offset: 0,
-                size: tb_sz,
-                log_size: tb_sz.trailing_zeros() as usize,
-            })
-        } else {
-            None
-        };
-        for (id, sz) in order {
-            debug_assert_eq!(cursor % sz, 0);
-            match id {
-                0 => w_block.offset = cursor,
-                1 => t_block.offset = cursor,
-                2 => z_block.offset = cursor,
-                3 => tb_block.as_mut().unwrap().offset = cursor,
-                _ => unreachable!(),
-            }
-            cursor += sz;
-        }
+        let (out_polys, active_polys, r_i, m_i, active_m) = best.unwrap();
+        let (cursor, w_block, t_block, tb_block, z_block) = place_blocks(r_i, m_i, active_m);
         debug_assert_eq!(cursor, active_polys);
 
         let active_scalars = (active_polys * R128_D) as f64;
@@ -272,6 +330,7 @@ impl KestrelStageLayout {
             in_polys,
             r_i,
             m_i,
+            active_m,
             ell_w,
             ell_w_pad,
             kappa,
@@ -482,6 +541,34 @@ impl KestrelParams {
             stage1_kn_beta,
             requested_tail_mode,
             stage0_beta_w,
+            None,
+            false,
+        )
+    }
+
+    /// Setup with an explicit Stage-0 active witness scalar count `stage0_active_scalars <= m_len`
+    /// (entries `[stage0_active_scalars .. m_len)` structurally zero), shrinking Stage 0's column
+    /// blocks to `active_m = ceil(active_in_polys / r_0)` non-power-of-2 columns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_with_tail_mode_and_active(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+        requested_tail_mode: TailMode,
+        stage0_beta_w: Option<u128>,
+        stage0_active_scalars: Option<usize>,
+    ) -> Self {
+        Self::setup_inner(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            requested_tail_mode,
+            stage0_beta_w,
+            stage0_active_scalars,
             false,
         )
     }
@@ -505,10 +592,12 @@ impl KestrelParams {
             None,
             requested_tail_mode,
             None,
+            None,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn setup_inner(
         seed: &[u8; 32],
         m_len: usize,
@@ -517,6 +606,7 @@ impl KestrelParams {
         stage1_kn_beta: Option<u128>,
         requested_tail_mode: TailMode,
         stage0_beta_w: Option<u128>,
+        stage0_active_scalars: Option<usize>,
         allow_unpadded_single_stage_handoff: bool,
     ) -> Self {
         assert!(m_len.is_power_of_two() && m_len >= 4096);
@@ -553,9 +643,21 @@ impl KestrelParams {
         let mut cur_polys = m_len / R128_D;
         let mut raw_layouts = Vec::new();
         let mut st_idx = 0usize;
+        let stage0_active_in_polys = stage0_active_scalars.map(|s| {
+            assert!(
+                s >= 1 && s <= m_len,
+                "stage0_active_scalars ({s}) must lie in 1..={m_len}"
+            );
+            s.div_ceil(R128_D)
+        });
         while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
             let bw_ov = if st_idx == 0 { stage0_beta_w } else { None };
+            let act_in = if st_idx == 0 {
+                stage0_active_in_polys
+            } else {
+                None
+            };
             let (kappa_a_mat, y_w_2l_ok) = if ell_w > 1 {
                 let bw =
                     bw_ov.unwrap_or_else(|| KestrelStageLayout::default_beta_w(cur_polys, ell_w));
@@ -565,8 +667,9 @@ impl KestrelParams {
                 let k_2l = min_kappa_q64_from(kappa, ext_a_2l.max(2.0).log2(), min_cl, min_pq);
                 (k_1l, k_2l == k_1l)
             } else {
-                let probe =
-                    KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
+                let probe = KestrelStageLayout::choose_with_ranks_and_active(
+                    cur_polys, kappa, kappa, ell_w, None, act_in,
+                );
                 // `Fanned` and `Tucked` both use 2-level `Bin1Proj2Level` (`S_proj = 6`) on
                 // non-final outer stages (and `<= 10` on single-stage `UltraTail` or `5` on
                 // single-stage 1-level `KN` when `m_len <= 2^22`), so sizing `kappa_a_mat` with
@@ -583,8 +686,14 @@ impl KestrelParams {
                     false,
                 )
             };
-            let mut layout =
-                KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa_a_mat, ell_w, bw_ov);
+            let mut layout = KestrelStageLayout::choose_with_ranks_and_active(
+                cur_polys,
+                kappa,
+                kappa_a_mat,
+                ell_w,
+                bw_ov,
+                act_in,
+            );
             layout.y_w_use_2level = y_w_2l_ok && (layout.r_i * R128_D >= 65_536);
             if layout.out_polys >= cur_polys {
                 break;
@@ -848,12 +957,17 @@ impl KestrelParams {
                 l.in_polys,
                 l.r_i,
                 l.m_i,
+                l.active_m,
                 l.ell_w,
                 l.kappa,
                 l.kappa_a_mat,
                 l.kappa_z,
                 l.active_polys,
                 l.out_polys,
+                l.w_block.offset,
+                l.t_block.offset,
+                l.tb_block.map_or(0, |b| b.offset),
+                l.z_block.offset,
             ] {
                 sh.absorb(&(v as u64).to_le_bytes());
             }

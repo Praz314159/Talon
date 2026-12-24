@@ -18,14 +18,16 @@ use talon_math::projections::kane_nelson::{
 use talon_math::transcript::{Shake256, Transcript};
 
 use crate::bridge::{
-    Bin1WState, SparseOneHotWitness, build_bridge_linear_vec_core, commit_2tier_stage,
-    compute_stage_zs, compute_stage_zs_one_hot, decompose_zs, eval_bridge_linear_at_core,
-    fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes, prove_stage_y_w,
-    verify_stage_y_w,
+    Bin1WState, SparseOneHotWitness, build_block_col_eq, build_bridge_linear_vec_core,
+    commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot, decompose_zs,
+    eval_bridge_linear_at_core, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
+    prove_stage_y_w, verify_stage_y_w,
 };
 use crate::engine::{open_remaining_stages_and_tail, verify_remaining_stages_and_tail};
 use crate::error::VerifyError;
-use crate::gadget::{check_bin1_norm, check_l2_and_linf_bound, eval_eq_bits_q64, is_canon_q64_ext};
+use crate::gadget::{
+    KR_ELL_G, check_bin1_norm, check_l2_and_linf_bound, eval_eq_bits_q64, is_canon_q64_ext,
+};
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
     TailMode, min_kappa_q64_z,
@@ -408,7 +410,8 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
         plan.joint_u_z_kappa,
         lay0.z_block.size,
     );
-    let zs_main = compute_stage_zs_one_hot(main_witness, lay0.r_i, lay0.m_i, r0_poly);
+    let zs_main =
+        compute_stage_zs_one_hot(main_witness, lay0.r_i, lay0.m_i, lay0.active_m, r0_poly);
     let z_hat_main = decompose_zs(&zs_main);
     let mut u_z_joint = b_z_main.commit_i64(&z_hat_main);
 
@@ -419,7 +422,14 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             let lay_a = &st_a.layout;
             let log_ra = lay_a.r_i.trailing_zeros() as usize;
             let ra_poly = &a.r_query[R128_LOG_D..R128_LOG_D + log_ra];
-            let zs_a = compute_stage_zs(a.witness, lay_a.r_i, lay_a.m_i, ra_poly);
+            let act_a_sc = lay_a.active_m * lay_a.r_i * R128_D;
+            if lay_a.active_m < lay_a.m_i {
+                assert!(
+                    a.witness[act_a_sc..].iter().all(|&x| x == 0),
+                    "open_fused: aux witness has non-zero entry beyond active_m"
+                );
+            }
+            let zs_a = compute_stage_zs(&a.witness[..act_a_sc], lay_a.r_i, lay_a.active_m, ra_poly);
             let z_hat_a = decompose_zs(&zs_a);
             let b_z_a = Q64TreeAjtai::setup_flat_stream(
                 main_params.ntt.clone(),
@@ -436,7 +446,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     }
     u_z_joint.absorb_into(b"u_z_joint", &mut tr);
 
-    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.m_i);
+    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.active_m);
     let w_hat_main = fold_and_decompose_w_one_hot(
         main_witness,
         lay0.r_i,
@@ -470,11 +480,12 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             let lay_a = &st_a.layout;
             let (_, z_hat_a) = az_opt.as_ref().unwrap();
 
-            let cs_a = Challenge128::sample_vec(&mut tr, b"fold_c_aux", lay_a.m_i);
+            let cs_a = Challenge128::sample_vec(&mut tr, b"fold_c_aux", lay_a.active_m);
+            let act_a_sc = lay_a.active_m * lay_a.r_i * R128_D;
             let w_hat_a = fold_and_decompose_w(
-                a.witness,
+                &a.witness[..act_a_sc],
                 lay_a.r_i,
-                lay_a.m_i,
+                lay_a.active_m,
                 &cs_a,
                 lay_a.ell_w,
                 lay_a.ell_w_pad,
@@ -936,7 +947,7 @@ pub fn verify_fused_with_seed_ext_inner(
         plan.joint_u_z_kappa,
         lay0.z_block.size,
     );
-    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.m_i);
+    let cs_main = Challenge128::sample_vec(&mut tr, b"fold_c_main", lay0.active_m);
 
     let mut aux_cs: Vec<Option<Vec<Challenge128>>> = Vec::with_capacity(aux_items.len());
     let mut aux_b_zs: Vec<Option<Q64TreeAjtai>> = Vec::with_capacity(aux_items.len());
@@ -953,7 +964,7 @@ pub fn verify_fused_with_seed_ext_inner(
             aux_cs.push(Some(Challenge128::sample_vec(
                 &mut tr,
                 b"fold_c_aux",
-                lay_a.m_i,
+                lay_a.active_m,
             )));
         } else {
             aux_b_zs.push(None);
@@ -1216,14 +1227,32 @@ pub fn verify_fused_with_seed_ext_inner(
     let bin1_w_m_pair = bin1_w_m_state.as_ref().map(|s| s.as_proj());
 
     let eval_main_joint_bz = || -> Q64Ext {
-        let zb = lay0.z_block.log_size;
-        let z_blk_eq = eval_eq_bits_q64(&r_next_poly[zb..log_main_out], lay0.z_block.offset >> zb);
-        let mut r_bz = Vec::with_capacity(R128_LOG_D + zb);
-        r_bz.extend_from_slice(r_next_coeff);
-        r_bz.extend_from_slice(&r_next_poly[..zb]);
-        gm4.mul(main_blk_eq)
-            .mul(z_blk_eq)
-            .mul(b_z_main.eval_transpose_at_q64(&alpha_bz_joint, &r_bz))
+        if lay0.active_m < lay0.m_i {
+            let eq_next_coeff = build_eq_table_q64_lsb(r_next_coeff);
+            let (_, poly_eq) = build_block_col_eq(
+                &r_next_poly[..log_main_out],
+                lay0.z_block.offset,
+                2 * KR_ELL_G,
+                lay0.active_m,
+            );
+            gm4.mul(main_blk_eq)
+                .mul(b_z_main.eval_transpose_with_eq_q64(
+                    &alpha_bz_joint,
+                    &poly_eq,
+                    &eq_next_coeff,
+                    None,
+                ))
+        } else {
+            let zb = lay0.z_block.log_size;
+            let z_blk_eq =
+                eval_eq_bits_q64(&r_next_poly[zb..log_main_out], lay0.z_block.offset >> zb);
+            let mut r_bz = Vec::with_capacity(R128_LOG_D + zb);
+            r_bz.extend_from_slice(r_next_coeff);
+            r_bz.extend_from_slice(&r_next_poly[..zb]);
+            gm4.mul(main_blk_eq)
+                .mul(z_blk_eq)
+                .mul(b_z_main.eval_transpose_at_q64(&alpha_bz_joint, &r_bz))
+        }
     };
 
     let (main_b, aux_b) = par_join(
@@ -1336,15 +1365,32 @@ pub fn verify_fused_with_seed_ext_inner(
                                 )
                             },
                             || {
-                                let zb = lay_a.z_block.log_size;
-                                let z_blk_eq = eval_eq_bits_q64(
-                                    &r_next_poly[zb..slot.log_size],
-                                    lay_a.z_block.offset >> zb,
-                                );
-                                let mut r_bz = Vec::with_capacity(R128_LOG_D + zb);
-                                r_bz.extend_from_slice(r_next_coeff);
-                                r_bz.extend_from_slice(&r_next_poly[..zb]);
-                                z_blk_eq.mul(b_z_a.eval_transpose_at_q64(&alpha_bz_joint, &r_bz))
+                                if lay_a.active_m < lay_a.m_i {
+                                    let eq_next_coeff = build_eq_table_q64_lsb(r_next_coeff);
+                                    let (_, poly_eq) = build_block_col_eq(
+                                        &r_next_poly[..slot.log_size],
+                                        lay_a.z_block.offset,
+                                        2 * KR_ELL_G,
+                                        lay_a.active_m,
+                                    );
+                                    b_z_a.eval_transpose_with_eq_q64(
+                                        &alpha_bz_joint,
+                                        &poly_eq,
+                                        &eq_next_coeff,
+                                        None,
+                                    )
+                                } else {
+                                    let zb = lay_a.z_block.log_size;
+                                    let z_blk_eq = eval_eq_bits_q64(
+                                        &r_next_poly[zb..slot.log_size],
+                                        lay_a.z_block.offset >> zb,
+                                    );
+                                    let mut r_bz = Vec::with_capacity(R128_LOG_D + zb);
+                                    r_bz.extend_from_slice(r_next_coeff);
+                                    r_bz.extend_from_slice(&r_next_poly[..zb]);
+                                    z_blk_eq
+                                        .mul(b_z_a.eval_transpose_at_q64(&alpha_bz_joint, &r_bz))
+                                }
                             },
                         );
                         acc = acc
