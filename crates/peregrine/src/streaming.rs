@@ -252,7 +252,7 @@ impl Peregrine {
                 "peregrine: streaming sumcheck shape or canonicality mismatch",
             ));
         }
-        if proof.comm_w.root.kappa() != self.pcs_streaming.profile.kappa()
+        if proof.comm_w.root.kappa() != self.pcs_streaming.commit_kappa()
             || !proof.comm_w.root.is_canonical()
         {
             return Err(VerifyError::VerificationFailed(
@@ -664,7 +664,7 @@ impl Peregrine {
                 "peregrine: streaming_i16 proof shape or canonicality mismatch",
             ));
         }
-        if proof.comm_w.root.kappa() != self.pcs_streaming.profile.kappa()
+        if proof.comm_w.root.kappa() != self.pcs_streaming.commit_kappa()
             || !proof.comm_w.root.is_canonical()
         {
             return Err(VerifyError::VerificationFailed(

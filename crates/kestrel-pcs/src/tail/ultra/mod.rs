@@ -33,9 +33,9 @@ pub use wire::{UltraPreCommit, UltraTailProof, UltraWireBreakdown};
 use talon_math::ring::r64_q36::R64_SLOT_DEG;
 
 /// Candidate per-stage balanced decomposition bases `(ell_t, base_t)` covering `[-Q32_P/2, Q32_P/2]`
-/// exactly (`base_t^ell_t > Q32_P`): `(4, 257)`, `(5, 85)`, `(6, 41)`.
-pub(crate) const ULTRA_MAX_ELL_T: usize = 6;
-pub(crate) const ULTRA_BASE_CHOICES: [(usize, i64); 3] = [(4, 257), (5, 85), (6, 41)];
+/// exactly (`base_t^ell_t > Q32_P`): `(4, 257)`, `(5, 85)`, `(6, 41)`, `(7, 25)`.
+pub(crate) const ULTRA_MAX_ELL_T: usize = 7;
+pub(crate) const ULTRA_BASE_CHOICES: [(usize, i64); 4] = [(4, 257), (5, 85), (6, 41), (7, 25)];
 /// Number of independent base-field lifts for 128-bit soundness (`4 * 32 = 128` bits).
 pub(crate) const ULTRA_LIFTS: usize = 4;
 /// Number of non-constant base-field coefficients per $\K_0$ constant-term lift (`deg(K_0) - 1 = 7`).
@@ -322,17 +322,20 @@ mod tests {
             let bin1_next = Bin1Proj256::from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len);
             tr.absorb_bytes(b"u32_nn", &st_proof.y_nonce.to_le_bytes());
             absorb_kn_y(b"u32_yn", &st_proof.y_next, &mut tr);
-            let seed_w = tr.challenge_seed(b"u32_bw");
-            let _bin1_w =
-                Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
-            tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
-            absorb_kn_y(b"u32_yw", &st_proof.y_w, &mut tr);
+            let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] = if st.ell_w > 1 {
+                let seed_w = tr.challenge_seed(b"u32_bw");
+                let _bin1_w =
+                    Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
+                tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
+                absorb_kn_y(b"u32_yw", &st_proof.y_w, &mut tr);
+                let eta4_wv = challenge_base_u32_matrix(&mut tr, b"u32_eta4_w", BIN1_OUT);
+                std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]))
+            } else {
+                [[0u32; BIN1_OUT]; ULTRA_LIFTS]
+            };
             let eta4_v = challenge_base_u32_matrix(&mut tr, b"u32_eta4_n", BIN1_OUT);
             let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
                 std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
-            let eta4_wv = challenge_base_u32_matrix(&mut tr, b"u32_eta4_w", BIN1_OUT);
-            let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
-                std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]));
             absorb_lifts_hi(b"u32_pln", &st_proof.lifts_hi, &mut tr);
             let betas_v = challenge_q32_ext8_vec(&mut tr, b"u32_betn", ULTRA_LIFTS);
             let betas_next: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas_v[b]);
@@ -356,10 +359,12 @@ mod tests {
             rhs = rhs.add(g2.mul(z_rhs));
             let mut lift_sum = Q32Ext8::ZERO;
             for b in 0..ULTRA_LIFTS {
-                let ct = q32_add(
-                    dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next),
-                    dot_u32_i64_mod_q32(&eta4_w[b], &st_proof.y_w),
-                );
+                let ct_n = dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next);
+                let ct = if st.ell_w > 1 {
+                    q32_add(ct_n, dot_u32_i64_mod_q32(&eta4_w[b], &st_proof.y_w))
+                } else {
+                    ct_n
+                };
                 let mut p_c = [0u32; R64_SLOT_DEG];
                 p_c[0] = ct;
                 p_c[1..R64_SLOT_DEG].copy_from_slice(&st_proof.lifts_hi[b]);
@@ -384,9 +389,13 @@ mod tests {
             let b_ms = tb.elapsed().as_secs_f64() * 1e3;
 
             let ta = Instant::now();
-            let w_eq: Vec<Q32Ext8> = (0..st.n_i)
-                .map(|j| eq_active[2 * j].add(eq_active[2 * j + 1].scale(st.b_w as u32)))
-                .collect();
+            let w_eq: Vec<Q32Ext8> = if st.ell_w > 1 {
+                (0..st.n_i)
+                    .map(|j| eq_active[2 * j].add(eq_active[2 * j + 1].scale(st.b_w as u32)))
+                    .collect()
+            } else {
+                eq_active[..st.n_i].to_vec()
+            };
             let _ = st
                 .a_mat
                 .eval_transpose_weights_k0(&alpha_a, &eq_slot, &w_eq);

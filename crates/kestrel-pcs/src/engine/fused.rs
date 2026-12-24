@@ -230,6 +230,13 @@ pub fn plan_fused_stage0(
                 min_pq,
             )
             .max(st0.kappa_z);
+            if main_params.commit_kappa() < joint_u_z_kappa
+                || aux_params
+                    .iter()
+                    .any(|ap| ap.commit_kappa() < joint_u_z_kappa)
+            {
+                return None;
+            }
             return Some(FusedStage0Plan {
                 joint_out_polys,
                 slots,
@@ -765,7 +772,11 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
                 dst[az_off + i] = dst[az_off + i].add(gm4.mul(bz_a_t[i]));
             }
         } else {
-            let alpha_a = challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(
+                &mut tr,
+                b"aux_direct_alpha",
+                a.params.commit_kappa() * R128_D,
+            );
             let gamma_a = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
             let t_vec = a.params.tail.tree.expand_transpose_q64(&alpha_a);
             let eq_vec = build_eq_table_q64_lsb(a.r_query);
@@ -854,7 +865,7 @@ pub fn verify_fused_with_seed_ext_inner(
     ))?;
     let slots = &plan.slots;
     if main_r.len() != main_params.mu
-        || main_comm.root.kappa() != main_params.profile.kappa()
+        || main_comm.root.kappa() != main_params.commit_kappa()
         || !main_comm.root.is_canonical()
         || !main_r.iter().all(|&ri| is_canon_q64_ext(ri))
         || !is_canon_q64_ext(main_claim)
@@ -922,7 +933,7 @@ pub fn verify_fused_with_seed_ext_inner(
     }
     for a in aux_items {
         if a.r_query.len() != a.params.mu
-            || a.commitment.root.kappa() != a.params.profile.kappa()
+            || a.commitment.root.kappa() != a.params.commit_kappa()
             || !a.commitment.root.is_canonical()
             || !a.r_query.iter().all(|&ri| is_canon_q64_ext(ri))
             || !is_canon_q64_ext(a.claim)
@@ -1087,7 +1098,7 @@ pub fn verify_fused_with_seed_ext_inner(
             let expected_next_kappa = if cont_start < cont_params.stages.len() {
                 cont_params.stages[cont_start].layout.kappa
             } else {
-                cont_params.profile.kappa()
+                cont_params.tail.tree.kappa
             };
             if st0_proof.u_next_hash.is_some()
                 || st0_proof.u_next.kappa() != expected_next_kappa
@@ -1238,7 +1249,11 @@ pub fn verify_fused_with_seed_ext_inner(
                 gamma,
             });
         } else {
-            let alpha = challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
+            let alpha = challenge_q64_ext_vec(
+                &mut tr,
+                b"aux_direct_alpha",
+                a.params.commit_kappa() * R128_D,
+            );
             let gamma = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
             let term = a
                 .commitment
@@ -1255,7 +1270,7 @@ pub fn verify_fused_with_seed_ext_inner(
     }
 
     let mu_next = kn_n.trailing_zeros() as usize;
-    let (r_next, final_a, final_b) =
+    let (r_next, final_a, final_claim) =
         verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
             .map_err(VerifyError::SumcheckFailed)?;
 
@@ -1456,7 +1471,7 @@ pub fn verify_fused_with_seed_ext_inner(
     );
     let expected_b = main_b.add(aux_b);
 
-    if final_b != expected_b {
+    if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_fused: bridge sumcheck final_b mismatch",
         ));

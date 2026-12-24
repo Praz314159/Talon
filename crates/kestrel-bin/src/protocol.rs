@@ -939,9 +939,9 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
             "z1 length or canonicality mismatch",
         ));
     }
-    if commitment.u_left.kappa() != params.stage2.profile.kappa()
+    if commitment.u_left.kappa() != params.stage2.commit_kappa()
         || !commitment.u_left.is_canonical()
-        || proof.u_right.kappa() != params.stage2.profile.kappa()
+        || proof.u_right.kappa() != params.stage2.commit_kappa()
         || !proof.u_right.is_canonical()
     {
         return Err(VerifyError::InvalidDimension(
@@ -1071,7 +1071,7 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
     rhs = rhs.add(gamma_knt.mul(dot_eta_y(&eta_t, &proof.y_t_bin1)));
     rhs = rhs.add(gamma_knw.mul(dot_eta_y(&eta_w, &proof.y_w_bin1)));
 
-    let (r_b1, final_a, final_b) =
+    let (r_b1, final_a, final_claim) =
         verify_deg2_q64(rhs, lay.log_n2, &proof.bridge1_sc, &mut tr, b"kb_b1")
             .map_err(VerifyError::Bridge1SumcheckFailed)?;
     if final_a != proof.stage2_eval {
@@ -1226,7 +1226,7 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
         .add(eval_ew_scaled)
         .add(eval_knt)
         .add(eval_knw);
-    if final_b != expected_b {
+    if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
         return Err(VerifyError::Bridge1FinalEvalMismatch);
     }
 

@@ -842,13 +842,13 @@ pub(crate) fn fold_and_decompose_w_ultra(
     w: &[i64],
     n_i: usize,
     r_i: usize,
+    ell_w: usize,
     b_w: i64,
     cs: &[Challenge64],
 ) -> (Vec<i64>, Vec<i64>) {
     debug_assert_eq!(cs.len(), r_i.saturating_sub(1));
     let row_scalars = n_i * R64_D;
     let mut w_folded = vec![0i64; row_scalars];
-    let mut out = vec![0i64; n_i * 2 * R64_D];
     let fold_col = |j: usize, dst: &mut [i64]| {
         let mut folded = [0i64; R64_D];
         let lo0 = j * R64_D;
@@ -874,6 +874,10 @@ pub(crate) fn fold_and_decompose_w_ultra(
             fold_col(j, &mut w_folded[j * R64_D..(j + 1) * R64_D]);
         }
     }
+    if ell_w == 1 {
+        return (w_folded, Vec::new());
+    }
+    let mut out = vec![0i64; n_i * 2 * R64_D];
     for j in 0..n_i {
         let src = &w_folded[j * R64_D..(j + 1) * R64_D];
         let dst = &mut out[j * 2 * R64_D..(j + 1) * 2 * R64_D];
@@ -935,20 +939,31 @@ pub(crate) fn build_ultra_bridge_linear_grid(
         put(&mut l_grid, st.t_off + i, slot);
     }
 
-    // 2a & 3a. w_hat (`idx in 0 .. 2*n_i`)
+    // 2a & 3a. w_hat (`idx in 0 .. ell_w * n_i`)
     let a_trans = st.a_mat.expand_transpose_k0(alpha_a);
-    let bw_u32 = st.b_w as u32;
-    for j in 0..st.n_i {
-        let g2_eq = g2.mul(eq_col_cur[j]);
-        for d in 0..2usize {
-            let pw = if d == 0 { 1u32 } else { bw_u32 };
-            let s_a = gamma.scale(pw);
-            let s_z = g2_eq.scale(pw);
+    if st.ell_w == 1 {
+        for j in 0..st.n_i {
+            let g2_eq = g2.mul(eq_col_cur[j]);
             let mut v = [Q32Ext8::ZERO; R64_SLOTS];
             for s in 0..R64_SLOTS {
-                v[s] = a_trans[j][s].mul(s_a).add(alpha_z[s].mul(s_z));
+                v[s] = a_trans[j][s].mul(gamma).add(alpha_z[s].mul(g2_eq));
             }
-            put(&mut l_grid, j * 2 + d, &v);
+            put(&mut l_grid, j, &v);
+        }
+    } else {
+        let bw_u32 = st.b_w as u32;
+        for j in 0..st.n_i {
+            let g2_eq = g2.mul(eq_col_cur[j]);
+            for d in 0..2usize {
+                let pw = if d == 0 { 1u32 } else { bw_u32 };
+                let s_a = gamma.scale(pw);
+                let s_z = g2_eq.scale(pw);
+                let mut v = [Q32Ext8::ZERO; R64_SLOTS];
+                for s in 0..R64_SLOTS {
+                    v[s] = a_trans[j][s].mul(s_a).add(alpha_z[s].mul(s_z));
+                }
+                put(&mut l_grid, j * 2 + d, &v);
+            }
         }
     }
 
@@ -990,6 +1005,7 @@ pub(crate) fn build_ultra_bridge_linear_grid(
     l_grid
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_ultra_bridge_linear_at(
     ntt: &PartialNtt64Q32,
     st: &UltraStageParams,
@@ -1001,8 +1017,7 @@ pub(crate) fn eval_ultra_bridge_linear_at(
     alpha_z: &[Q32Ext8; R64_SLOTS],
     bin1_next: &Bin1Proj256,
     eta4_next: &[[u32; BIN1_OUT]; ULTRA_LIFTS],
-    bin1_w: &Bin1Proj256,
-    eta4_w: &[[u32; BIN1_OUT]; ULTRA_LIFTS],
+    bin1_w_opt: Option<(&Bin1Proj256, &[[u32; BIN1_OUT]; ULTRA_LIFTS])>,
     betas_next: &[Q32Ext8; ULTRA_LIFTS],
     gamma: Q32Ext8,
 ) -> Q32Ext8 {
@@ -1019,15 +1034,23 @@ pub(crate) fn eval_ultra_bridge_linear_at(
     let eq_col_cur = build_eq_table_q32_ext8_lsb(&cur_r[3..3 + log_n]);
     let g3_betas: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| g3.mul(betas_next[b]));
 
-    // Precompute `w_eq[j] = eq_active[2*j] + b_w * eq_active[2*j + 1]` once (`O(n_i)`) so
-    // `a_mat` and `bin1_w` execute concurrently alongside `b_mat` and `bin1_next`.
-    let bw_u32 = st.b_w as u32;
+    // Precompute `w_eq[j]` (`eq_active[j]` for `ell_w == 1`, or `eq_active[2*j] + b_w * eq_active[2*j+1]`
+    // for `ell_w == 2`) once so `a_mat` and optional `bin1_w` execute concurrently alongside `b_mat`/`bin1_next`.
     let mut w_eq = Vec::with_capacity(st.n_i);
     let mut w_col_dot = Q32Ext8::ZERO;
-    for j in 0..st.n_i {
-        let wj = eq_active[2 * j].add(eq_active[2 * j + 1].scale(bw_u32));
-        w_col_dot = w_col_dot.add(wj.mul(eq_col_cur[j]));
-        w_eq.push(wj);
+    if st.ell_w == 1 {
+        for j in 0..st.n_i {
+            let wj = eq_active[j];
+            w_col_dot = w_col_dot.add(wj.mul(eq_col_cur[j]));
+            w_eq.push(wj);
+        }
+    } else {
+        let bw_u32 = st.b_w as u32;
+        for j in 0..st.n_i {
+            let wj = eq_active[2 * j].add(eq_active[2 * j + 1].scale(bw_u32));
+            w_col_dot = w_col_dot.add(wj.mul(eq_col_cur[j]));
+            w_eq.push(wj);
+        }
     }
 
     let ((term_b, term_bin1), (term_a_rest, term_bw)) = par_join(
@@ -1089,7 +1112,12 @@ pub(crate) fn eval_ultra_bridge_linear_at(
                     }
                     sub.add(gamma.neg().mul(t_sum))
                 },
-                || bin1_w.eval_4base_lifts_at_k0(eta4_w, &g3_betas, &eq_slot, &w_eq, ntt),
+                || match bin1_w_opt {
+                    Some((bin1_w, eta4_w)) => {
+                        bin1_w.eval_4base_lifts_at_k0(eta4_w, &g3_betas, &eq_slot, &w_eq, ntt)
+                    }
+                    None => Q32Ext8::ZERO,
+                },
             )
         },
     );

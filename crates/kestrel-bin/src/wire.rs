@@ -38,7 +38,7 @@ impl KestrelBinCommitment {
         if ver != WIRE_VERSION {
             return Err(WireError::InvalidTag(ver).into());
         }
-        let u_left = Q64SisNode::read_from(&mut r, params.stage2.profile.kappa())?;
+        let u_left = Q64SisNode::read_from(&mut r, params.stage2.commit_kappa())?;
         r.finish()?;
         Ok(Self { u_left })
     }
@@ -79,7 +79,7 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         params: &KestrelBinParams<KAPPA_S, NP>,
     ) -> Result<Self, VerifyError> {
         let lay = &params.layout;
-        let kappa2 = params.stage2.profile.kappa();
+        let kappa2 = params.stage2.commit_kappa();
         let mut r = ByteReader::new(bytes);
 
         let magic = r.read_u8()?;

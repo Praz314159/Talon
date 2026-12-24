@@ -100,48 +100,33 @@ pub struct SumcheckRoundDeg2Q64 {
 pub struct SumcheckProofDeg2Q64 {
     pub rounds: Vec<SumcheckRoundDeg2Q64>,
     pub final_a: Q64Ext,
-    pub final_b: Q64Ext,
 }
 
 impl SumcheckProofDeg2Q64 {
     pub fn wire_bytes(&self) -> usize {
-        1 + (self.rounds.len() * 2 + 2) * Q64Ext::WIRE_BYTES
+        (self.rounds.len() * 2 + 1) * Q64Ext::WIRE_BYTES
     }
 
     pub fn write_to(&self, w: &mut crate::wire::ByteWriter) {
-        w.write_u8(self.rounds.len() as u8);
         for rd in &self.rounds {
             rd.g0.write_to(w);
             rd.g2.write_to(w);
         }
         self.final_a.write_to(w);
-        self.final_b.write_to(w);
     }
 
     pub fn read_from(
         r: &mut crate::wire::ByteReader<'_>,
         expected_rounds: usize,
     ) -> Result<Self, crate::error::WireError> {
-        let n_rounds = r.read_u8()? as usize;
-        if n_rounds != expected_rounds {
-            return Err(crate::error::WireError::LengthMismatch {
-                expected: expected_rounds,
-                got: n_rounds,
-            });
-        }
-        let mut rounds = Vec::with_capacity(n_rounds);
-        for _ in 0..n_rounds {
+        let mut rounds = Vec::with_capacity(expected_rounds);
+        for _ in 0..expected_rounds {
             let g0 = Q64Ext::read_from(r)?;
             let g2 = Q64Ext::read_from(r)?;
             rounds.push(SumcheckRoundDeg2Q64 { g0, g2 });
         }
         let final_a = Q64Ext::read_from(r)?;
-        let final_b = Q64Ext::read_from(r)?;
-        Ok(Self {
-            rounds,
-            final_a,
-            final_b,
-        })
+        Ok(Self { rounds, final_a })
     }
 }
 
@@ -514,16 +499,8 @@ pub fn prove_deg2_q64_small_active(
     }
 
     let final_a = a.first().copied().unwrap_or(Q64Ext::ZERO);
-    let final_b = b.first().copied().unwrap_or(Q64Ext::ZERO);
     final_a.absorb_into(label, tr);
-    (
-        SumcheckProofDeg2Q64 {
-            rounds,
-            final_a,
-            final_b,
-        },
-        chs,
-    )
+    (SumcheckProofDeg2Q64 { rounds, final_a }, chs)
 }
 
 /// Prove `sum_{x in {0,1}^mu} a(x) * b(x) = claim` in LSB-first order over `F_{q^2}`,
@@ -540,7 +517,9 @@ pub fn prove_deg2_q64_small(
     prove_deg2_q64_small_active(SmallSumcheckSlice::I64(a_small), b, mu, tr, label)
 }
 
-/// Verify a degree-2 sumcheck proof over `F_{q^2}`. Returns `(challenges, final_a, final_b)`.
+/// Verify a degree-2 sumcheck proof over `F_{q^2}`.
+/// Returns `(challenges, final_a, final_claim)`; the caller verifies
+/// `expected_b != Q64Ext::ZERO && final_a.mul(expected_b) == final_claim`.
 pub fn verify_deg2_q64(
     claim: Q64Ext,
     mu: usize,
@@ -552,7 +531,7 @@ pub fn verify_deg2_q64(
         return Err("q64 deg2 sumcheck round count mismatch");
     }
     let is_canon = |e: Q64Ext| e.c0 < Q64_P && e.c1 < Q64_P;
-    if !is_canon(proof.final_a) || !is_canon(proof.final_b) {
+    if !is_canon(proof.final_a) {
         return Err("q64 deg2 sumcheck: non-canonical final element");
     }
     let inv2 = Q64Ext::from_base(q_inv(2));
@@ -577,14 +556,8 @@ pub fn verify_deg2_q64(
         let quad = r.mul(r.sub(Q64Ext::ONE)).mul(inv2).mul(d2);
         cur = g0.add(r.mul(d1)).add(quad);
     }
-    if proof.final_b == Q64Ext::ZERO {
-        return Err("q64 deg2 sumcheck: degenerate zero final_b");
-    }
-    if cur != proof.final_a.mul(proof.final_b) {
-        return Err("q64 deg2 sumcheck terminal check failed");
-    }
     proof.final_a.absorb_into(label, tr);
-    Ok((chs, proof.final_a, proof.final_b))
+    Ok((chs, proof.final_a, cur))
 }
 
 #[cfg(test)]
@@ -633,14 +606,19 @@ mod tests {
 
             assert_eq!(ch_act, ch_ref, "challenges mismatch ({a_len}, {b_len})");
             assert_eq!(p_act.final_a, p_ref.final_a);
-            assert_eq!(p_act.final_b, p_ref.final_b);
             for (r1, r2) in p_act.rounds.iter().zip(p_ref.rounds.iter()) {
                 assert_eq!((r1.g0, r1.g2), (r2.g0, r2.g2));
             }
             let mut tr_v = Transcript::new(b"sc_act_test");
-            let (ch_v, fa, fb) = verify_deg2_q64(claim, mu, &p_act, &mut tr_v, b"sc").unwrap();
+            let (ch_v, fa, fcl) = verify_deg2_q64(claim, mu, &p_act, &mut tr_v, b"sc").unwrap();
             assert_eq!(ch_v, ch_act);
-            assert_eq!((fa, fb), (p_act.final_a, p_act.final_b));
+            assert_eq!(fa, p_act.final_a);
+            let eq_v = build_eq_table_q64_lsb(&ch_v);
+            let mut eb = Q64Ext::ZERO;
+            for i in 0..n {
+                eb = eb.add(eq_v[i].mul(b_full[i]));
+            }
+            assert_eq!(fa.mul(eb), fcl);
         }
     }
 }

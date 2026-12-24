@@ -315,9 +315,9 @@ impl Peregrine {
                 "peregrine: epoch sumcheck shape or canonicality mismatch",
             ));
         }
-        if vk.u_h.kappa() != self.pcs_epoch.profile.kappa()
+        if vk.u_h.kappa() != self.pcs_epoch.commit_kappa()
             || !vk.u_h.is_canonical()
-            || proof.u_w.kappa() != self.pcs_epoch.profile.kappa()
+            || proof.u_w.kappa() != self.pcs_epoch.commit_kappa()
             || !proof.u_w.is_canonical()
         {
             return Err(VerifyError::VerificationFailed(

@@ -199,10 +199,11 @@ pub fn prove_ultra_tail(
         absorb_r64_polys(b"u32_zs", &zs, tr);
 
         let cs = Challenge64::sample_vec(tr, b"u32_fc", st.r_i.saturating_sub(1));
-        let (w_hat, w_folded) = fold_and_decompose_w_ultra(&cur_w, st.n_i, st.r_i, st.b_w, &cs);
+        let (w_hat, w_folded) =
+            fold_and_decompose_w_ultra(&cur_w, st.n_i, st.r_i, st.ell_w, st.b_w, &cs);
 
         let mut s_next = vec![0i64; st.active_next * R64_D];
-        s_next[..st.n_i * 2 * R64_D].copy_from_slice(&w_hat);
+        s_next[..st.n_i * st.ell_w * R64_D].copy_from_slice(&w_hat);
         for p in 0..st.t_polys {
             let dst = (st.t_off + p) * R64_D;
             s_next[dst..dst + R64_D].copy_from_slice(&cur_t_hat[p]);
@@ -237,37 +238,46 @@ pub fn prove_ultra_tail(
         tr.absorb_bytes(b"u32_nn", &bin1_next.nonce.to_le_bytes());
         absorb_kn_y(b"u32_yn", &y_next, tr);
 
-        // CRIT-5: Direct linear Bin1 projection on reconstructed `w_folded = G_w(w_hat)`!
-        let (bin1_w, y_w) = Bin1Proj256::sample_and_apply_resampled(
-            tr,
-            b"u32_bw",
-            &w_folded,
-            st.n_i * R64_D,
-            st.beta_w,
-        );
-        tr.absorb_bytes(b"u32_nw", &bin1_w.nonce.to_le_bytes());
-        absorb_kn_y(b"u32_yw", &y_w, tr);
+        // CRIT-5: Direct linear Bin1 projection on reconstructed `w_folded = G_w(w_hat)` when `ell_w > 1`.
+        let (bin1_w_opt, y_w_nonce, y_w) = if st.ell_w > 1 {
+            let (bw, yw) = Bin1Proj256::sample_and_apply_resampled(
+                tr,
+                b"u32_bw",
+                &w_folded,
+                st.n_i * R64_D,
+                st.beta_w,
+            );
+            tr.absorb_bytes(b"u32_nw", &bw.nonce.to_le_bytes());
+            absorb_kn_y(b"u32_yw", &yw, tr);
+            let n = bw.nonce;
+            (Some(bw), n, yw)
+        } else {
+            (None, 0u16, Vec::new())
+        };
 
         let eta4_v = challenge_base_u32_matrix(tr, b"u32_eta4_n", BIN1_OUT);
         let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
             std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
-        let eta4_wv = challenge_base_u32_matrix(tr, b"u32_eta4_w", BIN1_OUT);
-        let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
-            std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]));
 
-        // Batch `Bin1_next * S_next` and `Bin1_w * G_w(w_hat)` into ONE shared 4-base lift!
+        // Batch `Bin1_next * S_next` and optional `Bin1_w * G_w(w_hat)` into ONE shared 4-base lift!
         let mut v4_comb = bin1_next.transpose_4base_q32(&eta4_next);
-        let v4_w = bin1_w.transpose_4base_q32(&eta4_w);
-        let bw_u32 = st.b_w as u32;
-        for j in 0..st.n_i {
-            let src_base = j * R64_D;
-            let dst0 = (2 * j) * R64_D;
-            let dst1 = (2 * j + 1) * R64_D;
-            for c in 0..R64_D {
-                let vw = v4_w[src_base + c];
-                for b in 0..ULTRA_LIFTS {
-                    v4_comb[dst0 + c][b] = q32_add(v4_comb[dst0 + c][b], vw[b]);
-                    v4_comb[dst1 + c][b] = q32_add(v4_comb[dst1 + c][b], q32_mul(vw[b], bw_u32));
+        if let Some(bin1_w) = &bin1_w_opt {
+            let eta4_wv = challenge_base_u32_matrix(tr, b"u32_eta4_w", BIN1_OUT);
+            let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
+                std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]));
+            let v4_w = bin1_w.transpose_4base_q32(&eta4_w);
+            let bw_u32 = st.b_w as u32;
+            for j in 0..st.n_i {
+                let src_base = j * R64_D;
+                let dst0 = (2 * j) * R64_D;
+                let dst1 = (2 * j + 1) * R64_D;
+                for c in 0..R64_D {
+                    let vw = v4_w[src_base + c];
+                    for b in 0..ULTRA_LIFTS {
+                        v4_comb[dst0 + c][b] = q32_add(v4_comb[dst0 + c][b], vw[b]);
+                        v4_comb[dst1 + c][b] =
+                            q32_add(v4_comb[dst1 + c][b], q32_mul(vw[b], bw_u32));
+                    }
                 }
             }
         }
@@ -312,7 +322,7 @@ pub fn prove_ultra_tail(
             u_next_hash,
             y_nonce: bin1_next.nonce,
             y_next,
-            y_w_nonce: bin1_w.nonce,
+            y_w_nonce,
             y_w,
             lifts_hi,
             bridge_sc,
@@ -447,7 +457,7 @@ pub fn verify_ultra_tail(
 
     let st0 = &params.stages[0];
     let mu0 = 3 + ((st0.in_r_stride * st0.in_n_stride).trailing_zeros() as usize);
-    let (mut cur_r, mut cur_claim, final_b0) =
+    let (mut cur_r, mut cur_claim, final_claim0) =
         verify_deg2_k0(rhs0, mu0, &proof.limb_sc, tr, b"u32_lsc")
             .map_err(VerifyError::SumcheckFailed)?;
 
@@ -466,7 +476,7 @@ pub fn verify_ultra_tail(
         params.limbs_per_coord,
         ntt,
     );
-    if final_b0 != expected_b0 {
+    if expected_b0 == Q32Ext8::ZERO || cur_claim.mul(expected_b0) != final_claim0 {
         return Err(VerifyError::CommitmentMismatch(
             "ultra: limb sumcheck final_b mismatch",
         ));
@@ -500,9 +510,15 @@ pub fn verify_ultra_tail(
                 "ultra: stage zs count or canonicality mismatch",
             ));
         }
-        if st_proof.y_next.len() != BIN1_OUT || st_proof.y_w.len() != BIN1_OUT {
+        let expected_yw_len = if st.ell_w > 1 { BIN1_OUT } else { 0 };
+        if st_proof.y_next.len() != BIN1_OUT || st_proof.y_w.len() != expected_yw_len {
             return Err(VerifyError::CommitmentMismatch(
                 "ultra: stage y length mismatch",
+            ));
+        }
+        if st.ell_w == 1 && st_proof.y_w_nonce != 0 {
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: unexpected y_w_nonce when ell_w == 1",
             ));
         }
         check_lifts_canonical(&st_proof.lifts_hi, "ultra: non-canonical stage lifts_hi")?;
@@ -556,27 +572,37 @@ pub fn verify_ultra_tail(
             "ultra: stage Bin1 norm bound exceeded",
         )?;
 
-        // CRIT-5: Verify direct linear Bin1 projection on reconstructed `w_folded = G_w(w_hat)`!
-        let seed_w = tr.challenge_seed(b"u32_bw");
-        let bin1_w =
-            Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
-                .ok_or(VerifyError::NormBoundExceeded(
-                    "ultra: y_w nonce exceeds BIN1_MAX_NONCE",
-                ))?;
-        tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
-        absorb_kn_y(b"u32_yw", &st_proof.y_w, tr);
-        check_bin1_y_norm(
-            &st_proof.y_w,
-            st.beta_w,
-            "ultra: stage y_w Bin1 norm bound exceeded",
-        )?;
+        // CRIT-5: Verify direct linear Bin1 projection on reconstructed `w_folded = G_w(w_hat)` when `ell_w > 1`.
+        let bin1_w_opt = if st.ell_w > 1 {
+            let seed_w = tr.challenge_seed(b"u32_bw");
+            let bw =
+                Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
+                    .ok_or(VerifyError::NormBoundExceeded(
+                        "ultra: y_w nonce exceeds BIN1_MAX_NONCE",
+                    ))?;
+            tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
+            absorb_kn_y(b"u32_yw", &st_proof.y_w, tr);
+            check_bin1_y_norm(
+                &st_proof.y_w,
+                st.beta_w,
+                "ultra: stage y_w Bin1 norm bound exceeded",
+            )?;
+            Some(bw)
+        } else {
+            None
+        };
 
         let eta4_v = challenge_base_u32_matrix(tr, b"u32_eta4_n", BIN1_OUT);
         let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
             std::array::from_fn(|b| std::array::from_fn(|i| eta4_v[b][i]));
-        let eta4_wv = challenge_base_u32_matrix(tr, b"u32_eta4_w", BIN1_OUT);
-        let eta4_w: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
-            std::array::from_fn(|b| std::array::from_fn(|i| eta4_wv[b][i]));
+        let eta4_w_opt: Option<[[u32; BIN1_OUT]; ULTRA_LIFTS]> = if st.ell_w > 1 {
+            let eta4_wv = challenge_base_u32_matrix(tr, b"u32_eta4_w", BIN1_OUT);
+            Some(std::array::from_fn(|b| {
+                std::array::from_fn(|i| eta4_wv[b][i])
+            }))
+        } else {
+            None
+        };
         absorb_lifts_hi(b"u32_pln", &st_proof.lifts_hi, tr);
 
         let betas_v = challenge_q32_ext8_vec(tr, b"u32_betn", ULTRA_LIFTS);
@@ -604,10 +630,12 @@ pub fn verify_ultra_tail(
         rhs = rhs.add(g2.mul(z_rhs));
         let mut lift_sum = Q32Ext8::ZERO;
         for b in 0..ULTRA_LIFTS {
-            let ct = q32_add(
-                dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next),
-                dot_u32_i64_mod_q32(&eta4_w[b], &st_proof.y_w),
-            );
+            let ct_n = dot_u32_i64_mod_q32(&eta4_next[b], &st_proof.y_next);
+            let ct = if let Some(ew) = &eta4_w_opt {
+                q32_add(ct_n, dot_u32_i64_mod_q32(&ew[b], &st_proof.y_w))
+            } else {
+                ct_n
+            };
             let mut p_c = [0u32; R64_SLOT_DEG];
             p_c[0] = ct;
             p_c[1..R64_SLOT_DEG].copy_from_slice(&st_proof.lifts_hi[b]);
@@ -616,9 +644,10 @@ pub fn verify_ultra_tail(
         rhs = rhs.add(g3.mul(lift_sum));
 
         let mu_next = 3 + ((st.next_r_stride * st.next_n_stride).trailing_zeros() as usize);
-        let (r_next, final_a, final_b) =
+        let (r_next, final_a, final_claim) =
             verify_deg2_k0(rhs, mu_next, &st_proof.bridge_sc, tr, b"u32_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
+        let bw_pair = bin1_w_opt.as_ref().zip(eta4_w_opt.as_ref());
         let exp_b = eval_ultra_bridge_linear_at(
             ntt,
             st,
@@ -630,12 +659,11 @@ pub fn verify_ultra_tail(
             &alpha_z,
             &bin1_next,
             &eta4_next,
-            &bin1_w,
-            &eta4_w,
+            bw_pair,
             &betas_next,
             gamma,
         );
-        if final_b != exp_b {
+        if exp_b == Q32Ext8::ZERO || final_a.mul(exp_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
                 "ultra: bridge sumcheck final_b mismatch",
             ));

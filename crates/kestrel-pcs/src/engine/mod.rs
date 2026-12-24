@@ -436,7 +436,7 @@ mod tests {
         // HIGH-4: empty stages rejected cleanly by verify_split
         let tiny_params = KestrelParams::setup(&seed, 1 << 14, KestrelProfile::Profile128, 2, None);
         assert!(tiny_params.stages.is_empty());
-        let dummy = Q64SisNode::zero(tiny_params.profile.kappa());
+        let dummy = Q64SisNode::zero(tiny_params.commit_kappa());
         let tiny_r = vec![Q64Ext::ZERO; tiny_params.mu];
         assert!(
             verify_split_inner(&tiny_params, &dummy, &dummy, &tiny_r, Q64Ext::ZERO, &proof)

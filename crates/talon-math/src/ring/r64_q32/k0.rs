@@ -312,45 +312,30 @@ pub struct SumcheckRoundDeg2K0 {
 pub struct SumcheckProofDeg2K0 {
     pub rounds: Vec<SumcheckRoundDeg2K0>,
     pub final_a: Q32Ext8,
-    pub final_b: Q32Ext8,
 }
 
 impl SumcheckProofDeg2K0 {
     pub fn wire_bytes(&self) -> usize {
-        1 + (self.rounds.len() * 2 + 2) * Q32Ext8::WIRE_BYTES
+        (self.rounds.len() * 2 + 1) * Q32Ext8::WIRE_BYTES
     }
 
     pub fn write_to(&self, w: &mut ByteWriter) {
-        w.write_u8(self.rounds.len() as u8);
         for rd in &self.rounds {
             rd.g0.write_to(w);
             rd.g2.write_to(w);
         }
         self.final_a.write_to(w);
-        self.final_b.write_to(w);
     }
 
     pub fn read_from(r: &mut ByteReader<'_>, expected_rounds: usize) -> Result<Self, WireError> {
-        let n_rounds = r.read_u8()? as usize;
-        if n_rounds != expected_rounds {
-            return Err(WireError::LengthMismatch {
-                expected: expected_rounds,
-                got: n_rounds,
-            });
-        }
-        let mut rounds = Vec::with_capacity(n_rounds);
-        for _ in 0..n_rounds {
+        let mut rounds = Vec::with_capacity(expected_rounds);
+        for _ in 0..expected_rounds {
             let g0 = Q32Ext8::read_from(r)?;
             let g2 = Q32Ext8::read_from(r)?;
             rounds.push(SumcheckRoundDeg2K0 { g0, g2 });
         }
         let final_a = Q32Ext8::read_from(r)?;
-        let final_b = Q32Ext8::read_from(r)?;
-        Ok(Self {
-            rounds,
-            final_a,
-            final_b,
-        })
+        Ok(Self { rounds, final_a })
     }
 }
 
@@ -464,12 +449,14 @@ pub fn prove_deg2_k0(
         SumcheckProofDeg2K0 {
             rounds,
             final_a: a[0],
-            final_b: b[0],
         },
         rs,
     )
 }
 
+/// Verify a degree-2 sumcheck proof over `K_0 = F_{q_{32}^8}`.
+/// Returns `(challenges, final_a, final_claim)`; the caller verifies
+/// `expected_b != Q32Ext8::ZERO && final_a.mul(expected_b) == final_claim`.
 pub fn verify_deg2_k0(
     claim: Q32Ext8,
     mu: usize,
@@ -481,7 +468,7 @@ pub fn verify_deg2_k0(
         return Err("k0 sumcheck: round count mismatch");
     }
     let is_canon = |e: Q32Ext8| e.c.iter().all(|&x| x < Q32_P);
-    if !is_canon(proof.final_a) || !is_canon(proof.final_b) {
+    if !is_canon(proof.final_a) {
         return Err("k0 sumcheck: non-canonical final element");
     }
     let inv2 = q32_inv(2);
@@ -502,12 +489,6 @@ pub fn verify_deg2_k0(
         let c1 = g1.sub(g0).sub(c2);
         cur = g0.add(r.mul(c1.add(r.mul(c2))));
     }
-    if proof.final_b == Q32Ext8::ZERO {
-        return Err("k0 sumcheck: degenerate zero final_b");
-    }
-    if proof.final_a.mul(proof.final_b) != cur {
-        return Err("k0 sumcheck: final product mismatch");
-    }
     proof.final_a.absorb_into(label, tr);
-    Ok((rs, proof.final_a, proof.final_b))
+    Ok((rs, proof.final_a, cur))
 }

@@ -50,7 +50,7 @@ pub fn verify_split_with_seed_inner(
             "kestrel_reset: split-root verification requires at least one 2-tier outer stage",
         ));
     }
-    if u_right.kappa() != params.profile.kappa() || !u_right.is_canonical() {
+    if u_right.kappa() != params.commit_kappa() || !u_right.is_canonical() {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_reset: right root commitment rank or canonicality mismatch",
         ));
@@ -110,7 +110,7 @@ fn verify_inner_impl(
             "kestrel_reset: non-canonical query or claim",
         ));
     }
-    if comm.root.kappa() != params.profile.kappa() || !comm.root.is_canonical() {
+    if comm.root.kappa() != params.commit_kappa() || !comm.root.is_canonical() {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_reset: root commitment rank or canonicality mismatch",
         ));
@@ -208,13 +208,14 @@ fn verify_inner_impl(
         let gamma1 = challenge_q64_ext(&mut tr, b"kn1_gamma");
 
         let rhs = cur_claim.add(gamma1.mul(dot_eta_y(&eta1, y1)));
-        let (r_new, final_a, final_b) = verify_deg2_q64(rhs, params.mu, sc1, &mut tr, b"kn1_sc")
-            .map_err(VerifyError::SumcheckFailed)?;
+        let (r_new, final_a, final_claim) =
+            verify_deg2_q64(rhs, params.mu, sc1, &mut tr, b"kn1_sc")
+                .map_err(VerifyError::SumcheckFailed)?;
         let expected_b = eval_eq_q64_lsb(&cur_r, &r_new)
             .add(gamma1.mul(kn1.eval_transpose_at_q64(&eta1, &r_new)));
-        if final_b != expected_b {
+        if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
-                "kestrel_reset: stage1 KN sumcheck final_b mismatch",
+                "kestrel_reset: stage1 KN sumcheck final check mismatch",
             ));
         }
         cur_r = r_new;
@@ -308,7 +309,7 @@ fn verify_inner_impl(
                 let expected_next_kappa = if params.stages.len() > 1 {
                     params.stages[1].layout.kappa
                 } else {
-                    params.profile.kappa()
+                    params.tail.tree.kappa
                 };
                 if st0_proof.u_next_hash.is_some()
                     || st0_proof.u_next.kappa() != expected_next_kappa
@@ -425,7 +426,7 @@ fn verify_inner_impl(
         }
 
         let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
-        let (r_next, final_a, final_b) =
+        let (r_next, final_a, final_claim) =
             verify_deg2_q64(rhs, mu_next, &st0_proof.bridge_sc, &mut tr, b"bridge_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
         let expected_b = match &next_proj {
@@ -473,7 +474,7 @@ fn verify_inner_impl(
                 gamma,
             ),
         };
-        if final_b != expected_b {
+        if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
                 "kestrel_reset: bridge sumcheck final_b mismatch",
             ));
@@ -598,7 +599,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
                 let expected_next_kappa = if st_idx + 1 < params.stages.len() {
                     params.stages[st_idx + 1].layout.kappa
                 } else {
-                    params.profile.kappa()
+                    params.tail.tree.kappa
                 };
                 if st_proof.u_next_hash.is_some()
                     || st_proof.u_next.kappa() != expected_next_kappa
@@ -703,7 +704,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
         }
 
         let mu_next = (lay.out_polys * R128_D).trailing_zeros() as usize;
-        let (r_next, final_a, final_b) =
+        let (r_next, final_a, final_claim) =
             verify_deg2_q64(rhs, mu_next, &st_proof.bridge_sc, &mut tr, b"bridge_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
         let expected_b = match &next_proj {
@@ -751,7 +752,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
                 gamma,
             ),
         };
-        if final_b != expected_b {
+        if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
                 "kestrel_reset: bridge sumcheck final_b mismatch",
             ));
@@ -807,7 +808,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
     }
     let mut cur_polys = params.tail.tree.n_polys;
     let mut final_round_state: Option<FinalTailRoundState<'_>> = None;
-    let kappa = params.profile.kappa();
+    let kappa = params.tail.tree.kappa;
 
     let expect_flat_init = proof.stages.is_empty() && !params.tail.arities.is_empty();
     if expect_flat_init {
@@ -825,7 +826,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
         let gamma_0 = challenge_q64_ext(&mut tr, b"flat_init_gamma");
         let rhs = cur_u.dot_q64_ext(&alpha_u).add(gamma_0.mul(cur_claim));
         let mu_tail = (cur_polys * R128_D).trailing_zeros() as usize;
-        let (r_new, final_a, final_b) =
+        let (r_new, final_a, final_claim) =
             verify_deg2_q64(rhs, mu_tail, sc0, &mut tr, b"flat_init_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
         let expected_b = params
@@ -833,7 +834,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .tree
             .eval_transpose_at_q64(&alpha_u, &r_new)
             .add(gamma_0.mul(eval_eq_q64_lsb(&cur_r, &r_new)));
-        if final_b != expected_b {
+        if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
                 "kestrel_reset: flat_init sumcheck final_b mismatch",
             ));
@@ -1019,8 +1020,9 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .add(gamma_t.mul(dot_eta_y(&eta_t, &kn.y)))
             .add(g2.mul(cur_u.dot_q64_ext(&alpha_u)));
         let mu_sub = chunk_scalars.trailing_zeros() as usize;
-        let (r_new, final_a, final_b) = verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
-            .map_err(VerifyError::SumcheckFailed)?;
+        let (r_new, final_a, final_claim) =
+            verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
+                .map_err(VerifyError::SumcheckFailed)?;
 
         // Expected `final_b = eq(r_poly_rest, r_new_poly) * <eq(r_new_coeff), alpha_z> + gamma_t * (Pi_t^T eta_t)~(r_new) + gamma_t^2 * (A_rd^T alpha_u)~(r_new)`
         let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
@@ -1035,7 +1037,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .add(
                 g2.mul(params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new)),
             );
-        if final_b != expected_b {
+        if expected_b == Q64Ext::ZERO || final_a.mul(expected_b) != final_claim {
             return Err(VerifyError::CommitmentMismatch(
                 "kestrel_reset: tail KN sumcheck final_b mismatch",
             ));

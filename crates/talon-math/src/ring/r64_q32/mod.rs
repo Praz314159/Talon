@@ -165,7 +165,7 @@ mod tests {
         let mut tp8 = Transcript::new(b"sc_k0_run");
         let (p8, rp8) = prove_deg2_k0(a8.clone(), b8.clone(), &mut tp8, b"s8");
         let mut tv8 = Transcript::new(b"sc_k0_run");
-        let (rv8, fa8, fb8) = verify_deg2_k0(cl8, 8, &p8, &mut tv8, b"s8").unwrap();
+        let (rv8, fa8, fcl8) = verify_deg2_k0(cl8, 8, &p8, &mut tv8, b"s8").unwrap();
         assert_eq!(rp8, rv8);
         let eq8 = build_eq_table_q32_ext8_lsb(&rv8);
         let mut ea8 = Q32Ext8::ZERO;
@@ -175,6 +175,6 @@ mod tests {
             eb8 = eb8.add(eq8[i].mul(b8[i]));
         }
         assert_eq!(fa8, ea8);
-        assert_eq!(fb8, eb8);
+        assert_eq!(fa8.mul(eb8), fcl8);
     }
 }

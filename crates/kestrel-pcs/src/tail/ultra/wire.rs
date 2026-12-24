@@ -95,8 +95,10 @@ impl UltraTailProof {
             } else {
                 st.u_next.wire_bytes()
             };
-            b.stage_kn_bytes +=
-                2 + golomb_rice_i64_bytes(&st.y_next) + 2 + golomb_rice_i64_bytes(&st.y_w);
+            b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_next);
+            if !st.y_w.is_empty() {
+                b.stage_kn_bytes += 2 + golomb_rice_i64_bytes(&st.y_w);
+            }
             b.stage_lifts_bytes += ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4;
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
         }
@@ -143,8 +145,10 @@ impl UltraTailProof {
             }
             w.write_bytes(&st.y_nonce.to_le_bytes());
             w.write_golomb_rice_i64_fixed(&st.y_next);
-            w.write_bytes(&st.y_w_nonce.to_le_bytes());
-            w.write_golomb_rice_i64_fixed(&st.y_w);
+            if !st.y_w.is_empty() {
+                w.write_bytes(&st.y_w_nonce.to_le_bytes());
+                w.write_golomb_rice_i64_fixed(&st.y_w);
+            }
             for poly in &st.lifts_hi {
                 for &c in poly {
                     w.write_u32(c);
@@ -215,9 +219,14 @@ impl UltraTailProof {
             let nb = r.read_bytes(2)?;
             let y_nonce = u16::from_le_bytes([nb[0], nb[1]]);
             let y_next = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
-            let nbw = r.read_bytes(2)?;
-            let y_w_nonce = u16::from_le_bytes([nbw[0], nbw[1]]);
-            let y_w = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+            let (y_w_nonce, y_w) = if st_p.ell_w > 1 {
+                let nbw = r.read_bytes(2)?;
+                let n = u16::from_le_bytes([nbw[0], nbw[1]]);
+                let y = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;
+                (n, y)
+            } else {
+                (0u16, Vec::new())
+            };
             let mut lifts_hi = [[0u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS];
             for poly in &mut lifts_hi {
                 for c in poly.iter_mut() {

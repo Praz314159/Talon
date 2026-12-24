@@ -113,7 +113,7 @@ impl KestrelCommitment {
         if ver != WIRE_VERSION {
             return Err(WireError::InvalidTag(ver).into());
         }
-        let root = Q64SisNode::read_from(&mut r, params.profile.kappa())?;
+        let root = Q64SisNode::read_from(&mut r, params.commit_kappa())?;
         r.finish()?;
         Ok(Self { root })
     }
@@ -561,7 +561,7 @@ impl KestrelProof {
 
     /// Read canonical proof body against `params`.
     pub fn read_body(r: &mut ByteReader<'_>, params: &KestrelParams) -> Result<Self, VerifyError> {
-        let kappa = params.profile.kappa();
+        let tail_kappa = params.tail.tree.kappa;
         let stage_specs: Vec<StageWireSpec> = params
             .stages
             .iter()
@@ -569,7 +569,10 @@ impl KestrelProof {
             .map(|(idx, st_p)| StageWireSpec {
                 kappa_z: st_p.layout.kappa_z,
                 aux_u_z_kappas: Vec::new(),
-                next_kappa: params.stages.get(idx + 1).map_or(kappa, |s| s.layout.kappa),
+                next_kappa: params
+                    .stages
+                    .get(idx + 1)
+                    .map_or(tail_kappa, |s| s.layout.kappa),
                 has_y_w: st_p.layout.ell_w > 1,
                 aux_y_w_count: 0,
                 out_rounds: (st_p.layout.out_polys * R128_D).trailing_zeros() as usize,
@@ -627,7 +630,7 @@ impl KestrelProof {
 
         let (tail_params, stage_specs): (&KestrelParams, Vec<StageWireSpec>) =
             if plan.joint_out_polys == orig_out {
-                let kappa = main_params.profile.kappa();
+                let tail_kappa = main_params.tail.tree.kappa;
                 let specs = main_params
                     .stages
                     .iter()
@@ -642,7 +645,7 @@ impl KestrelProof {
                         next_kappa: main_params
                             .stages
                             .get(idx + 1)
-                            .map_or(kappa, |s| s.layout.kappa),
+                            .map_or(tail_kappa, |s| s.layout.kappa),
                         has_y_w: st_p.layout.ell_w > 1,
                         aux_y_w_count: if idx == 0 { plan.aux_y_w_count } else { 0 },
                         out_rounds: (st_p.layout.out_polys * R128_D).trailing_zeros() as usize,
@@ -667,12 +670,12 @@ impl KestrelProof {
                         "fused overflow continuation requires at least one stage for compact tail",
                     ));
                 }
-                let kappa = next.profile.kappa();
+                let tail_kappa = next.tail.tree.kappa;
                 let mut specs = Vec::with_capacity(1 + next.stages.len());
                 specs.push(StageWireSpec {
                     kappa_z: plan.joint_u_z_kappa,
                     aux_u_z_kappas: Vec::new(),
-                    next_kappa: next.stages.first().map_or(kappa, |s| s.layout.kappa),
+                    next_kappa: next.stages.first().map_or(tail_kappa, |s| s.layout.kappa),
                     has_y_w: st0_lay.ell_w > 1,
                     aux_y_w_count: plan.aux_y_w_count,
                     out_rounds: (plan.joint_out_polys * R128_D).trailing_zeros() as usize,
@@ -681,7 +684,10 @@ impl KestrelProof {
                     specs.push(StageWireSpec {
                         kappa_z: st_p.layout.kappa_z,
                         aux_u_z_kappas: Vec::new(),
-                        next_kappa: next.stages.get(idx + 1).map_or(kappa, |s| s.layout.kappa),
+                        next_kappa: next
+                            .stages
+                            .get(idx + 1)
+                            .map_or(tail_kappa, |s| s.layout.kappa),
                         has_y_w: st_p.layout.ell_w > 1,
                         aux_y_w_count: 0,
                         out_rounds: (st_p.layout.out_polys * R128_D).trailing_zeros() as usize,

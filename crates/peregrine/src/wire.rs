@@ -122,7 +122,7 @@ impl StreamingProof {
         if ver != WIRE_VERSION {
             return Err(WireError::InvalidTag(ver));
         }
-        let root = Q64SisNode::read_from(&mut r, pcs_params.profile.kappa())?;
+        let root = Q64SisNode::read_from(&mut r, pcs_params.commit_kappa())?;
         let comm_w = KestrelCommitment { root };
         let nb = r.read_bytes(2)?;
         let bin1_nonce = u16::from_le_bytes([nb[0], nb[1]]);
@@ -174,7 +174,7 @@ impl EpochProof {
         if ver != WIRE_VERSION {
             return Err(WireError::InvalidTag(ver));
         }
-        let u_w = Q64SisNode::read_from(&mut r, pcs_params.profile.kappa())?;
+        let u_w = Q64SisNode::read_from(&mut r, pcs_params.commit_kappa())?;
         let nb = r.read_bytes(2)?;
         let bin1_nonce = u16::from_le_bytes([nb[0], nb[1]]);
         let y0 = r.read_golomb_rice_i64_fixed(BIN1_OUT)?;

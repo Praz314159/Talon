@@ -70,10 +70,12 @@ pub struct UltraStageParams {
     pub in_r_stride: usize,
     pub k1: usize,
     pub k2: usize,
-    /// Per-stage balanced decomposition digit count `ell_t in {4, 5, 6}` and base `base_t in {257, 85, 41}`.
+    /// Per-stage balanced decomposition digit count `ell_t in {4, 5, 6, 7}` and base `base_t in {257, 85, 41, 25}`.
     pub ell_t: usize,
     pub base_t: i64,
-    /// 2-digit witness decomposition base `b_w` (`w_folded = d0 + b_w * d1`).
+    /// Number of witness limbs (`1`: pass `w_folded` directly without `y_w`; `2`: balanced base-`b_w` split + `y_w`).
+    pub ell_w: usize,
+    /// 2-digit witness decomposition base `b_w` (`0` when `ell_w == 1`; else `w_folded = d0 + b_w * d1`).
     pub b_w: i64,
     pub t_off: usize,
     pub t_polys: usize,
@@ -120,6 +122,7 @@ pub(crate) struct PlanStage {
     k2: usize,
     ell_t: usize,
     base_t: i64,
+    ell_w: usize,
     b_w: i64,
     active_next: usize,
     rms_in: f64,
@@ -136,6 +139,7 @@ impl PlanStage {
         k2: 0,
         ell_t: 0,
         base_t: 0,
+        ell_w: 0,
         b_w: 0,
         active_next: 0,
         rms_in: 0.0,
@@ -193,7 +197,7 @@ fn solve_ultra_plan(
         + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * init_rms)
         + 150.0
         + (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64
-        + (((in_polys_r64.next_power_of_two().trailing_zeros() as usize) + 4) * 2 + 2) as f64
+        + (((in_polys_r64.next_power_of_two().trailing_zeros() as usize) + 4) * 2 + 1) as f64
             * 32.0;
 
     let mut cur = vec![FrontierState {
@@ -261,75 +265,112 @@ fn solve_ultra_plan(
                     continue;
                 }
                 let ext_a = 8.0 * op * slack * beta_w_f;
-                let Some(k1) = min_kappa_q32_fast(ext_a.log2(), log2_delta_prev) else {
+                let Some(k1_w2) = min_kappa_q32_fast(ext_a.log2(), log2_delta_prev) else {
                     continue;
                 };
                 // MSE-optimal 2-digit split balancing d0 (rms bw/sqrt(12)) and d1 (rms rms_z/bw).
-                let b_w = ((rms_z * 12.0f64.sqrt()).sqrt().round() as i64).max(4);
-                let bw_f = b_w as f64;
-                let rms_w = (((bw_f * bw_f) / 12.0 + (rms_z / bw_f).powi(2)) / 2.0).sqrt();
-                let gw_op = (1.0 + bw_f * bw_f).sqrt();
+                let b_w_2 = ((rms_z * 12.0f64.sqrt()).sqrt().round() as i64).max(4);
+                let bw_f = b_w_2 as f64;
+                let rms_w_2 = (((bw_f * bw_f) / 12.0 + (rms_z / bw_f).powi(2)) / 2.0).sqrt();
+                let gw_op_2 = (1.0 + bw_f * bw_f).sqrt();
                 let z_b = (r_i * 256) as f64;
-                let y_w_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_z);
+                let y_w_b_2 = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_z);
                 let p_b = (ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4) as f64;
 
-                for &(ell_t, base_t) in &ULTRA_BASE_CHOICES {
-                    let rms_dig = ((base_t as f64) / 2.0) / 3.0f64.sqrt();
-                    let t_p = r_i * k1 * ell_t;
-                    let w_p = n_i * 2;
-                    let nxt = t_p + w_p;
-                    if nxt >= (act * 92) / 100 && act > 256 {
-                        continue;
-                    }
-                    let c_nxt = if nxt * R64_D >= 4096 { 1.12 } else { 1.18 };
-                    let rms_nxt = (((w_p as f64) * rms_w * rms_w
-                        + (t_p as f64) * rms_dig * rms_dig)
-                        / (nxt as f64))
-                        .sqrt();
-                    let beta_nxt_f = ((nxt * R64_D) as f64).sqrt() * rms_nxt * c_nxt;
-                    if beta_nxt_f * slack >= (Q32_P as f64) / 512.0 {
-                        continue;
-                    }
-                    // Unconditional Lemma 4.4 no-wrap check: ||G_w||_op * slack * beta_next < Q32_P / 2
-                    if gw_op * slack * beta_nxt_f >= (Q32_P as f64) / 2.0 {
-                        continue;
-                    }
-                    // Strictly size b_mat (k2) on verifier-enforced `2 * slack * beta_next`!
-                    let Some(k2) =
-                        min_kappa_q32_fast((2.0 * slack * beta_nxt_f).log2(), log2_delta_prev)
-                    else {
-                        continue;
+                for ell_w in [2usize, 1usize] {
+                    let (b_w, rms_w, gw_op, y_w_b) = if ell_w == 2 {
+                        (b_w_2, rms_w_2, gw_op_2, y_w_b_2)
+                    } else {
+                        (0i64, rms_z, 1.0f64, 0.0f64)
                     };
-                    let u_b = (k2 * 256) as f64;
-                    let y_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_nxt) + y_w_b;
-                    let mu_sc = (nxt.next_power_of_two().trailing_zeros() as usize) + 3 + 1;
-                    let sc_b = ((mu_sc * 2 + 2) * 32) as f64;
-                    let new_acc = s.acc_b + u_b + z_b + y_b + p_b + sc_b;
-                    if best.as_ref().is_some_and(|b| new_acc + MIN_LEAF_B >= b.0) {
-                        continue;
+                    for &(ell_t, base_t) in &ULTRA_BASE_CHOICES {
+                        let rms_dig = ((base_t as f64) / 2.0) / 3.0f64.sqrt();
+                        // When `ell_w == 1`, `a_mat` is bounded by `8 * op * slack * beta_next` (Lemma 4.4)
+                        // rather than `beta_w`; iterate once if `k1` grows so `t_p = r_i * k1 * ell_t` is exact.
+                        let mut k1 = k1_w2;
+                        let mut solved: Option<(usize, f64, f64, usize)> = None;
+                        for _ in 0..3 {
+                            let t_p = r_i * k1 * ell_t;
+                            let w_p = n_i * ell_w;
+                            let nxt = t_p + w_p;
+                            if nxt >= (act * 92) / 100 && act > 256 {
+                                solved = None;
+                                break;
+                            }
+                            let c_nxt = if nxt * R64_D >= 4096 { 1.12 } else { 1.18 };
+                            let rms_nxt = (((w_p as f64) * rms_w * rms_w
+                                + (t_p as f64) * rms_dig * rms_dig)
+                                / (nxt as f64))
+                                .sqrt();
+                            let beta_nxt_f = ((nxt * R64_D) as f64).sqrt() * rms_nxt * c_nxt;
+                            if beta_nxt_f * slack >= (Q32_P as f64) / 512.0
+                                || gw_op * slack * beta_nxt_f >= (Q32_P as f64) / 2.0
+                            {
+                                solved = None;
+                                break;
+                            }
+                            if ell_w == 1 {
+                                let Some(k1_req) = min_kappa_q32_fast(
+                                    (8.0 * op * slack * beta_nxt_f).log2(),
+                                    log2_delta_prev,
+                                ) else {
+                                    solved = None;
+                                    break;
+                                };
+                                if k1_req != k1 {
+                                    k1 = k1_req;
+                                    continue;
+                                }
+                            }
+                            let Some(k2) = min_kappa_q32_fast(
+                                (2.0 * slack * beta_nxt_f).log2(),
+                                log2_delta_prev,
+                            ) else {
+                                solved = None;
+                                break;
+                            };
+                            solved = Some((nxt, rms_nxt, beta_nxt_f, k2));
+                            break;
+                        }
+                        let Some((nxt, rms_nxt, beta_nxt_f, k2)) = solved else {
+                            continue;
+                        };
+                        let u_b = (k2 * 256) as f64;
+                        let y_b = 2.0 + est_gr_bytes(BIN1_OUT, 128.0f64.sqrt() * rms_nxt) + y_w_b;
+                        let mu_sc = (nxt.next_power_of_two().trailing_zeros() as usize) + 3 + 1;
+                        let sc_b = ((mu_sc * 2 + 1) * 32) as f64;
+                        let new_acc = s.acc_b + u_b + z_b + y_b + p_b + sc_b;
+                        if best.as_ref().is_some_and(|b| new_acc + MIN_LEAF_B >= b.0) {
+                            continue;
+                        }
+                        let mut plan = s.plan;
+                        plan[s.len] = PlanStage {
+                            in_polys: act,
+                            r_i,
+                            n_i,
+                            k1,
+                            k2,
+                            ell_t,
+                            base_t,
+                            ell_w,
+                            b_w,
+                            active_next: nxt,
+                            rms_in: rms,
+                            beta_w: if ell_w == 2 {
+                                beta_w_f.ceil() as u128
+                            } else {
+                                0
+                            },
+                            beta_next: beta_nxt_f.ceil() as u128,
+                        };
+                        next_raw.push(FrontierState {
+                            act: nxt,
+                            rms: rms_nxt,
+                            acc_b: new_acc,
+                            len: s.len + 1,
+                            plan,
+                        });
                     }
-                    let mut plan = s.plan;
-                    plan[s.len] = PlanStage {
-                        in_polys: act,
-                        r_i,
-                        n_i,
-                        k1,
-                        k2,
-                        ell_t,
-                        base_t,
-                        b_w,
-                        active_next: nxt,
-                        rms_in: rms,
-                        beta_w: beta_w_f.ceil() as u128,
-                        beta_next: beta_nxt_f.ceil() as u128,
-                    };
-                    next_raw.push(FrontierState {
-                        act: nxt,
-                        rms: rms_nxt,
-                        acc_b: new_acc,
-                        len: s.len + 1,
-                        plan,
-                    });
                 }
             }
         }
@@ -412,10 +453,14 @@ impl UltraTailParams {
         let mut stages = Vec::with_capacity(plan_stages.len());
         for (idx, ps) in plan_stages.iter().enumerate() {
             let t_polys = ps.r_i * ps.k1 * ps.ell_t;
-            let t_off = ps.n_i * 2;
+            let t_off = ps.n_i * ps.ell_w;
             debug_assert_eq!(t_off + t_polys, ps.active_next);
 
-            let gw_op = (1.0 + (ps.b_w as f64) * (ps.b_w as f64)).sqrt();
+            let gw_op = if ps.ell_w > 1 {
+                (1.0 + (ps.b_w as f64) * (ps.b_w as f64)).sqrt()
+            } else {
+                1.0
+            };
             assert!(
                 gw_op * slack * (ps.beta_next as f64) < (Q32_P as f64) / 2.0,
                 "ultra stage {idx}: G_w(w_hat) could wrap mod Q32_P!"
@@ -445,6 +490,7 @@ impl UltraTailParams {
                 k2: ps.k2,
                 ell_t: ps.ell_t,
                 base_t: ps.base_t,
+                ell_w: ps.ell_w,
                 b_w: ps.b_w,
                 t_off,
                 t_polys,
@@ -488,8 +534,12 @@ impl UltraTailParams {
         let mut min_pq = f64::INFINITY;
         let mut min_cl = f64::INFINITY;
         for st in &self.stages {
-            let ext_a =
-                8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * (st.beta_w as f64);
+            let bw_eff = if st.ell_w > 1 {
+                st.beta_w as f64
+            } else {
+                st.beta_next as f64
+            };
+            let ext_a = 8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * bw_eff;
             let (pq_a, cl_a) = core_svp_bits_generic(st.k1 * R64_D, ext_a.log2(), Q32_BITS as f64);
             min_pq = min_pq.min(pq_a);
             min_cl = min_cl.min(cl_a);

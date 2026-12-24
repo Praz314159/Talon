@@ -1130,7 +1130,7 @@ pub(crate) fn open_remaining_stages_and_tail(
     // 1-tier flat Ajtai KN-reset Tail (`cur_w -> leaf`)
     let mut tail_w: Vec<i64> = cur_w;
     let mut cur_polys = params.tail.tree.n_polys;
-    let kappa = params.profile.kappa();
+    let kappa = params.tail.tree.kappa;
 
     // When `stages.is_empty()` with non-empty tail rounds (`M <= 2^{17}`),
     // bind `comm.root = tail.tree * w` to Round 0's `k_0` flat chunks via one linking sumcheck.

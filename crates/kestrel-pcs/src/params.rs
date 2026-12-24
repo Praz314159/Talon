@@ -654,7 +654,14 @@ impl KestrelParams {
         });
         while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
-            let bw_ov = if st_idx == 0 { stage0_beta_w } else { None };
+            let bw_ov = if st_idx == 0 {
+                stage0_beta_w
+            } else {
+                // Stage `i >= 1` inputs are balanced base-256 digits (uniform RMS 73.9, capped at
+                // `rms_cap = 92.0` by Stage `i-1`), so `80.0 * 1.15 = 92.0` is honest-complete even
+                // under fused Stage-0 packing and avoids the 1.6x `L_inf = 128` overestimate.
+                Some(((32.0 * (cur_polys * R128_D) as f64).sqrt() * 80.0 * 1.15).ceil() as u128)
+            };
             let act_in = if st_idx == 0 {
                 stage0_active_in_polys
             } else {
@@ -714,6 +721,7 @@ impl KestrelParams {
         let n_stages = raw_layouts.len();
         let mut stages = Vec::with_capacity(n_stages);
         for (idx, mut layout) in raw_layouts.into_iter().enumerate() {
+            let active_sc = layout.active_polys * R128_D;
             let ef_next: f64 = if idx + 1 == n_stages {
                 match tail_mode {
                     TailMode::Compact32 | TailMode::Tucked => BIN1_EXTRACTION_FACTOR,
@@ -723,10 +731,7 @@ impl KestrelParams {
             } else if matches!(tail_mode, TailMode::Fanned | TailMode::Tucked) {
                 BIN1_2L_EXTRACTION_FACTOR as f64
             } else {
-                KnProjection::extraction_factor_with_threshold(
-                    layout.active_polys * R128_D,
-                    kn2_threshold,
-                ) as f64
+                KnProjection::extraction_factor_with_threshold(active_sc, kn2_threshold) as f64
             };
 
             if layout.ell_w > 1 {
@@ -743,10 +748,25 @@ impl KestrelParams {
 
             let ext_bz = 2.0 * ef_next * (layout.beta_next as f64);
             layout.kappa_z = min_kappa_q64_z(ext_bz.log2(), min_cl, min_pq);
-            // Auto-size internal stage commitment rank (`B_i` for `i >= 1`, i.e., `u_next` inside proof)
-            // directly from its exact MSIS collision norm `2 * ef_next * beta_next`, while preserving
-            // `stages[0].layout.kappa == profile.kappa()` for the outer commitment `comm.root`.
-            if idx >= 1 {
+            // Auto-size Stage-0 commitment rank `B_0` using a tail-mode-independent bound so
+            // `comm.root` stays 100% byte-identical across all 4 tail modes (`Fanned`/`Compact36`/
+            // `Compact32`/`Tucked`) and meets `>= min_pq / min_cl` even under Stage-0 fusion.
+            if idx == 0 {
+                let ef0_commit = (BIN1_2L_EXTRACTION_FACTOR as f64).max(
+                    KnProjection::extraction_factor_with_threshold(active_sc, kn2_threshold) as f64,
+                );
+                let mut ext_b0 = 2.0 * ef0_commit * (layout.beta_next as f64);
+                if let Some(b1) = stage1_kn_beta {
+                    let ef_s1 =
+                        KnProjection::extraction_factor_with_threshold(m_len, kn2_threshold) as f64;
+                    ext_b0 = ext_b0.max(2.0 * ef_s1 * (b1 as f64));
+                }
+                let k0_min = match profile {
+                    KestrelProfile::Profile128 | KestrelProfile::Profile160 => 3,
+                    KestrelProfile::Profile192 => 4,
+                };
+                layout.kappa = min_kappa_q64_from(k0_min, ext_b0.log2(), min_cl, min_pq).min(kappa);
+            } else {
                 layout.kappa = layout.kappa_z.min(kappa);
             }
 
@@ -822,12 +842,12 @@ impl KestrelParams {
         for (idx, &k) in arities.iter().enumerate() {
             cur_n /= k;
             rms *= (1.0 + 32.0 * (k - 1) as f64).sqrt();
-            let beta = ((cur_n * R128_D) as f64).sqrt() * rms * 1.35;
+            let beta = ((cur_n * R128_D) as f64).sqrt() * rms * 1.22;
             if idx + 1 < arities.len() {
                 round_betas.push(beta.ceil() as u128);
             }
         }
-        let leaf_beta = (((cur_n * R128_D) as f64).sqrt() * rms * 1.50).ceil() as u128;
+        let leaf_beta = (((cur_n * R128_D) as f64).sqrt() * rms * 1.28).ceil() as u128;
         let max_abs_est = (rms * 10.0).ceil().max(128.0) as u64;
         let leaf_bits = (64 - max_abs_est.leading_zeros()) + 1;
 
@@ -939,6 +959,15 @@ impl KestrelParams {
         this
     }
 
+    /// Rank $\kappa$ of the outer commitment `comm.root` (`stages[0].layout.kappa` when outer
+    /// stages exist, or `tail.tree.kappa` for tiny zero-stage witnesses).
+    #[inline]
+    pub fn commit_kappa(&self) -> usize {
+        self.stages
+            .first()
+            .map_or(self.tail.tree.kappa, |s| s.layout.kappa)
+    }
+
     /// Deterministic 32-byte SHAKE256 digest binding the full public parameter set (MED-1).
     #[inline]
     pub fn params_digest(&self) -> [u8; 32] {
@@ -1033,6 +1062,7 @@ impl KestrelParams {
                 sh.absorb(&(s.k2 as u64).to_le_bytes());
                 sh.absorb(&(s.ell_t as u64).to_le_bytes());
                 sh.absorb(&s.base_t.to_le_bytes());
+                sh.absorb(&(s.ell_w as u64).to_le_bytes());
                 sh.absorb(&s.b_w.to_le_bytes());
                 sh.absorb(&s.beta_w.to_le_bytes());
                 sh.absorb(&s.beta_next.to_le_bytes());
@@ -1168,12 +1198,13 @@ impl KestrelParams {
             if self.tail.arities.is_empty() {
                 let ext = 2.0 * (self.tail.leaf_beta as f64);
                 let (pq, cl) =
-                    core_svp_bits_generic(self.profile.kappa() * R128_D, ext.max(2.0).log2(), 64.0);
+                    core_svp_bits_generic(self.tail.tree.kappa * R128_D, ext.max(2.0).log2(), 64.0);
                 min_pq = min_pq.min(pq);
                 min_cl = min_cl.min(cl);
             } else {
                 let last_stage_ext = if let Some(last_st) = self.stages.last() {
-                    2.0 * (BIN1_2L_EXTRACTION_FACTOR as f64) * (last_st.layout.beta_next as f64)
+                    2.0 * self.stage_ef_next(self.stages.len() - 1)
+                        * (last_st.layout.beta_next as f64)
                 } else {
                     0.0
                 };
@@ -1206,7 +1237,7 @@ impl KestrelParams {
             let ef = KnProjection::extraction_factor_with_threshold(self.m_len, self.kn2_threshold);
             let ext = 2u128 * ef * b1;
             let (pq, cl) = core_svp_bits_generic(
-                self.profile.kappa() * R128_D,
+                self.commit_kappa() * R128_D,
                 (ext.max(2) as f64).log2(),
                 64.0,
             );
