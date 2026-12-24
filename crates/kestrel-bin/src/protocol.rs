@@ -13,10 +13,9 @@ use kestrel_pcs::{
     Q64TreeAjtai, commit_split_part, core_svp_bits_generic, decompose_i64_b8, linf_norm_i64,
     min_kappa_q64, open_split_view_with_seed, verify_split_prefix_with_seed,
 };
-use talon_math::arch::avx512::{Avx512BwToken, Avx512Q64Token};
+use talon_math::arch::avx512::{Avx512BwToken, Avx512IfmaToken, Avx512Q64Token};
 use talon_math::config::{ProverConfig, num_threads, par_for_chunks_mut, par_join, par_map_range};
 use talon_math::field::f2_162::{F2_162, R162_D, build_eq_table_f2_162_lsb};
-use talon_math::field::goldilocks::{GL_N2048, GlNtt2048, gl_add_nc, gl_mul_nc};
 use talon_math::field::q64::{
     Q64_P, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, SmallSumcheckSlice, SumcheckProofDeg2Q64,
     build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small_active,
@@ -327,7 +326,6 @@ pub struct KestrelBinParams<const KAPPA_S: usize, const NP: usize> {
     pub layout: KestrelBinLayout,
     pub rns: Arc<S648RnsNtt>,
     pub exact64: Arc<ExactS648Mul64>,
-    pub gl2048: Arc<GlNtt2048>,
     pub a1: S648Ajtai<KAPPA_S, NP>,
     /// Zero-key pre-challenge flat Ajtai commitment matrix binding `z1_bits` before `cs`.
     pub b_z: Q64TreeAjtai,
@@ -417,7 +415,6 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
         );
         let rns = Arc::new(S648RnsNtt::new());
         let exact64 = Arc::new(ExactS648Mul64::new());
-        let gl2048 = Arc::new(GlNtt2048::new());
         let domain = 0xB000 + ((KAPPA_S as u64) << 8) + (NP as u64);
         let a1 = S648Ajtai::<KAPPA_S, NP>::setup(rns.clone(), seed, domain, layout.r_s);
 
@@ -475,7 +472,6 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
             layout,
             rns,
             exact64,
-            gl2048,
             a1,
             b_z,
             stage2,
@@ -626,10 +622,16 @@ pub(crate) fn commit_inner<const KAPPA_S: usize, const NP: usize>(
     assert_eq!(witness.n_elems(), lay.n_elems);
     let t0 = Instant::now();
 
-    let n_col_blks = lay.m_s.div_ceil(8);
+    let col_blk = if Avx512BwToken::try_new().is_some() {
+        let target = (lay.m_s / num_threads().max(1)).clamp(4, 32) & !3;
+        target.max(4)
+    } else {
+        8
+    };
+    let n_col_blks = lay.m_s.div_ceil(col_blk);
     let blk_results: Vec<Vec<[[[i16; S648_D]; KAPPA_S]; NP]>> = par_map_range(n_col_blks, |b| {
-        let j_start = b * 8;
-        let n_cols = (lay.m_s - j_start).min(8);
+        let j_start = b * col_blk;
+        let n_cols = (lay.m_s - j_start).min(col_blk);
         params
             .a1
             .commit_col_block(witness, lay.r_s, j_start, n_cols)
@@ -783,33 +785,20 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         .exact64
         .dot_t_challenges_kp::<KAPPA_S, NP>(&state.t_cols, &cs);
     let compute_q_quot = |w_fold: &[[i64; S648_D]]| -> Option<[[[i64; S648_D]; KAPPA_S]; NP]> {
+        let aw_all =
+            params
+                .exact64
+                .dot_ajtai_all_primes::<KAPPA_S, NP>(&params.a1.coeffs, w_fold, lay.r_s);
         let mut q_quot = [[[0i64; S648_D]; KAPPA_S]; NP];
         for ps in 0..NP {
             let p_i = S648_PRIMES[p_idx[ps]] as i64;
-            if KAPPA_S == 1 {
-                let aw =
-                    params
-                        .exact64
-                        .dot_ajtai_rows_rank1(&params.a1.coeffs[ps], w_fold, lay.r_s);
+            for k in 0..KAPPA_S {
                 for c in 0..S648_D {
-                    let diff = aw[c] - tc_exact[ps][0][c];
+                    let diff = aw_all[ps][k][c] - tc_exact[ps][k][c];
                     if diff % p_i != 0 {
                         return None;
                     }
-                    q_quot[ps][0][c] = diff / p_i;
-                }
-            } else {
-                let aw = params
-                    .exact64
-                    .dot_ajtai_rows(&params.a1.coeffs[ps], w_fold, lay.r_s);
-                for k in 0..2 {
-                    for c in 0..S648_D {
-                        let diff = aw[k][c] - tc_exact[ps][k][c];
-                        if diff % p_i != 0 {
-                            return None;
-                        }
-                        q_quot[ps][k][c] = diff / p_i;
-                    }
+                    q_quot[ps][k][c] = diff / p_i;
                 }
             }
         }
@@ -1191,10 +1180,14 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let tb1 = Instant::now();
 
     // 2. Right part (`w_1`): `A_1 * w_1` + `gamma_e * E * w_1`
-    let aext_gl: Vec<[[u64; GL_N2048]; 4]> = (0..n_ch)
+    //    Uses 50-bit Crandall IFMA 648-pt exact $S_{648}$ trace-adjoint (replaces 2048-pt Goldilocks!)
+    //    tiled in `R_TILE = 128` rows (`1.3 MiB` L3-resident temp instead of `40.5 MiB`!)
+    let u_ntts: Vec<_> = (0..n_ch)
         .map(|ch| {
-            let ext = extend_alpha_for_s648_adjoint(&alpha_a[ch]);
-            params.gl2048.transform_aext(&ext)
+            params
+                .exact64
+                .p0
+                .transform_alpha_adjoint_6limbs(&alpha_a[ch])
         })
         .collect();
     let alpha_e_scaled: [Q64Ext; R162_D] = std::array::from_fn(|i| alpha_e[i].mul(gamma_e));
@@ -1206,80 +1199,75 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         ae_c1[i] = alpha_e_ext[i].c1;
     }
 
-    let w_row_weights: Vec<[Q64Ext; S648_D]> = par_map_range(lay.r_s, |rho| {
-        let mut gl_acc = [[0u64; GL_N2048]; 4];
-        for ps in 0..NP {
-            for k in 0..KAPPA_S {
-                let ch = ps * KAPPA_S + k;
-                let a_poly = &params.a1.coeffs[ps][rho * KAPPA_S + k];
-                let a_ntt = params.gl2048.transform_rev_i16(a_poly);
-                let ext_ntt = &aext_gl[ch];
-                for limb in 0..4 {
-                    let dst = &mut gl_acc[limb];
-                    let src = &ext_ntt[limb];
-                    if let Some(avx) = avx_q64 {
-                        avx.gl_mac_slice(dst, &a_ntt, src);
-                        continue;
-                    }
-                    for idx in 0..GL_N2048 {
-                        dst[idx] = gl_add_nc(dst[idx], gl_mul_nc(a_ntt[idx], src[idx]));
-                    }
-                }
-            }
-        }
-        let mut row_w = params.gl2048.finish_q64_ext(&mut gl_acc);
-        for u in 0..4 {
-            let er = eq_row_sub[rho * 4 + u];
-            if er.is_zero() {
-                continue;
-            }
-            let mut bits = [0usize; R162_D];
-            let mut nb = 0usize;
-            for wi in 0..3 {
-                let mut word = er.w[wi];
-                let base_b = wi * 64;
-                while word != 0 {
-                    bits[nb] = base_b + word.trailing_zeros() as usize;
-                    nb += 1;
-                    word &= word - 1;
-                }
-            }
-            if let Some(avx) = avx_q64 {
-                avx.add_alpha_e_row_weights(&ae_c0, &ae_c1, &bits[..nb], &mut row_w, u);
-                continue;
-            }
-            for c in 0..R162_D {
-                let mut acc = Q64ExtAcc::ZERO;
-                for &bit in &bits[..nb] {
-                    acc.add_assign(alpha_e_ext[bit + c]);
-                }
-                let v = acc.finalize();
-                let signed_v = if (c & 1) == 0 { v } else { v.neg() };
-                row_w[(c << 2) + u] = row_w[(c << 2) + u].add(signed_v);
-            }
-        }
-        row_w
-    });
+    const R_TILE: usize = 128;
     let w_sc_len = S648_D << log_r;
     let c_per_t = S648_D.div_ceil(nt_l);
-    talon_math::config::par_scope(|s| {
-        let l_w_slice = &mut l_vec[lay.w_offset..lay.w_offset + w_sc_len];
-        let wr = &w_row_weights;
-        for (ti, chunk) in l_w_slice.chunks_mut(c_per_t << log_r).enumerate() {
-            let c0 = ti * c_per_t;
-            s.spawn(move || {
-                let n_c = chunk.len() >> log_r;
-                for dc in 0..n_c {
-                    let c = c0 + dc;
-                    let off = dc << log_r;
-                    for rho in 0..rs {
-                        chunk[off + rho] = wr[rho][c];
+    let mut rho_tile_base = 0usize;
+    while rho_tile_base < rs {
+        let tile_len = R_TILE.min(rs - rho_tile_base);
+        let tile_rows: Vec<[Q64Ext; S648_D]> = par_map_range(tile_len, |dr| {
+            let rho = rho_tile_base + dr;
+            let mut a_refs: [&[i16; S648_D]; 6] = [&params.a1.coeffs[0][0]; 6];
+            for ps in 0..NP {
+                for k in 0..KAPPA_S {
+                    a_refs[ps * KAPPA_S + k] = &params.a1.coeffs[ps][rho * KAPPA_S + k];
+                }
+            }
+            let mut row_w = params
+                .exact64
+                .p0
+                .eval_adjoint_row_q64(&u_ntts, &a_refs[..n_ch]);
+            for u in 0..4 {
+                let er = eq_row_sub[rho * 4 + u];
+                if er.is_zero() {
+                    continue;
+                }
+                let mut bits = [0usize; R162_D];
+                let mut nb = 0usize;
+                for wi in 0..3 {
+                    let mut word = er.w[wi];
+                    let base_b = wi * 64;
+                    while word != 0 {
+                        bits[nb] = base_b + word.trailing_zeros() as usize;
+                        nb += 1;
+                        word &= word - 1;
                     }
                 }
-            });
-        }
-    });
-    drop(w_row_weights);
+                if let Some(avx) = avx_q64 {
+                    avx.add_alpha_e_row_weights(&ae_c0, &ae_c1, &bits[..nb], &mut row_w, u);
+                    continue;
+                }
+                for c in 0..R162_D {
+                    let mut acc = Q64ExtAcc::ZERO;
+                    for &bit in &bits[..nb] {
+                        acc.add_assign(alpha_e_ext[bit + c]);
+                    }
+                    let v = acc.finalize();
+                    let signed_v = if (c & 1) == 0 { v } else { v.neg() };
+                    row_w[(c << 2) + u] = row_w[(c << 2) + u].add(signed_v);
+                }
+            }
+            row_w
+        });
+        talon_math::config::par_scope(|s| {
+            let l_w_slice = &mut l_vec[lay.w_offset..lay.w_offset + w_sc_len];
+            let tr_ref = &tile_rows;
+            for (ti, chunk) in l_w_slice.chunks_mut(c_per_t << log_r).enumerate() {
+                let c0 = ti * c_per_t;
+                s.spawn(move || {
+                    let n_c = chunk.len() >> log_r;
+                    for dc in 0..n_c {
+                        let c = c0 + dc;
+                        let off = (dc << log_r) + rho_tile_base;
+                        for dr in 0..tile_len {
+                            chunk[off + dr] = tr_ref[dr][c];
+                        }
+                    }
+                });
+            }
+        });
+        rho_tile_base += tile_len;
+    }
 
     // 3. Packed `z1_bits` region (`[w_offset + z1_offset .. + z1_len)`):
     //    `gamma_bz * B_z^T alpha_bz - gamma_e * c_1^T alpha_e + gamma_z1 * eq_col^T alpha_z1`
@@ -1629,6 +1617,7 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
 
             let r_splits = (num_threads() * 2 / n_ch).clamp(1, 8).min(lay.r_s);
             let r_step = lay.r_s.div_ceil(r_splits);
+            let ifma_tok = Avx512IfmaToken::try_new();
             let a_bar_parts: Vec<[Q64Ext; S648_D]> = par_map_range(n_ch * r_splits, |tid| {
                 let ch = tid / r_splits;
                 let sub = tid % r_splits;
@@ -1636,6 +1625,19 @@ pub(crate) fn verify_inner<const KAPPA_S: usize, const NP: usize>(
                 let r_hi = (r_lo + r_step).min(lay.r_s);
                 let ps = ch / KAPPA_S;
                 let k = ch % KAPPA_S;
+                if let Some(tok) = ifma_tok {
+                    let mut out = [Q64Ext::ZERO; S648_D];
+                    tok.s648_a_bar_chunk(
+                        &params.a1.coeffs[ps],
+                        &eq_r,
+                        r_lo,
+                        r_hi,
+                        KAPPA_S,
+                        k,
+                        &mut out,
+                    );
+                    return out;
+                }
                 let mut accs = [Q64ExtAcc::ZERO; S648_D];
                 for rho in r_lo..r_hi {
                     let er = eq_r[rho];

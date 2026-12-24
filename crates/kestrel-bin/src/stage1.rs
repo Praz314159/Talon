@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use talon_math::arch::avx512::Avx512BwToken;
-use talon_math::config::{num_threads, par_map_range};
+use talon_math::config::{num_threads, par_for_chunks_mut, par_map_range};
 use talon_math::field::f2_162::F2_162;
 use talon_math::ring::s648::{
     Challenge162Signed, I16x8, I32x8, S648_D, S648_N81, S648_PRIMES, S648RnsNtt,
@@ -118,7 +118,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
         j_start: usize,
         n_cols: usize,
     ) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
-        debug_assert!(n_cols <= 8 && r_s.is_multiple_of(8));
+        debug_assert!(n_cols <= 32 && r_s.is_multiple_of(8));
         let p_idx = prime_indices::<NP>();
         if n_cols.is_multiple_of(4)
             && let Some(avx) = Avx512BwToken::try_new()
@@ -146,7 +146,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
         }
 
         let mut col_ntt = vec![[[[I16x8::default(); S648_N81]; KAPPA_S]; NP]; n_cols];
-        let mut packed_bytes = [[[0u8; S648_N81]; 8]; 8];
+        let mut packed_bytes = [[[0u8; S648_N81]; 8]; 32];
         for rho_blk in (0..r_s).step_by(8) {
             match witness {
                 BinaryWitness::F2Slice(w1) => {
@@ -176,7 +176,7 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
             for ps in 0..NP {
                 let ntt_p = &self.rns.primes[p_idx[ps]];
                 let a_slice = &self.ntt_mont[ps];
-                let mut w_ntts = [[[I16x8::default(); S648_N81]; 8]; 8];
+                let mut w_ntts = [[[I16x8::default(); S648_N81]; 8]; 32];
                 for c_idx in 0..n_cols {
                     for r in 0..8 {
                         w_ntts[c_idx][r] = ntt_p.forward_bin_bytes(&packed_bytes[c_idx][r]);
@@ -217,7 +217,8 @@ impl<const KAPPA_S: usize, const NP: usize> S648Ajtai<KAPPA_S, NP> {
     }
 }
 
-/// Fast 1-prime (`p = 17497`, 3-insn `vpmulhrsw` Barretts) streaming fold `w_1 = W_1 * c_1`.
+/// Fast 1-prime (`p = 17497`, 3-insn `vpmulhrsw` Barretts) row-partitioned streaming fold
+/// `w_1 = W_1 * c_1`: parallel `c_ntt1`, zero `partial_ntts` allocation, L1d-resident `RQ_TILE = 4`!
 pub fn fold_w1_streaming_1prime(
     rns: &S648RnsNtt,
     r_s: usize,
@@ -226,45 +227,47 @@ pub fn fold_w1_streaming_1prime(
     cs: &[Challenge162Signed],
 ) -> Vec<[i64; S648_D]> {
     let ntt1 = &rns.primes[1]; // 17497
-    let c_ntt1: Vec<[I16x8; S648_N81]> = cs
-        .iter()
-        .map(|c| ntt1.forward_i16_mont_scaled(&c.to_s648_i16()))
-        .collect();
+    let c_ntt1: Vec<[I16x8; S648_N81]> =
+        par_map_range(m_s, |j| ntt1.forward_i16_mont_scaled(&cs[j].to_s648_i16()));
 
-    let n_workers = num_threads().min(m_s / 4).max(1);
-    let cols_per_worker = (m_s.div_ceil(n_workers) + 3) & !3;
-    let actual_workers = m_s.div_ceil(cols_per_worker);
     let avx_bw = if r_s.is_multiple_of(4) {
         Avx512BwToken::try_new()
     } else {
         None
     };
 
-    let partial_ntts: Vec<Vec<[I16x8; S648_N81]>> = par_map_range(actual_workers, |wi| {
-        let j_begin = wi * cols_per_worker;
-        let j_end = (j_begin + cols_per_worker).min(m_s);
+    let n_workers = num_threads().min(r_s / 4).max(1);
+    let rows_per_worker = (r_s.div_ceil(n_workers) + 7) & !7;
+    let mut out = vec![[0i64; S648_D]; r_s];
+
+    par_for_chunks_mut(&mut out, rows_per_worker, |wi, out_chunk| {
+        let rho_begin = wi * rows_per_worker;
+        let rho_end = rho_begin + out_chunk.len();
         if let Some(avx) = avx_bw {
-            return match witness {
-                BinaryWitness::F2Slice(w1) => {
-                    avx.s648_fold_1prime_worker_f2(ntt1, w1, &c_ntt1, r_s, j_begin, j_end)
-                }
-                BinaryWitness::PackedS648(pk) => {
-                    avx.s648_fold_1prime_worker_packed(ntt1, pk, &c_ntt1, r_s, j_begin, j_end)
-                }
-            };
+            match witness {
+                BinaryWitness::F2Slice(w1) => avx.s648_fold_1prime_rows_f2(
+                    ntt1, w1, &c_ntt1, r_s, m_s, rho_begin, rho_end, out_chunk,
+                ),
+                BinaryWitness::PackedS648(pk) => avx.s648_fold_1prime_rows_packed(
+                    ntt1, pk, &c_ntt1, r_s, m_s, rho_begin, rho_end, out_chunk,
+                ),
+            }
+            return;
         }
-        let mut acc1 = vec![[I16x8::default(); S648_N81]; r_s];
-        for j_blk in (j_begin..j_end).step_by(8) {
-            let n_c = (j_end - j_blk).min(8);
-            for rho_blk in (0..r_s).step_by(8) {
+        let mut acc1 = vec![[I16x8::default(); S648_N81]; out_chunk.len()];
+        for j_blk in (0..m_s).step_by(8) {
+            let n_c = (m_s - j_blk).min(8);
+            for rho_off in (0..out_chunk.len()).step_by(8) {
+                let n_r = (out_chunk.len() - rho_off).min(8);
                 let mut tmp1 = [[I32x8::zero(); S648_N81]; 8];
                 for o in 0..n_c {
                     let j = j_blk + o;
                     let cn1 = &c_ntt1[j];
-                    for r in 0..8 {
+                    for r in 0..n_r {
+                        let rho = rho_begin + rho_off + r;
                         let w_n1 = match witness {
                             BinaryWitness::F2Slice(w1) => {
-                                let base = j * (r_s * 4) + (rho_blk + r) * 4;
+                                let base = j * (r_s * 4) + rho * 4;
                                 let quad = [w1[base], w1[base + 1], w1[base + 2], w1[base + 3]];
                                 if quad[0].is_zero()
                                     && quad[1].is_zero()
@@ -277,7 +280,7 @@ pub fn fold_w1_streaming_1prime(
                                 ntt1.forward_bin_bytes(&bytes)
                             }
                             BinaryWitness::PackedS648(pk) => {
-                                ntt1.forward_bin_bytes(&pk[j * r_s + rho_blk + r])
+                                ntt1.forward_bin_bytes(&pk[j * r_s + rho])
                             }
                         };
                         let t1 = &mut tmp1[r];
@@ -286,9 +289,8 @@ pub fn fold_w1_streaming_1prime(
                         }
                     }
                 }
-                for r in 0..8 {
-                    let rho = rho_blk + r;
-                    let a1 = &mut acc1[rho];
+                for r in 0..n_r {
+                    let a1 = &mut acc1[rho_off + r];
                     for i in 0..S648_N81 {
                         let r1 = tmp1[r][i]
                             .mont_reduce_to_i16(ntt1.p_vec, ntt1.pinv_vec)
@@ -298,24 +300,14 @@ pub fn fold_w1_streaming_1prime(
                 }
             }
         }
-        acc1
-    });
-
-    par_map_range(r_s, |rho| {
-        let mut tot1 = [I16x8::default(); S648_N81];
-        for p1a in &partial_ntts {
-            let s1 = &p1a[rho];
-            for i in 0..S648_N81 {
-                tot1[i] = tot1[i].add(s1[i]).barrett(ntt1.p_vec, ntt1.vbar_vec);
+        for (slot, ntt_row) in out_chunk.iter_mut().zip(acc1.iter()) {
+            let poly = ntt1.inverse_i16(ntt_row);
+            for idx in 0..S648_D {
+                slot[idx] = poly[idx] as i64;
             }
         }
-        let c1_poly = ntt1.inverse_i16(&tot1);
-        let mut out = [0i64; S648_D];
-        for idx in 0..S648_D {
-            out[idx] = c1_poly[idx] as i64;
-        }
-        out
-    })
+    });
+    out
 }
 
 /// Exact 2-prime CRT fallback fold (`17497 * 19441 = 340.16M`) for pathological adversarial witnesses
