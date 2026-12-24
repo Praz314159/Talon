@@ -406,6 +406,84 @@ mod tests {
             sumcheck_fold_q64_slice_avx512(&b_e, &mut b_folded_s, r0);
             assert_eq!(b_folded_s, vb_next, "sumcheck_fold_q64_slice mismatch");
 
+            // 3c. Compact i8 IFMA Round-0 eval + fold + Bin1Proj256 i8 projection bit-exactness!
+            let a8: Vec<i8> = (0..n)
+                .map(|i| match i {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    2 => -64,
+                    3 => 63,
+                    4 => 0,
+                    _ => ((prng.next_u64() % 256) as u8) as i8,
+                })
+                .collect();
+            if super::has_avx512_ifma() {
+                let (ig0, ig2) = sumcheck_round0_eval_i8_ifma_avx512(&a8, &b_e, 0, n / 2);
+                let (mut eg0, mut eg2) = (Q64Ext::ZERO, Q64Ext::ZERO);
+                for i in 0..(n / 2) {
+                    let x0 = a8[2 * i] as i64;
+                    let x1 = a8[2 * i + 1] as i64;
+                    eg0 = eg0.add(b_e[2 * i].scale_i64(x0));
+                    let x2 = 2 * x1 - x0;
+                    let b2 = b_e[2 * i + 1].add(b_e[2 * i + 1]).sub(b_e[2 * i]);
+                    eg2 = eg2.add(b2.scale_i64(x2));
+                }
+                assert_eq!((ig0, ig2), (eg0, eg2), "round0 i8 IFMA eval mismatch");
+            }
+            let mut a8_folded = vec![Q64Ext::ZERO; n / 2];
+            sumcheck_round0_fold_a_i8_avx512(&a8, &mut a8_folded, 0, r0);
+            for i in 0..(n / 2) {
+                let x0 = a8[2 * i] as i64;
+                let x1 = a8[2 * i + 1] as i64;
+                let exp = Q64Ext::from_i64(x0).add(r0.scale_i64(x1 - x0));
+                assert_eq!(a8_folded[i], exp, "round0_fold_a_i8 mismatch at {i}");
+            }
+            {
+                use crate::projections::bin1::Bin1Proj256;
+                let proj = Bin1Proj256::from_seed_and_nonce([0x77u8; 32], 0, 513);
+                let (k0, k1) = proj.keys();
+                let blk0: Vec<i8> = (0..513)
+                    .map(|i| match i {
+                        0 => i8::MIN,
+                        1 => i8::MAX,
+                        254 => i8::MIN,
+                        255 => i8::MAX,
+                        _ => ((prng.next_u64() & 0xFF) as u8) as i8,
+                    })
+                    .collect();
+                let blk1: Vec<i8> = vec![i8::MIN; 513]; // worst-case TILE=255 magnitude check!
+                let mut out_avx = [[0i64; 256]; 2];
+                avx512_bin1_apply_blocks_i8(k0, k1, 0, &[&blk0[..], &blk1[..]], &mut out_avx);
+                let scalar_ref = |w: &[i8]| -> [i64; 256] {
+                    let mut loc = [0i64; 256];
+                    let step = k1 | 1;
+                    for (x, &vs) in w.iter().enumerate() {
+                        let v = vs as i64;
+                        let lut4 = [0i64, v, -v, 0];
+                        let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
+                        for wi in 0..8 {
+                            let mut wd = Bin1Proj256::mix64(cur);
+                            cur = cur.wrapping_add(step);
+                            for r in 0..32 {
+                                loc[wi * 32 + r] += lut4[(wd & 3) as usize];
+                                wd >>= 2;
+                            }
+                        }
+                    }
+                    loc
+                };
+                assert_eq!(
+                    out_avx[0],
+                    scalar_ref(&blk0),
+                    "avx512_bin1_apply_blocks_i8 blk0 mismatch"
+                );
+                assert_eq!(
+                    out_avx[1],
+                    scalar_ref(&blk1),
+                    "avx512_bin1_apply_blocks_i8 blk1 mismatch"
+                );
+            }
+
             // 4. Zero-NTT sparse one-hot leaf accumulator bit-exactness vs scalar u128!
             let lp = 32usize;
             let mut table = vec![[0u64; 2 * R128_D]; lp];

@@ -94,6 +94,36 @@ pub fn checked_l2_norm_sq_i16(v: &[i16]) -> Option<u128> {
     Some(s)
 }
 
+/// Checked squared Euclidean norm `||v||_2^2` for compact `i8` witnesses (`u64` inner loop, zero overflow).
+#[inline]
+pub fn checked_l2_norm_sq_i8(v: &[i8]) -> Option<u128> {
+    if v.len() >= 65_536 && num_threads() > 1 {
+        let nt = num_threads();
+        let blk = v.len().div_ceil(nt);
+        let parts: Vec<u128> = par_map_range(nt, |tid| {
+            let lo = tid * blk;
+            let hi = (lo + blk).min(v.len());
+            let mut s = 0u64;
+            for &x in &v[lo..hi] {
+                let a = x as i64;
+                s = s.wrapping_add((a * a) as u64);
+            }
+            s as u128
+        });
+        let mut tot = 0u128;
+        for p in parts {
+            tot = tot.checked_add(p)?;
+        }
+        return Some(tot);
+    }
+    let mut s = 0u128;
+    for &x in v {
+        let a = x as i64;
+        s += (a * a) as u128;
+    }
+    Some(s)
+}
+
 /// Infinity norm `max_i |v_i|` in `u64`.
 #[inline]
 pub fn linf_norm_i64(v: &[i64]) -> u64 {

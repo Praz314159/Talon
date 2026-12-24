@@ -605,6 +605,212 @@ pub unsafe fn sumcheck_round0_eval_i16_ifma_avx512(
     }
 }
 
+/// 8-wide AVX-512IFMA biased Round-0 evaluation for compact `a_small: &[i8]`:
+/// shifts `a0, a2 = 2*a1 - a0` by `BIAS = 512` (`< 2^10`), splits `b` into 32+32 limbs,
+/// and accumulates `10b x 32b = 42b < 52b` in 8 `vpmadd52lo_epu64`s!
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn sumcheck_round0_eval_i8_ifma_avx512(
+    a_small: &[i8],
+    b: &[Q64Ext],
+    start: usize,
+    end: usize,
+) -> (Q64Ext, Q64Ext) {
+    use crate::field::q64::{q_add, q_neg, q_reduce128};
+    const BIAS: i64 = 512; // > 3 * 128 = 384
+    const FLUSH_PAIRS: usize = 2048 * 8;
+    let full_end = (a_small.len().min(b.len()) / 2).min(end);
+    unsafe {
+        let v_bias = _mm512_set1_epi64(BIAS);
+        let v_mask32 = _mm512_set1_epi64(0xFFFF_FFFFu64 as i64);
+        let v_zero = _mm512_setzero_si512();
+        let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let ap = a_small.as_ptr();
+        let bp = b.as_ptr();
+
+        let reduce_biased = |alo: __m512i, ahi: __m512i, slo: __m512i, shi: __m512i| -> u64 {
+            let mut a_lo = [0u64; 8];
+            let mut a_hi = [0u64; 8];
+            let mut s_lo = [0u64; 8];
+            let mut s_hi = [0u64; 8];
+            _mm512_storeu_si512(a_lo.as_mut_ptr() as *mut __m512i, alo);
+            _mm512_storeu_si512(a_hi.as_mut_ptr() as *mut __m512i, ahi);
+            _mm512_storeu_si512(s_lo.as_mut_ptr() as *mut __m512i, slo);
+            _mm512_storeu_si512(s_hi.as_mut_ptr() as *mut __m512i, shi);
+            let mut acc_i128 = 0i128;
+            for k in 0..8 {
+                let pos = (a_lo[k] as u128) + ((a_hi[k] as u128) << 32);
+                let sub = (BIAS as u128) * ((s_lo[k] as u128) + ((s_hi[k] as u128) << 32));
+                acc_i128 += (pos as i128) - (sub as i128);
+            }
+            if acc_i128 >= 0 {
+                q_reduce128(acc_i128 as u128)
+            } else {
+                q_neg(q_reduce128(acc_i128.unsigned_abs()))
+            }
+        };
+
+        let mut g0 = Q64Ext::ZERO;
+        let mut g2 = Q64Ext::ZERO;
+        let mut i = start;
+        let end8 = start + ((full_end.saturating_sub(start)) & !7);
+        while i < end8 {
+            let blk_end = (i + FLUSH_PAIRS).min(end8);
+            let mut g0_c0_lo = v_zero;
+            let mut g0_c0_hi = v_zero;
+            let mut g0_c1_lo = v_zero;
+            let mut g0_c1_hi = v_zero;
+            let mut s0_c0_lo = v_zero;
+            let mut s0_c0_hi = v_zero;
+            let mut s0_c1_lo = v_zero;
+            let mut s0_c1_hi = v_zero;
+
+            let mut g2_c0_lo = v_zero;
+            let mut g2_c0_hi = v_zero;
+            let mut g2_c1_lo = v_zero;
+            let mut g2_c1_hi = v_zero;
+            let mut s2_c0_lo = v_zero;
+            let mut s2_c0_hi = v_zero;
+            let mut s2_c1_lo = v_zero;
+            let mut s2_c1_hi = v_zero;
+
+            while i < blk_end {
+                let raw0 = _mm_loadl_epi64(ap.add(2 * i) as *const __m128i);
+                let raw1 = _mm_loadl_epi64(ap.add(2 * i + 8) as *const __m128i);
+                let aw0 = _mm512_cvtepi8_epi64(raw0);
+                let aw1 = _mm512_cvtepi8_epi64(raw1);
+                let a0_i = _mm512_permutex2var_epi64(aw0, idx_even, aw1);
+                let a1_i = _mm512_permutex2var_epi64(aw0, idx_odd, aw1);
+                let a2_i = _mm512_sub_epi64(_mm512_add_epi64(a1_i, a1_i), a0_i);
+                let u0 = _mm512_add_epi64(a0_i, v_bias);
+                let u2 = _mm512_add_epi64(a2_i, v_bias);
+
+                let (b0_0, b0_1, b1_0, b1_1) = load8_pairs_q64ext_soa(bp.add(2 * i));
+
+                let b0_0l = _mm512_and_si512(b0_0, v_mask32);
+                let b0_0h = _mm512_srli_epi64(b0_0, 32);
+                let b0_1l = _mm512_and_si512(b0_1, v_mask32);
+                let b0_1h = _mm512_srli_epi64(b0_1, 32);
+
+                g0_c0_lo = _mm512_madd52lo_epu64(g0_c0_lo, u0, b0_0l);
+                g0_c0_hi = _mm512_madd52lo_epu64(g0_c0_hi, u0, b0_0h);
+                g0_c1_lo = _mm512_madd52lo_epu64(g0_c1_lo, u0, b0_1l);
+                g0_c1_hi = _mm512_madd52lo_epu64(g0_c1_hi, u0, b0_1h);
+                s0_c0_lo = _mm512_add_epi64(s0_c0_lo, b0_0l);
+                s0_c0_hi = _mm512_add_epi64(s0_c0_hi, b0_0h);
+                s0_c1_lo = _mm512_add_epi64(s0_c1_lo, b0_1l);
+                s0_c1_hi = _mm512_add_epi64(s0_c1_hi, b0_1h);
+
+                let b2_0 = q64_sub_x8(q64_add_x8(b1_0, b1_0), b0_0);
+                let b2_1 = q64_sub_x8(q64_add_x8(b1_1, b1_1), b0_1);
+                let b2_0l = _mm512_and_si512(b2_0, v_mask32);
+                let b2_0h = _mm512_srli_epi64(b2_0, 32);
+                let b2_1l = _mm512_and_si512(b2_1, v_mask32);
+                let b2_1h = _mm512_srli_epi64(b2_1, 32);
+
+                g2_c0_lo = _mm512_madd52lo_epu64(g2_c0_lo, u2, b2_0l);
+                g2_c0_hi = _mm512_madd52lo_epu64(g2_c0_hi, u2, b2_0h);
+                g2_c1_lo = _mm512_madd52lo_epu64(g2_c1_lo, u2, b2_1l);
+                g2_c1_hi = _mm512_madd52lo_epu64(g2_c1_hi, u2, b2_1h);
+                s2_c0_lo = _mm512_add_epi64(s2_c0_lo, b2_0l);
+                s2_c0_hi = _mm512_add_epi64(s2_c0_hi, b2_0h);
+                s2_c1_lo = _mm512_add_epi64(s2_c1_lo, b2_1l);
+                s2_c1_hi = _mm512_add_epi64(s2_c1_hi, b2_1h);
+
+                i += 8;
+            }
+            g0.c0 = q_add(g0.c0, reduce_biased(g0_c0_lo, g0_c0_hi, s0_c0_lo, s0_c0_hi));
+            g0.c1 = q_add(g0.c1, reduce_biased(g0_c1_lo, g0_c1_hi, s0_c1_lo, s0_c1_hi));
+            g2.c0 = q_add(g2.c0, reduce_biased(g2_c0_lo, g2_c0_hi, s2_c0_lo, s2_c0_hi));
+            g2.c1 = q_add(g2.c1, reduce_biased(g2_c1_lo, g2_c1_hi, s2_c1_lo, s2_c1_hi));
+        }
+
+        while i < end {
+            let a0 = if 2 * i < a_small.len() {
+                a_small[2 * i] as i64
+            } else {
+                0
+            };
+            let a1 = if 2 * i + 1 < a_small.len() {
+                a_small[2 * i + 1] as i64
+            } else {
+                0
+            };
+            let b0 = if 2 * i < b.len() {
+                b[2 * i]
+            } else {
+                Q64Ext::ZERO
+            };
+            let b1 = if 2 * i + 1 < b.len() {
+                b[2 * i + 1]
+            } else {
+                Q64Ext::ZERO
+            };
+            if a0 != 0 {
+                g0 = g0.add(b0.scale_i64(a0));
+            }
+            let a2 = 2 * a1 - a0;
+            if a2 != 0 {
+                g2 = g2.add(b1.add(b1).sub(b0).scale_i64(a2));
+            }
+            i += 1;
+        }
+        (g0, g2)
+    }
+}
+
+/// 8-wide AVX-512 Round-0 `a`-only fold for compact `a_small: &[i8]` (`b` already folded in-place!).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn sumcheck_round0_fold_a_i8_avx512(
+    a_small: &[i8],
+    a_dst: &mut [Q64Ext],
+    base: usize,
+    r0: Q64Ext,
+) {
+    unsafe {
+        let n = a_dst.len();
+        let full_pairs = (a_small.len() / 2).saturating_sub(base).min(n);
+        let vr0 = _mm512_set1_epi64(r0.c0 as i64);
+        let vr1 = _mm512_set1_epi64(r0.c1 as i64);
+        let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let ap = a_small.as_ptr();
+        let adp = a_dst.as_mut_ptr();
+        let n8 = full_pairs & !7;
+        let mut off = 0usize;
+        while off < n8 {
+            let i = base + off;
+            let raw0 = _mm_loadl_epi64(ap.add(2 * i) as *const __m128i);
+            let raw1 = _mm_loadl_epi64(ap.add(2 * i + 8) as *const __m128i);
+            let aw0 = _mm512_cvtepi8_epi64(raw0);
+            let aw1 = _mm512_cvtepi8_epi64(raw1);
+            let a0_i = _mm512_permutex2var_epi64(aw0, idx_even, aw1);
+            let a1_i = _mm512_permutex2var_epi64(aw0, idx_odd, aw1);
+            let da_q = q64_from_i64_x8(_mm512_sub_epi64(a1_i, a0_i));
+            let a0_q = q64_from_i64_x8(a0_i);
+            let fa0 = q64_add_x8(a0_q, q64_mul_x8(vr0, da_q));
+            let fa1 = q64_mul_x8(vr1, da_q);
+            store8_q64ext_soa(adp.add(off), fa0, fa1);
+            off += 8;
+        }
+        while off < n {
+            let i = base + off;
+            let a0 = if 2 * i < a_small.len() {
+                a_small[2 * i] as i64
+            } else {
+                0
+            };
+            let a1 = if 2 * i + 1 < a_small.len() {
+                a_small[2 * i + 1] as i64
+            } else {
+                0
+            };
+            a_dst[off] = Q64Ext::from_i64(a0).add(r0.scale_i64(a1 - a0));
+            off += 1;
+        }
+    }
+}
+
 /// 8-wide AVX-512 Round-0 `a`-only fold for compact `a_small: &[i16]` (`b` already folded in-place!).
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn sumcheck_round0_fold_a_i16_avx512(

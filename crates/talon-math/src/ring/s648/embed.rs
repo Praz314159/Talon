@@ -482,11 +482,23 @@ impl Challenge162Signed {
     /// Deterministic half-balanced sign derivation in $S_{648}$ coordinates from sorted `pos`:
     /// assigns 10 `+1`s and 10 `-1`s in each half of `pos` in $S_{648}$ (converted back to $R^{(3)}$
     /// via $X \mapsto -Y^4$) to cancel $\{0,1\}$ DC amplification while preserving exact mod-2
-    /// injectivity from `pos` (Lemma 5.6).
+    /// injectivity from `pos` (Lemma 5.6). Uses 16-bit rejection samples (1 SHAKE256 rate block!).
     fn derive_signs(pos: &[u8; S648_CHALLENGE_WEIGHT]) -> [i8; S648_CHALLENGE_WEIGHT] {
         let mut xof = crate::transcript::Shake256::new();
-        xof.absorb(b"TALON_S648_SIGN_V2:");
+        xof.absorb(b"TALON_S648_SIGN_V3:");
         xof.absorb(pos);
+        let mut buf = [0u8; 64];
+        xof.squeeze(&mut buf);
+        let mut bpos = 0usize;
+        let mut next_u16 = || -> u16 {
+            if bpos + 2 > buf.len() {
+                xof.squeeze(&mut buf);
+                bpos = 0;
+            }
+            let v = u16::from_le_bytes([buf[bpos], buf[bpos + 1]]);
+            bpos += 2;
+            v
+        };
         const HALF: usize = S648_CHALLENGE_WEIGHT / 2;
         let mut s_s648 = [1i8; S648_CHALLENGE_WEIGHT];
         for half_idx in 0..2 {
@@ -496,10 +508,10 @@ impl Challenge162Signed {
                 deck[i] = i;
             }
             for i in 0..(HALF / 2) {
-                let rem = (HALF - i) as u64;
-                let lim = u64::MAX - (u64::MAX % rem);
+                let rem = (HALF - i) as u16;
+                let lim = u16::MAX - (u16::MAX % rem);
                 let r = loop {
-                    let v = xof.squeeze_u64();
+                    let v = next_u16();
                     if v < lim {
                         break (v % rem) as usize;
                     }
@@ -516,19 +528,30 @@ impl Challenge162Signed {
         sgn
     }
 
-    /// Sample one weight-40 signed challenge from transcript `tr` via partial Fisher–Yates.
-    pub fn sample(tr: &mut Transcript, label: &[u8]) -> Self {
+    #[inline]
+    fn sample_from_xof(mut xof: crate::transcript::Shake256) -> Self {
         let mut deck = [0u8; R162_D];
-        for i in 0..R162_D {
-            deck[i] = i as u8;
+        for (i, slot) in deck.iter_mut().enumerate() {
+            *slot = i as u8;
         }
-        let mut xof = tr.fork_xof(label);
+        let mut buf = [0u8; 96];
+        xof.squeeze(&mut buf);
+        let mut bpos = 0usize;
+        let mut next_u16 = || -> u16 {
+            if bpos + 2 > buf.len() {
+                xof.squeeze(&mut buf);
+                bpos = 0;
+            }
+            let v = u16::from_le_bytes([buf[bpos], buf[bpos + 1]]);
+            bpos += 2;
+            v
+        };
 
         for i in 0..S648_CHALLENGE_WEIGHT {
-            let rem = (R162_D - i) as u64;
-            let lim = u64::MAX - (u64::MAX % rem);
+            let rem = (R162_D - i) as u16;
+            let lim = u16::MAX - (u16::MAX % rem);
             let r = loop {
-                let v = xof.squeeze_u64();
+                let v = next_u16();
                 if v < lim {
                     break (v % rem) as usize;
                 }
@@ -542,15 +565,30 @@ impl Challenge162Signed {
         Self { pos, sgn }
     }
 
+    /// Sample one weight-40 signed challenge from transcript `tr` via partial Fisher–Yates.
+    pub fn sample(tr: &mut Transcript, label: &[u8]) -> Self {
+        Self::sample_from_xof(tr.fork_xof(label))
+    }
+
+    /// Sample `n` independent weight-40 signed challenges in parallel from a single Fiat–Shamir seed
+    /// (domain-separated SHAKE256 PRF expansion, 1-block 16-bit rejection sampling).
     pub fn sample_vec(tr: &mut Transcript, label: &[u8], n: usize) -> Vec<Self> {
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut l = Vec::with_capacity(label.len() + 8);
-            l.extend_from_slice(label);
-            l.extend_from_slice(&(i as u64).to_le_bytes());
-            out.push(Self::sample(tr, &l));
+        let seed = tr.challenge_seed(label);
+        if n >= 32 && crate::config::num_threads() > 1 {
+            crate::config::par_map_range(n, |i| {
+                Self::sample_from_xof(crate::transcript::Shake256::from_seed_domain(
+                    &seed, i as u64,
+                ))
+            })
+        } else {
+            (0..n)
+                .map(|i| {
+                    Self::sample_from_xof(crate::transcript::Shake256::from_seed_domain(
+                        &seed, i as u64,
+                    ))
+                })
+                .collect()
         }
-        out
     }
 
     /// Reduction modulo 2 into $\F_{2^{162}}$ (since $\pm 1 \equiv 1 \pmod 2$).
