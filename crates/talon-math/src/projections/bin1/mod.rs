@@ -1,7 +1,7 @@
 //! Exact CLT-free 256-row dense $\mathrm{Bin}_1$ Johnson–Lindenstrauss projections
 //! (`Bin1CramerChernoff.lean`, `ComposedBin1Modular.lean`) for L1/L2-resident tail stages
 //! and compact sublinear 2-level norms:
-//! - [`single`]: 1-level 256-row dense $\mathrm{Bin}_1$ (`Bin1Proj256`, $S_{\mathrm{proj}} = 2.25\times$, $q / 1024$ headroom).
+//! - [`single`]: 1-level 256-row dense $\mathrm{Bin}_1$ (`Bin1Proj256`, $S_{\mathrm{proj}} = 2.50\times$, $q / 1024$ headroom).
 //! - [`two_level`]: 2-level composed $\mathrm{Bin}_1^{(2)} = J_2 (I_m \otimes J_1)$ (`Bin1Proj2Level`, $S_{\mathrm{proj}} = 6\times$, $O(\sqrt{256 N})$ verifier).
 
 pub mod single;

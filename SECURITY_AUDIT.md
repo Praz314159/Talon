@@ -1,8 +1,8 @@
 # Talon Cryptographic & Implementation Security Audit Tracker
 
-**Audit Date:** 2026-12-22  
+**Audit Date:** 2026-12-22 (remediation & Zen 5 verification completed 2026-12-23)  
 **Scope:** Full adversarial line-by-line audit of `talon` (`talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`) and downstream adapters (`lattice-jolt/crates/jolt-kestrel*`, `aerie-kestrel/crates/aerie-prover`, `aerie-falcon/src/kestrel.rs`).  
-**Status:** Passes 1–3 complete & verified locally (ARM64 debug + release, `lattice-jolt`, `aerie-kestrel`, `talon-lean` zero-axiom proofs, and adversarial forgery regression tests for every Critical/High finding). Pass 4 (AWS Zen 5 AVX-512IFMA CI + re-benchmarking + `birds-of-a-feather/` manuscript refresh including `sec-kestrel.tex` $\bm u_{z,i}$) pending user approval.
+**Status:** Passes 1–4 complete & verified across ARM64 (58/58 tests) and AWS EPYC 9R45 Zen 5 AVX-512IFMA (63/63 tests, zero warnings under `fmt`, `clippy -D warnings`, and `rustdoc -D warnings`, `#![forbid(unsafe_code)]` enforced in all protocol/CLI crates), plus `talon-lean` zero-axiom proofs, `lattice-jolt`, `aerie-kestrel`, and adversarial forgery regression tests for every Critical/High finding.
 
 > **Architectural Note:** None of the findings below reflect fundamental theoretical flaws in Kestrel's design (CLT-free modular Kane–Nelson / $\mathrm{Bin}_1$ projections, non-circular $\Pi_{\mathrm{reset}}$ denominator reset, pure flat unstructured $\mathsf{MSIS}$ + ROM commitments, shared-commitment `Fanned`/`Tucked` tails, or `Peregrine`/`KestrelBin` algebraic reductions). Every finding is a concrete implementation bug, missing verifier check, or protocol-specification omission with an explicit, clean fix.
 
@@ -15,7 +15,7 @@
 - [x] **CRIT-2:** Replace 64-bit `FastPrng` with 256-bit `Shake256` XOF in all Fiat–Shamir challenge & matrix samplers (`talon-math`, `kestrel-pcs`, `kestrel-bin`)
 - [x] **CRIT-3:** Eliminate `u128` wraparound in `l2_norm_sq_i64`, `.saturating_mul` on `max_sq`, and add `linf` guards on all `y` and `proof.leaf` (`talon-math`, `kestrel-pcs`, `peregrine`, `kestrel-bin`; release-mode wrapping regression tests verified)
 - [x] **CRIT-4:** Enforce strict verifier bounds on `proof.q_quot` (`Q_QUOT_MAX = 2^{42}`) and `proof.s_lift` (`S_LIFT_MAX = 2^{48}`) with unconditional mod-$Q_{64}$ no-wrap assertions (`kestrel-bin`)
-- [x] **CRIT-5:** Eliminate omitted gadget-reconstruction blowup ($256^{\ell_w-1}$ / $b_w$) via direct linear `Bin1` norm check `y_w` on $G_w(W_{i+1})$, auto-size independent column rank `kappa_a_mat` alongside `k2`/`leaf_kappa`/`core_svp_bits_generic` sizing, decompose 32-bit standalone witnesses into 4 signed bytes (`decompose_i32_poly_b8`), and enforce tight `stage0_beta_w` for `Peregrine` (`kestrel-pcs`, `peregrine`, `talon-bench`)
+- [x] **CRIT-5:** Eliminate omitted gadget-reconstruction blowup ($256^{\ell_w-1}$ / $b_w$) via direct linear `Bin1` norm check `y_w` on $G_w(W_{i+1})$, auto-size independent column rank `kappa_a_mat` alongside `k2`/`leaf_kappa`/`core_svp_bits_generic` sizing, decompose 32-bit standalone witnesses into two signed 16-bit limbs (`decompose_i32_poly_b16`), and enforce tight `stage0_beta_w` for `Peregrine` (`kestrel-pcs`, `peregrine`, `talon-bench`)
 
 ### High (6)
 - [x] **HIGH-1:** Replace `Kn2Level` (`ext_w = 25`) with `Bin1Proj2Level` (`ext_w = 6`) in `kestrel-bin` Stage-1, add `KestrelBinV2StrictParams = KestrelBinParams<2, 3>`, and enforce exact `stage1_core_svp_bits()` with $\beta_{\mathrm{ext}} < P$ (`kestrel-bin`)
@@ -138,4 +138,4 @@ The three adversarial auditors independently verified the following components c
 - **Pass 1 (`talon-math`):** CRIT-2 (`Shake256` XOF), CRIT-3 (`checked_l2_norm_sq_i64`), HIGH-2 (`BIN1_MAX_NONCE` + factor), MED-2/4/5/6, LOW-1/2/3.
 - **Pass 2 (`kestrel-pcs`):** HIGH-3 (remove all Tree-vSIS + flatten `C32`/`C36`), CRIT-1 (`u_z` pre-challenge commit), CRIT-5 (`y_w` on $G_w(W_{i+1})$ + Core-SVP sizing + 4-byte standalone helper), HIGH-4 (`verify_split`), HIGH-6 (`SparseOneHotWitness` `u16`), MED-1/3, LOW-5.
 - **Pass 3 (`peregrine`, `kestrel-bin`, `jolt-kestrel`, `aerie-kestrel`, `talon-lean`):** CRIT-4 (`q_quot`/`s_lift`), CRIT-5 (`Peregrine` split $K$), HIGH-1 (`Bin1Proj2Level` Stage-1), HIGH-5 (`verify_streaming_i16`), HIGH-6 (`jolt-kestrel` `K=256` & `Ext2B8`), LOW-4/6, adversarial forgery regression tests for every Critical/High bug.
-- **Pass 4 (Verification & Re-benchmark):** Full ARM64 + Zen 5 AVX-512IFMA debug/release CI, full Zen 5 benchmark refresh, update `benchmarks_zen5.json` & manuscript visuals.
+- **Pass 4 (Verification & Re-benchmark — Complete):** Full ARM64 + Zen 5 AVX-512IFMA debug/release CI (`fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `#![forbid(unsafe_code)]` across protocol/CLI crates), fresh Zen 5 benchmark refresh across `talon-bench`, `aerie-kestrel`, and `lattice-jolt`, plus `birds-of-a-feather/` manuscript and `README.md` sync.

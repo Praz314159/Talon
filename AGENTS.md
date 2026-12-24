@@ -53,7 +53,7 @@ See [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the live tracker of audited fin
 
 - **Mandatory scalar-vs-SIMD bit-exactness tests:** Every AVX-512 (`talon-math/src/arch/avx512/`) or NEON kernel MUST have an automated unit test asserting bit-for-bit equality against the scalar reference across random inputs, chunk boundaries, `0`, `q - 1`, `i64::MIN`, and rejection-sampling hits.
 - **Explicit worst-case headroom proofs:** Every deferred, lazy-Barrett, or 52-bit IFMA accumulator MUST carry an inline comment proving the exact worst-case bit width under maximum adversarial inputs (not just honest inputs).
-- **Runtime feature detection:** Gate all AVX-512 code behind `#[cfg(target_arch = "x86_64")]` and runtime detection (`has_avx512_q64()`, `has_avx512_ifma()`, `has_avx512bw()`).
+- **Runtime feature detection & zero `unsafe` in protocol crates:** Isolate all `unsafe` AVX-512/NEON intrinsics inside `talon-math` behind zero-cost runtime capability tokens (`Avx512Q64Token`, `Avx512IfmaToken`, `Avx512BwToken`), and enforce `#![forbid(unsafe_code)]` across `kestrel-pcs`, `kestrel-bin`, `peregrine`, and `talon-bench`.
 - **Dual-ISA CI discipline:** When editing `#[cfg(target_arch = "x86_64")]` code on ARM/macOS, verify Rust 2024 `unsafe` rules and strict Clippy lints under x86\_64 AVX-512 flags (`-C target-feature=+avx512f,+avx512dq,+avx512ifma,+avx512vl,+avx512bw -D warnings`).
 
 ---

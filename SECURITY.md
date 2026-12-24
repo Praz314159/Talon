@@ -4,7 +4,7 @@
 
 **Talon** is open-source cryptographic research software accompanying *Birds of a Feather Fold Together*. It has **not** yet completed an external third-party security audit and **must not be used in production** to protect real funds or consensus-critical systems.
 
-We maintain a transparent internal adversarial audit tracker in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) documenting known soundness issues currently queued for remediation alongside verified-clean components.
+We maintain a transparent internal adversarial audit log in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) documenting all 23 internal findings, their remediations, and their adversarial forgery regression tests alongside verified-clean components.
 
 ## Cryptographic Assumptions & Verification Boundary
 

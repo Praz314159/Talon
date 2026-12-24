@@ -560,7 +560,7 @@ impl KestrelParams {
             } else {
                 let probe =
                     KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
-                // `Fanned` and `Tucked` both use 2-level `Bin1Proj2Level` (`S_proj = 15`) on
+                // `Fanned` and `Tucked` both use 2-level `Bin1Proj2Level` (`S_proj = 6`) on
                 // non-final outer stages (and `<= 10` on single-stage `UltraTail` or `5` on
                 // single-stage 1-level `KN` when `m_len <= 2^22`), so sizing `kappa_a_mat` with
                 // `BIN1_2L_EXTRACTION_FACTOR` keeps outer Stage-0 commitments 100% byte-identical
@@ -907,7 +907,7 @@ impl KestrelParams {
     }
 
     /// Whether outer stage `idx` projects `W_{idx+1}` via 2-level `Bin1Proj2Level`
-    /// (`S_proj = 15`, 256 rows) rather than Kane–Nelson.
+    /// (`S_proj = 6`, 256 rows) rather than Kane–Nelson.
     #[inline]
     pub(crate) fn stage_uses_bin1_2l(&self, idx: usize) -> bool {
         idx + 1 < self.stages.len() && matches!(self.tail_mode, TailMode::Fanned | TailMode::Tucked)
