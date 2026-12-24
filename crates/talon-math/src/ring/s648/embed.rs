@@ -488,15 +488,39 @@ pub struct Challenge162Signed {
 }
 
 impl Challenge162Signed {
-    /// Deterministic sign derivation from sorted support `pos` (injectivity mod 2!).
+    /// Deterministic half-balanced sign derivation in $S_{648}$ coordinates from sorted `pos`:
+    /// assigns 10 `+1`s and 10 `-1`s in each half of `pos` in $S_{648}$ (converted back to $R^{(3)}$
+    /// via $X \mapsto -Y^4$) to cancel $\{0,1\}$ DC amplification while preserving exact mod-2
+    /// injectivity from `pos` (Lemma 5.6).
     fn derive_signs(pos: &[u8; S648_CHALLENGE_WEIGHT]) -> [i8; S648_CHALLENGE_WEIGHT] {
         let mut xof = crate::transcript::Shake256::new();
-        xof.absorb(b"TALON_S648_SIGN_V1:");
+        xof.absorb(b"TALON_S648_SIGN_V2:");
         xof.absorb(pos);
-        let bits = xof.squeeze_u64();
+        const HALF: usize = S648_CHALLENGE_WEIGHT / 2;
+        let mut s_s648 = [1i8; S648_CHALLENGE_WEIGHT];
+        for half_idx in 0..2 {
+            let base = half_idx * HALF;
+            let mut deck = [0usize; HALF];
+            for i in 0..HALF {
+                deck[i] = i;
+            }
+            for i in 0..(HALF / 2) {
+                let rem = (HALF - i) as u64;
+                let lim = u64::MAX - (u64::MAX % rem);
+                let r = loop {
+                    let v = xof.squeeze_u64();
+                    if v < lim {
+                        break (v % rem) as usize;
+                    }
+                };
+                deck.swap(i, i + r);
+                s_s648[base + deck[i]] = -1;
+            }
+        }
         let mut sgn = [1i8; S648_CHALLENGE_WEIGHT];
         for i in 0..S648_CHALLENGE_WEIGHT {
-            sgn[i] = if ((bits >> i) & 1) == 0 { 1 } else { -1 };
+            let k = pos[i] as usize;
+            sgn[i] = if (k & 1) == 0 { s_s648[i] } else { -s_s648[i] };
         }
         sgn
     }

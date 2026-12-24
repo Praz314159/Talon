@@ -218,11 +218,11 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
             KestrelParams::setup_with_tail_mode(seed, layout.n2_scalars, profile, 2, None, tail_mode);
         let beta_t = (128.0 * (layout.t_len as f64).sqrt()).ceil() as u128;
         // NP == 3 gives >12 bits of headroom for universal worst-case binary witnesses (`10.0 * sqrt(m_s)`);
-        // NP == 2 targets uniform random binary witnesses (`6.3 * sqrt(m_s)`) keeping `960 * beta_w < q_1`.
+        // NP == 2 targets uniform random binary witnesses (`6.6 * sqrt(m_s)`) keeping `960 * beta_w < q_1`.
         let w_scale = if NP >= 3 {
             (10.0 * (layout.m_s as f64).sqrt()).max(40.0)
         } else {
-            (6.3 * (layout.m_s as f64).sqrt()).max(40.0)
+            (6.6 * (layout.m_s as f64).sqrt()).max(40.0)
         };
         let beta_w = (w_scale * (layout.w_len as f64).sqrt()).ceil() as u128;
 
