@@ -375,22 +375,38 @@ fn solve_ultra_plan(
             }
         }
 
-        // 3. 3D Pareto-frontier memoization in `(acc_b, act, rms)`: sorting by `acc_b`
-        // ascending guarantees every previously kept state `p` already satisfies
-        // `p.acc_b <= state.acc_b`, so `p.act <= state.act * 1.01 && p.rms <= state.rms * 1.01`
-        // dominates `state` up to sub-percent granularity across all future stages.
+        // 3. O(N) power-of-2-aligned log-bucketed 3D Pareto-frontier memoization in `(acc_b, act, rms)`:
+        // sorting by `acc_b` ascending guarantees every previously kept state `p` already
+        // satisfies `p.acc_b <= state.acc_b`. Bucketing `(act - 1)` at 16 buckets/octave (~4.4%
+        // width, strictly aligned with `act.next_power_of_two()` boundaries so `256` and `257`
+        // never share a bucket) with a prefix-min `best_rms` table checks dominance in O(1)!
         next_raw.sort_unstable_by(|a, b| {
             a.acc_b
                 .total_cmp(&b.acc_b)
                 .then_with(|| a.act.cmp(&b.act))
                 .then_with(|| a.rms.total_cmp(&b.rms))
         });
+        const N_BUCKETS: usize = 288; // covers act up to 2^17 = 131_072 at 16 buckets/octave
+        let mut best_rms = [f64::INFINITY; N_BUCKETS];
         cur.clear();
         for state in &next_raw {
-            let act_tol = state.act + state.act / 100;
-            let rms_tol = state.rms * 1.01;
-            if !cur.iter().any(|p| p.act <= act_tol && p.rms <= rms_tol) {
-                cur.push(*state);
+            let a = state.act.saturating_sub(1).max(1);
+            let msb = (usize::BITS - 1 - a.leading_zeros()) as usize;
+            let frac = if msb >= 4 {
+                (a >> (msb - 4)) & 15
+            } else {
+                (a << (4 - msb)) & 15
+            };
+            let b = ((msb << 4) | frac).min(N_BUCKETS - 1);
+            if best_rms[b] <= state.rms * 1.035 {
+                continue;
+            }
+            cur.push(*state);
+            for slot in &mut best_rms[b..] {
+                if *slot <= state.rms {
+                    break;
+                }
+                *slot = state.rms;
             }
         }
         if cur.is_empty() {
