@@ -716,25 +716,106 @@ pub(crate) fn commit_2tier_stage_active_i64(
     (u, col_nodes)
 }
 
+/// Commit a prefix of `n_cols` columns (`n_cols <= lay.active_m`) of a 2-tier stage matrix `W_i`
+/// directly from a [`FlatWitness`] view (`I8`/`I16`/`I64`, zero widening, trailing entries beyond
+/// `w.logical_len()` implicitly zero), returning `(u_part, col_nodes_part)` for Split-Root binding!
+pub(crate) fn commit_2tier_stage_prefix_view(
+    st: &KestrelStageParams,
+    w: FlatWitness<'_>,
+    n_cols: usize,
+) -> (Q64SisNode, Vec<Q64SisNode>) {
+    let lay = &st.layout;
+    assert!(
+        n_cols >= 1 && n_cols <= lay.active_m,
+        "commit_2tier_stage_prefix_view: n_cols ({n_cols}) out of range 1..={}",
+        lay.active_m
+    );
+    let col_scalars = lay.r_i * R128_D;
+    let max_sc = n_cols * col_scalars;
+    let eff_len = w.logical_len().min(max_sc);
+    let n_full = eff_len / col_scalars;
+    let rem = eff_len - n_full * col_scalars;
+
+    let mut col_nodes = match w {
+        FlatWitness::I8(ws) => {
+            assert!(
+                ws.len() <= max_sc || ws[max_sc..].iter().all(|&x| x == 0),
+                "commit_2tier_stage_prefix_view: non-zero i8 entry beyond {n_cols} cols"
+            );
+            let mut nodes = if n_full > 0 {
+                st.a_tree
+                    .commit_many_cols_view(FlatWitness::I8(&ws[..n_full * col_scalars]), n_full)
+            } else {
+                Vec::with_capacity(n_cols)
+            };
+            if rem > 0 {
+                let mut partial = vec![0i8; col_scalars];
+                partial[..rem].copy_from_slice(&ws[n_full * col_scalars..eff_len]);
+                let mut one = st
+                    .a_tree
+                    .commit_many_cols_view(FlatWitness::I8(&partial), 1);
+                nodes.push(one.pop().unwrap());
+            }
+            nodes
+        }
+        FlatWitness::I16(ws) => {
+            assert!(
+                ws.len() <= max_sc || ws[max_sc..].iter().all(|&x| x == 0),
+                "commit_2tier_stage_prefix_view: non-zero i16 entry beyond {n_cols} cols"
+            );
+            let mut nodes = if n_full > 0 {
+                st.a_tree
+                    .commit_many_cols_view(FlatWitness::I16(&ws[..n_full * col_scalars]), n_full)
+            } else {
+                Vec::with_capacity(n_cols)
+            };
+            if rem > 0 {
+                let mut partial = vec![0i16; col_scalars];
+                partial[..rem].copy_from_slice(&ws[n_full * col_scalars..eff_len]);
+                nodes.push(st.a_tree.commit_i16(&partial));
+            }
+            nodes
+        }
+        FlatWitness::I64(ws) => {
+            assert!(
+                ws.len() <= max_sc || ws[max_sc..].iter().all(|&x| x == 0),
+                "commit_2tier_stage_prefix_view: non-zero i64 entry beyond {n_cols} cols"
+            );
+            let mut nodes = if n_full > 0 {
+                st.a_tree
+                    .commit_many_cols_i64(&ws[..n_full * col_scalars], n_full)
+            } else {
+                Vec::with_capacity(n_cols)
+            };
+            if rem > 0 {
+                let mut partial = vec![0i64; col_scalars];
+                partial[..rem].copy_from_slice(&ws[n_full * col_scalars..eff_len]);
+                nodes.push(st.a_tree.commit_i64(&partial));
+            }
+            nodes
+        }
+        FlatWitness::I32B16(_) => {
+            panic!("commit_2tier_stage_prefix_view does not support streaming I32B16");
+        }
+    };
+    col_nodes.resize_with(n_cols, || Q64SisNode::zero(st.a_tree.kappa));
+    let u = commit_t_hat_prefix_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
+}
+
 /// Commit half (`m_i / 2` columns) of a 2-tier stage matrix `W_i` (skipping all-zero columns!),
 /// returning `(u_half, col_nodes_half)` for Split-Root binding!
 pub(crate) fn commit_2tier_stage_half(
     st: &KestrelStageParams,
     w_half: &[i64],
 ) -> (Q64SisNode, Vec<Q64SisNode>) {
-    let lay = &st.layout;
-    let half_m = lay.m_i / 2;
+    let half_m = st.layout.m_i / 2;
     assert!(
-        lay.active_m >= half_m,
+        st.layout.active_m >= half_m,
         "commit_2tier_stage_half: split-root requires active_m ({}) >= m_i / 2 ({half_m})",
-        lay.active_m
+        st.layout.active_m
     );
-    let col_scalars = lay.r_i * R128_D;
-    debug_assert_eq!(w_half.len(), half_m * col_scalars);
-
-    let col_nodes = st.a_tree.commit_many_cols_i64(w_half, half_m);
-    let u = commit_t_hat_prefix_from_col_nodes(st, &col_nodes);
-    (u, col_nodes)
+    commit_2tier_stage_prefix_view(st, FlatWitness::I64(w_half), half_m)
 }
 
 /// Compute per-column evaluation polynomials `Z_{i,j}(Y) = sum_rho eq(r_poly, rho) * W_{i,rho,j}(Y)`
@@ -838,20 +919,36 @@ pub(crate) fn compute_stage_zs_view(
             std::array::from_fn(|k| acc[k].finalize())
         }),
         FlatWitness::I8(ws) => par_map_range(m_i, |j| {
-            let col = &ws[j * col_scalars..(j + 1) * col_scalars];
+            let col_lo = j * col_scalars;
+            if col_lo >= ws.len() {
+                return [Q64Ext::ZERO; R128_D];
+            }
+            let col_hi = (col_lo + col_scalars).min(ws.len());
+            let col = &ws[col_lo..col_hi];
+            let eff_r = col.len() / R128_D;
             if let Some(ifma) = Avx512IfmaToken::try_new()
-                && r_i >= 4
+                && eff_r >= 4
+                && col.len() == eff_r * R128_D
             {
                 let mut out = [Q64Ext::ZERO; R128_D];
-                ifma.ifma_stage_zs_col_i8(col, &eq_poly, r_i, &mut out);
+                ifma.ifma_stage_zs_col_i8(col, &eq_poly[..eff_r], eff_r, &mut out);
                 return out;
             }
             let mut acc = [Q64ExtAcc::ZERO; R128_D];
-            for rho in 0..r_i {
+            for rho in 0..eff_r {
                 let sl = &col[rho * R128_D..(rho + 1) * R128_D];
                 let e = eq_poly[rho];
                 for k in 0..R128_D {
                     let v = sl[k] as i64;
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            if eff_r * R128_D < col.len() {
+                let e = eq_poly[eff_r];
+                for (k, &s) in col[eff_r * R128_D..].iter().enumerate() {
+                    let v = s as i64;
                     if v != 0 {
                         acc[k].add_scaled_i64(e, v);
                     }
@@ -1024,6 +1121,20 @@ fn poly_slice_clamped<'a>(
             }
         }
         FlatWitness::I16(ws) => {
+            let lo = col_j * col_scalars + rho_off;
+            if lo >= ws.len() {
+                return None;
+            }
+            let avail = (ws.len() - lo).min(R128_D);
+            for i in 0..avail {
+                scratch[i] = ws[lo + i] as i64;
+            }
+            if avail < R128_D {
+                scratch[avail..].fill(0);
+            }
+            Some(&scratch[..])
+        }
+        FlatWitness::I8(ws) => {
             let lo = col_j * col_scalars + rho_off;
             if lo >= ws.len() {
                 return None;
@@ -1606,7 +1717,7 @@ pub(crate) fn build_bridge_linear_vec_core_into(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -1699,10 +1810,10 @@ pub(crate) fn build_bridge_linear_vec_core_into(
     let t_scalars = lay.t_block.size * R128_D;
     let t_dst = &mut l_vec[t_off..t_off + t_scalars];
     match alpha_b_right {
-        Some(abr) if lay.active_m < lay.m_i => {
+        Some((abr, left_cols)) if lay.active_m < lay.m_i || left_cols != lay.m_i / 2 => {
             let unit_a = lay.kappa_a * KR_ELL_G;
-            let left_polys = (lay.m_i / 2) * unit_a;
-            let right_polys = (lay.active_m - lay.m_i / 2) * unit_a;
+            let left_polys = left_cols * unit_a;
+            let right_polys = (lay.active_m - left_cols) * unit_a;
             st.b_tree.expand_transpose_split_prefix_into_q64(
                 alpha_b,
                 abr,
@@ -1711,7 +1822,7 @@ pub(crate) fn build_bridge_linear_vec_core_into(
                 t_dst,
             );
         }
-        Some(abr) => st
+        Some((abr, _)) => st
             .b_tree
             .expand_transpose_split_into_q64(alpha_b, abr, t_dst),
         None => st.b_tree.expand_transpose_into_q64(alpha_b, t_dst),
@@ -1741,9 +1852,9 @@ pub(crate) fn build_bridge_linear_vec_core_into(
         let tb_scalars = tb.size * R128_D;
         let tb_dst = &mut l_vec[tb_off..tb_off + tb_scalars];
         match alpha_b_right {
-            Some(abr) if lay.active_m < lay.m_i => {
-                let left_polys = (lay.m_i / 2) * stride_b;
-                let right_polys = (lay.active_m - lay.m_i / 2) * stride_b;
+            Some((abr, left_cols)) if lay.active_m < lay.m_i || left_cols != lay.m_i / 2 => {
+                let left_polys = left_cols * stride_b;
+                let right_polys = (lay.active_m - left_cols) * stride_b;
                 bb.expand_transpose_split_prefix_masked_into_q64(
                     alpha_b,
                     abr,
@@ -1754,7 +1865,7 @@ pub(crate) fn build_bridge_linear_vec_core_into(
                     tb_dst,
                 );
             }
-            Some(abr) => {
+            Some((abr, _)) => {
                 bb.expand_transpose_split_masked_into_q64(alpha_b, abr, act_b, stride_b, tb_dst);
             }
             None => bb.expand_transpose_masked_into_q64(alpha_b, act_b, stride_b, tb_dst),
@@ -1815,7 +1926,7 @@ pub(crate) fn build_bridge_linear_vec_core(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -1846,7 +1957,7 @@ pub(crate) fn build_bridge_linear_vec_active_core(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -1878,7 +1989,7 @@ pub(crate) fn build_bridge_linear_vec(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -1913,7 +2024,7 @@ pub(crate) fn build_bridge_linear_vec_active_kn(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -1951,7 +2062,7 @@ pub(crate) fn build_bridge_linear_vec_active_bin1_2l(
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -2013,7 +2124,7 @@ pub(crate) fn eval_bridge_linear_at_core(
     r_cur: &[Q64Ext],
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -2106,54 +2217,55 @@ pub(crate) fn eval_bridge_linear_at_core(
         }
     }
     let gad_l_t = eval_gadget_weight_q64(r_l_t, KR_ELL_G);
-    let (t_col_eq, t_eq_poly, t_split_half, t_blk_eq, t_cur_l, t_cur_r) = if lay.active_m < lay.m_i
-    {
-        let unit = lay.kappa_a * KR_ELL_G;
-        let (col_eq, poly_eq) =
-            build_block_col_eq(r_next_poly, lay.t_block.offset, unit, lay.active_m);
-        match alpha_b_right {
-            Some(abr) => {
-                let half_p = (lay.m_i / 2) * unit;
-                (
+    let asym_split = alpha_b_right.is_some_and(|(_, lc)| lc != lay.m_i / 2);
+    let (t_col_eq, t_eq_poly, t_split_half, t_blk_eq, t_cur_l, t_cur_r) =
+        if lay.active_m < lay.m_i || asym_split {
+            let unit = lay.kappa_a * KR_ELL_G;
+            let (col_eq, poly_eq) =
+                build_block_col_eq(r_next_poly, lay.t_block.offset, unit, lay.active_m);
+            match alpha_b_right {
+                Some((abr, left_cols)) => {
+                    let half_p = left_cols * unit;
+                    (
+                        Some(col_eq),
+                        poly_eq,
+                        Some(half_p),
+                        Q64Ext::ONE,
+                        split_alpha_rows(st.b_tree.kappa, alpha_b),
+                        Some(split_alpha_rows(st.b_tree.kappa, abr)),
+                    )
+                }
+                None => (
                     Some(col_eq),
                     poly_eq,
-                    Some(half_p),
+                    None,
                     Q64Ext::ONE,
                     split_alpha_rows(st.b_tree.kappa, alpha_b),
-                    Some(split_alpha_rows(st.b_tree.kappa, abr)),
-                )
+                    None,
+                ),
             }
-            None => (
-                Some(col_eq),
-                poly_eq,
-                None,
-                Q64Ext::ONE,
-                split_alpha_rows(st.b_tree.kappa, alpha_b),
-                None,
-            ),
-        }
-    } else {
-        let b = lay.t_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
-        match alpha_b_right {
-            Some(abr) => (
-                None,
-                build_eq_table_q64_lsb(&r_next_poly[..b - 1]),
-                None,
-                blk_eq,
-                split_alpha_lr(st.b_tree.kappa, alpha_b, abr, r_next_poly[b - 1]),
-                None,
-            ),
-            None => (
-                None,
-                build_eq_table_q64_lsb(&r_next_poly[..b]),
-                None,
-                blk_eq,
-                split_alpha_rows(st.b_tree.kappa, alpha_b),
-                None,
-            ),
-        }
-    };
+        } else {
+            let b = lay.t_block.log_size;
+            let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
+            match alpha_b_right {
+                Some((abr, _)) => (
+                    None,
+                    build_eq_table_q64_lsb(&r_next_poly[..b - 1]),
+                    None,
+                    blk_eq,
+                    split_alpha_lr(st.b_tree.kappa, alpha_b, abr, r_next_poly[b - 1]),
+                    None,
+                ),
+                None => (
+                    None,
+                    build_eq_table_q64_lsb(&r_next_poly[..b]),
+                    None,
+                    blk_eq,
+                    split_alpha_rows(st.b_tree.kappa, alpha_b),
+                    None,
+                ),
+            }
+        };
 
     // 3. TB-block prep
     let mut alpha_a_comb_tb = [Q64Ext::ZERO; R128_D];
@@ -2172,12 +2284,12 @@ pub(crate) fn eval_bridge_linear_at_core(
             let act_b = lay.kappa_b * KR_ELL_G;
             let stride_b = lay.kappa_b_pad * KR_ELL_G;
             let mask = Some((act_b, stride_b));
-            if lay.active_m < lay.m_i {
+            if lay.active_m < lay.m_i || asym_split {
                 let (col_eq, poly_eq) =
                     build_block_col_eq(r_next_poly, tb.offset, stride_b, lay.active_m);
                 match alpha_b_right {
-                    Some(abr) => {
-                        let half_p = (lay.m_i / 2) * stride_b;
+                    Some((abr, left_cols)) => {
+                        let half_p = left_cols * stride_b;
                         (
                             Some((
                                 bb,
@@ -2203,7 +2315,7 @@ pub(crate) fn eval_bridge_linear_at_core(
                 let b = tb.log_size;
                 let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
                 match alpha_b_right {
-                    Some(abr) => (
+                    Some((abr, _)) => (
                         Some((bb, None, None, blk_eq, mask, b)),
                         build_eq_table_q64_lsb(&r_next_poly[..b - 1]),
                         split_alpha_lr(bb.kappa, alpha_b, abr, r_next_poly[b - 1]),
@@ -2462,7 +2574,7 @@ pub(crate) fn eval_bridge_linear_at(
     r_cur: &[Q64Ext],
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
@@ -2501,7 +2613,7 @@ pub(crate) fn eval_bridge_linear_at_bin1_2l(
     r_cur: &[Q64Ext],
     r_next: &[Q64Ext],
     alpha_b: &[Q64Ext],
-    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_b_right: Option<(&[Q64Ext], usize)>,
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],

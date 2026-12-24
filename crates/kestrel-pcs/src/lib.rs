@@ -29,6 +29,7 @@ pub use engine::{
     fused_effective_params, plan_fused_aux_slots, plan_fused_stage0,
 };
 pub use error::VerifyError;
+pub use flat_ajtai::FlatWitness;
 pub use gadget::{
     KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF, decompose_i32_poly_b8,
     decompose_i32_poly_b16, decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8,
@@ -39,6 +40,7 @@ pub use params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,
     KestrelStageLayout, KestrelStageParams, KestrelStageProof, KestrelTailKnReset,
     KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, TailMode,
+    min_kappa_q64,
 };
 pub use tail::{
     Compact32TailParams, Compact32TailProof, Compact32WireBreakdown, CompactTailParams,
@@ -229,9 +231,52 @@ pub fn verify_with_seed(
     })
 }
 
+/// Commit to a prefix of `n_cols` Stage-0 columns directly from a compact [`FlatWitness`] view
+/// (`I8`/`I16`/`I64`, zero widening) for symmetric or asymmetric Split-Root composition.
+pub fn commit_split_part(
+    params: &KestrelParams,
+    w_part: FlatWitness<'_>,
+    n_cols: usize,
+    cfg: &ProverConfig,
+) -> KestrelHalfState {
+    with_threads(cfg.threads, || {
+        engine::commit_split_part_view_inner(params, w_part, n_cols)
+    })
+}
+
 /// Commit to one half (`params.m_len / 2` scalars) for Split-Root composition.
 pub fn commit_half(params: &KestrelParams, w_half: &[i64], cfg: &ProverConfig) -> KestrelHalfState {
     with_threads(cfg.threads, || engine::commit_half_inner(params, w_half))
+}
+
+/// Zero-copy Split-Root opener for compact `(left_w, right_w)` views spanning `(0..left_cols)` and
+/// `(left_cols..active_m)` with an external 32-byte Fiat-Shamir bridge seed.
+#[allow(clippy::too_many_arguments)]
+pub fn open_split_view_with_seed(
+    params: &KestrelParams,
+    left_state: &KestrelHalfState,
+    right_state: &KestrelHalfState,
+    left_w: FlatWitness<'_>,
+    right_w: FlatWitness<'_>,
+    left_cols: usize,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_split_view_with_seed_inner(
+            params,
+            left_state,
+            right_state,
+            left_w,
+            right_w,
+            left_cols,
+            r,
+            claim,
+            Some(seed),
+        )
+    })
 }
 
 /// Open a Split-Root witness `w = [left || right]` bound by independent roots `(left_state, right_state)`.
@@ -285,6 +330,34 @@ pub fn verify_split(
 ) -> Result<(), VerifyError> {
     with_threads(cfg.threads, || {
         engine::verify_split_inner(params, u_left, u_right, r, claim, proof)
+    })
+}
+
+/// Verify a symmetric or asymmetric Split-Root opening proof binding `u_left` to `0..left_cols`
+/// and `u_right` to `left_cols..active_m`, with an external 32-byte Fiat-Shamir bridge seed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_split_prefix_with_seed(
+    params: &KestrelParams,
+    u_left: &Q64SisNode,
+    u_right: &Q64SisNode,
+    left_cols: usize,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> Result<(), VerifyError> {
+    with_threads(cfg.threads, || {
+        engine::verify_split_prefix_with_seed_inner(
+            params,
+            u_left,
+            u_right,
+            left_cols,
+            r,
+            claim,
+            proof,
+            Some(seed),
+        )
     })
 }
 

@@ -227,7 +227,7 @@ impl Q64TreeAjtai {
     }
 
     /// Commit a full vector of `n_polys * 128` compact `i16` scalars (parallelized across tiles).
-    pub(crate) fn commit_i16(&self, w: &[i16]) -> Q64SisNode {
+    pub fn commit_i16(&self, w: &[i16]) -> Q64SisNode {
         debug_assert_eq!(w.len(), self.n_polys * R128_D);
         flat_commit_single_i16(
             self.flat_stream,
@@ -336,7 +336,7 @@ impl Q64TreeAjtai {
     }
 
     /// Direct in-place `A^T alpha` expansion into `dst` (`n_polys * 128` elements, zero temp Vec).
-    pub(crate) fn expand_transpose_into_q64(&self, alpha_flat: &[Q64Ext], dst: &mut [Q64Ext]) {
+    pub fn expand_transpose_into_q64(&self, alpha_flat: &[Q64Ext], dst: &mut [Q64Ext]) {
         flat_expand_transpose_masked_into_q64(
             self.flat_stream,
             &self.ntt,
@@ -704,7 +704,7 @@ impl Q64TreeAjtai {
 
     /// Verifier MLE contraction for an explicit polynomial weight vector `eq_poly` (supporting
     /// non-power-of-2 active column prefixes and arbitrary offsets), with optional periodic mask.
-    pub(crate) fn eval_transpose_with_eq_q64(
+    pub fn eval_transpose_with_eq_q64(
         &self,
         alpha_flat: &[Q64Ext],
         eq_poly: &[Q64Ext],

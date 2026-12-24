@@ -304,8 +304,69 @@ pub fn open_split_with_seed_inner(
     open_inner_impl(
         params,
         &combined_state,
-        Some(&right.root),
+        Some((&right.root, half_m)),
         Stage0Source::Dense(w),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
+/// Zero-copy Split-Root opener accepting compact [`FlatWitness`] views for the left (`0..left_cols`)
+/// and right (`left_cols..active_m`) column partitions without copying or widening into a combined `w`!
+#[allow(clippy::too_many_arguments)]
+pub fn open_split_view_with_seed_inner(
+    params: &KestrelParams,
+    left: &KestrelHalfState,
+    right: &KestrelHalfState,
+    left_w: FlatWitness<'_>,
+    right_w: FlatWitness<'_>,
+    left_cols: usize,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    assert!(
+        !params.stages.is_empty(),
+        "open_split_view requires at least one 2-tier outer stage"
+    );
+    let lay0 = &params.stages[0].layout;
+    assert!(
+        left_cols >= 1 && left_cols < lay0.active_m,
+        "open_split_view: left_cols ({left_cols}) must lie in 1..{}",
+        lay0.active_m
+    );
+    let right_active_m = lay0.active_m - left_cols;
+    assert_eq!(left.stage0_col_nodes.len(), left_cols);
+    let take_r = right.stage0_col_nodes.len().min(right_active_m);
+    assert!(
+        right.stage0_col_nodes[take_r..]
+            .iter()
+            .all(Q64SisNode::is_zero),
+        "open_split_view: right part has non-zero entries beyond active_m ({})",
+        lay0.active_m
+    );
+    let mut col_nodes = Vec::with_capacity(lay0.active_m);
+    col_nodes.extend_from_slice(&left.stage0_col_nodes);
+    col_nodes.extend_from_slice(&right.stage0_col_nodes[..take_r]);
+    col_nodes.resize_with(lay0.active_m, || {
+        Q64SisNode::zero(params.stages[0].a_tree.kappa)
+    });
+    let combined_state = KestrelCommitState {
+        commitment: KestrelCommitment {
+            root: left.root.clone(),
+        },
+        stage0_col_nodes: col_nodes,
+    };
+    open_inner_impl(
+        params,
+        &combined_state,
+        Some((&right.root, left_cols)),
+        Stage0Source::SplitView {
+            left: left_w,
+            right: right_w,
+            left_cols,
+        },
         r_query,
         claim,
         extra_seed,
@@ -446,12 +507,17 @@ enum Stage0Source<'a> {
     DenseI8(&'a [i8]),
     DenseI32B16(&'a [i32]),
     OneHot(&'a SparseOneHotWitness),
+    SplitView {
+        left: FlatWitness<'a>,
+        right: FlatWitness<'a>,
+        left_cols: usize,
+    },
 }
 
 fn open_inner_impl(
     params: &KestrelParams,
     state: &KestrelCommitState,
-    split_right_root: Option<&Q64SisNode>,
+    split_right_root: Option<(&Q64SisNode, usize)>,
     source: Stage0Source<'_>,
     r_query: &[Q64Ext],
     claim: Q64Ext,
@@ -461,7 +527,7 @@ fn open_inner_impl(
         Stage0Source::Dense(w) => assert_eq!(w.len(), params.m_len),
         Stage0Source::DenseI8(w) => assert_eq!(w.len(), params.m_len),
         Stage0Source::DenseI32B16(w) => assert_eq!(w.len() * 2, params.m_len),
-        Stage0Source::OneHot(_) => {}
+        Stage0Source::OneHot(_) | Stage0Source::SplitView { .. } => {}
     }
     assert_eq!(r_query.len(), params.mu);
 
@@ -471,7 +537,7 @@ fn open_inner_impl(
         tr.absorb_bytes(b"ext_seed", seed);
     }
     state.commitment.root.absorb_into(b"u1", &mut tr);
-    if let Some(ur) = split_right_root {
+    if let Some((ur, _)) = split_right_root {
         ur.absorb_into(b"u1_right", &mut tr);
     }
     for &ri in r_query {
@@ -486,7 +552,10 @@ fn open_inner_impl(
     let (stage1_y, stage1_sc) = if let Some(_beta1) = params.stage1_kn_beta {
         let w = match source {
             Stage0Source::Dense(w) => w,
-            Stage0Source::DenseI8(_) | Stage0Source::DenseI32B16(_) | Stage0Source::OneHot(_) => {
+            Stage0Source::DenseI8(_)
+            | Stage0Source::DenseI32B16(_)
+            | Stage0Source::OneHot(_)
+            | Stage0Source::SplitView { .. } => {
                 unreachable!("stage1_kn_beta falls back to dense")
             }
         };
@@ -550,6 +619,17 @@ fn open_inner_impl(
             Stage0Source::OneHot(oh) => {
                 compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, lay.active_m, r_poly)
             }
+            Stage0Source::SplitView {
+                left,
+                right,
+                left_cols,
+            } => {
+                let mut zs_l = compute_stage_zs_view(*left, lay.r_i, *left_cols, r_poly);
+                let zs_r =
+                    compute_stage_zs_view(*right, lay.r_i, lay.active_m - *left_cols, r_poly);
+                zs_l.extend(zs_r);
+                zs_l
+            }
         };
         let z_hat = decompose_zs_i16(&zs);
         drop(zs);
@@ -581,6 +661,30 @@ fn open_inner_impl(
                 &st0.a_tree.ntt,
             ),
             Stage0Source::OneHot(oh) => fold_w_one_hot_to_rows(oh, lay.r_i, lay.m_i, &cs),
+            Stage0Source::SplitView {
+                left,
+                right,
+                left_cols,
+            } => {
+                let mut f_l = fold_w_view_to_rows(
+                    *left,
+                    lay.r_i,
+                    *left_cols,
+                    &cs[..*left_cols],
+                    &st0.a_tree.ntt,
+                );
+                let f_r = fold_w_view_to_rows(
+                    *right,
+                    lay.r_i,
+                    lay.active_m - *left_cols,
+                    &cs[*left_cols..lay.active_m],
+                    &st0.a_tree.ntt,
+                );
+                for (d, &s) in f_l.iter_mut().zip(f_r.iter()) {
+                    *d += s;
+                }
+                f_l
+            }
         };
 
         let w_next = assemble_w_next_active(lay, &w_folded, &state.stage0_col_nodes, &z_hat);
@@ -703,15 +807,13 @@ fn open_inner_impl(
         let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(
-                &mut tr,
-                b"alpha_b_r",
-                lay.kappa * R128_D,
-            ))
-        } else {
-            None
-        };
+        let alpha_b_right = split_right_root.map(|(_, lc)| {
+            (
+                challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D),
+                lc,
+            )
+        });
+        let abr_ref = alpha_b_right.as_ref().map(|(v, lc)| (v.as_slice(), *lc));
         let alpha_bz = challenge_q64_ext_vec(&mut tr, b"alpha_bz", lay.kappa_z * R128_D);
         let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa_a_mat * R128_D);
         let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
@@ -723,7 +825,7 @@ fn open_inner_impl(
                 &cs,
                 &cur_r,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
@@ -735,7 +837,7 @@ fn open_inner_impl(
                 &cs,
                 &cur_r,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
@@ -749,7 +851,7 @@ fn open_inner_impl(
                 &cs,
                 &cur_r,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
@@ -794,6 +896,9 @@ fn open_inner_impl(
             Stage0Source::DenseI8(w) => w.iter().map(|&x| x as i64).collect(),
             Stage0Source::DenseI32B16(w) => decompose_i32_poly_b16(w),
             Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
+            Stage0Source::SplitView { .. } => {
+                unreachable!("SplitView requires at least one 2-tier outer stage")
+            }
         }),
     };
     open_remaining_stages_and_tail(

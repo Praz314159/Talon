@@ -86,7 +86,7 @@ impl FlatStreamKey {
 /// Zero-copy Stage-0 witness view supporting dense `i64`, compact `i16` / signed-byte `i8`,
 /// and streaming 2x16-bit balanced limb-major `i32` without materializing a `4 GiB` `Vec<i64>`.
 #[derive(Clone, Copy)]
-pub(crate) enum FlatWitness<'a> {
+pub enum FlatWitness<'a> {
     I64(&'a [i64]),
     I16(&'a [i16]),
     I8(&'a [i8]),
@@ -1505,13 +1505,14 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
     mask: Option<(usize, usize)>,
     dst: &mut [Q64Ext],
 ) {
-    debug_assert!(right_polys <= half_polys);
     debug_assert_eq!(alpha_left.len(), kappa * R128_D);
     debug_assert_eq!(alpha_right.len(), kappa * R128_D);
     debug_assert_eq!(dst.len(), (half_polys + right_polys) * R128_D);
     let mask_active = mask.filter(|&(act, st)| act < st);
+    let paired = half_polys.min(right_polys);
     let (dst_left, dst_right) = dst.split_at_mut(half_polys * R128_D);
-    let (dl_paired, dl_tail) = dst_left.split_at_mut(right_polys * R128_D);
+    let (dl_paired, dl_tail) = dst_left.split_at_mut(paired * R128_D);
+    let (dr_paired, dr_tail) = dst_right.split_at_mut(paired * R128_D);
 
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma) = Avx512IfmaToken::try_new().filter(|_| kappa <= FLAT_MAX_KAPPA) {
@@ -1535,16 +1536,19 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
                 ifma.ifma_ntt128_fwd(&mut r1_ntt[r][k], plan);
             }
         }
-        let fill_pair = |j: usize, out_l: &mut [Q64Ext], out_r: Option<&mut [Q64Ext]>| {
+        let fill_pair = |j: usize, out_l: Option<&mut [Q64Ext]>, out_r: Option<&mut [Q64Ext]>| {
             if let Some((act, st)) = mask_active
                 && (j % st) >= act
             {
-                out_l.fill(Q64Ext::ZERO);
+                if let Some(ol) = out_l {
+                    ol.fill(Q64Ext::ZERO);
+                }
                 if let Some(or) = out_r {
                     or.fill(Q64Ext::ZERO);
                 }
                 return;
             }
+            let do_left = out_l.is_some();
             let do_right = out_r.is_some();
             let mut l0_lo = [[0u64; R128_D]; 3];
             let mut l0_hi = [[0u64; R128_D]; 3];
@@ -1558,18 +1562,20 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
             for k in 0..kappa {
                 ifma.q64_flat_gen_adj_ifma(key.rk(), k, j, &ifma_ntt.plans, &mut adj_ntt);
                 for r in 0..3 {
-                    ifma.ifma_deferred_mac_128(
-                        &mut l0_lo[r],
-                        &mut l0_hi[r],
-                        &adj_ntt[r],
-                        &l0_ntt[r][k],
-                    );
-                    ifma.ifma_deferred_mac_128(
-                        &mut l1_lo[r],
-                        &mut l1_hi[r],
-                        &adj_ntt[r],
-                        &l1_ntt[r][k],
-                    );
+                    if do_left {
+                        ifma.ifma_deferred_mac_128(
+                            &mut l0_lo[r],
+                            &mut l0_hi[r],
+                            &adj_ntt[r],
+                            &l0_ntt[r][k],
+                        );
+                        ifma.ifma_deferred_mac_128(
+                            &mut l1_lo[r],
+                            &mut l1_hi[r],
+                            &adj_ntt[r],
+                            &l1_ntt[r][k],
+                        );
+                    }
                     if do_right {
                         ifma.ifma_deferred_mac_128(
                             &mut r0_lo[r],
@@ -1592,10 +1598,24 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
             let mut rc1 = [[0u64; R128_D]; 3];
             for r in 0..3 {
                 let plan = &ifma_ntt.plans[r];
-                ifma.ifma_reduce_acc_store_128(&l0_lo[r], &l0_hi[r], &mut lc0[r], plan.p, plan.c);
-                ifma.ifma_reduce_acc_store_128(&l1_lo[r], &l1_hi[r], &mut lc1[r], plan.p, plan.c);
-                ifma.ifma_ntt128_inv(&mut lc0[r], plan);
-                ifma.ifma_ntt128_inv(&mut lc1[r], plan);
+                if do_left {
+                    ifma.ifma_reduce_acc_store_128(
+                        &l0_lo[r],
+                        &l0_hi[r],
+                        &mut lc0[r],
+                        plan.p,
+                        plan.c,
+                    );
+                    ifma.ifma_reduce_acc_store_128(
+                        &l1_lo[r],
+                        &l1_hi[r],
+                        &mut lc1[r],
+                        plan.p,
+                        plan.c,
+                    );
+                    ifma.ifma_ntt128_inv(&mut lc0[r], plan);
+                    ifma.ifma_ntt128_inv(&mut lc1[r], plan);
+                }
                 if do_right {
                     ifma.ifma_reduce_acc_store_128(
                         &r0_lo[r],
@@ -1615,19 +1635,26 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
                     ifma.ifma_ntt128_inv(&mut rc1[r], plan);
                 }
             }
-            ifma.ifma_crt3_to_q64ext_128(&lc0, &lc1, out_l);
+            if let Some(ol) = out_l {
+                ifma.ifma_crt3_to_q64ext_128(&lc0, &lc1, ol);
+            }
             if let Some(or) = out_r {
                 ifma.ifma_crt3_to_q64ext_128(&rc0, &rc1, or);
             }
         };
-        if right_polys > 0 {
-            talon_math::config::par_for_2chunks_mut(dl_paired, dst_right, R128_D, |j, ol, or| {
-                fill_pair(j, ol, Some(or))
+        if paired > 0 {
+            talon_math::config::par_for_2chunks_mut(dl_paired, dr_paired, R128_D, |j, ol, or| {
+                fill_pair(j, Some(ol), Some(or))
             });
         }
         if !dl_tail.is_empty() {
             talon_math::config::par_for_chunks_mut(dl_tail, R128_D, |dj, ol| {
-                fill_pair(right_polys + dj, ol, None);
+                fill_pair(paired + dj, Some(ol), None);
+            });
+        }
+        if !dr_tail.is_empty() {
+            talon_math::config::par_for_chunks_mut(dr_tail, R128_D, |dj, or| {
+                fill_pair(paired + dj, None, Some(or));
             });
         }
         return;
@@ -1648,42 +1675,54 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
             ntt_ext_poly_dual(ntt, &arr)
         })
         .collect();
-    let fill_pair = |j: usize, out_l: &mut [Q64Ext], out_r: Option<&mut [Q64Ext]>| {
+    let fill_pair = |j: usize, out_l: Option<&mut [Q64Ext]>, out_r: Option<&mut [Q64Ext]>| {
         if let Some((act, st)) = mask_active
             && (j % st) >= act
         {
-            out_l.fill(Q64Ext::ZERO);
+            if let Some(ol) = out_l {
+                ol.fill(Q64Ext::ZERO);
+            }
             if let Some(or) = out_r {
                 or.fill(Q64Ext::ZERO);
             }
             return;
         }
+        let do_left = out_l.is_some();
         let do_right = out_r.is_some();
         let mut acc_l = [[0u64; R128_D]; 8];
         let mut acc_r = [[0u64; R128_D]; 8];
         for k in 0..kappa {
             let adj = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
             let (ap1, ap2) = ntt.precompute_q(&adj);
-            ntt_ext_mac_dual(&mut acc_l, &ap1, &ap2, &al_ntt[k]);
+            if do_left {
+                ntt_ext_mac_dual(&mut acc_l, &ap1, &ap2, &al_ntt[k]);
+            }
             if do_right {
                 ntt_ext_mac_dual(&mut acc_r, &ap1, &ap2, &ar_ntt[k]);
             }
         }
-        let pl = intt_ext_poly_dual(ntt, &mut acc_l);
-        out_l.copy_from_slice(&pl);
+        if let Some(ol) = out_l {
+            let pl = intt_ext_poly_dual(ntt, &mut acc_l);
+            ol.copy_from_slice(&pl);
+        }
         if let Some(or) = out_r {
             let pr = intt_ext_poly_dual(ntt, &mut acc_r);
             or.copy_from_slice(&pr);
         }
     };
-    if right_polys > 0 {
-        talon_math::config::par_for_2chunks_mut(dl_paired, dst_right, R128_D, |j, ol, or| {
-            fill_pair(j, ol, Some(or));
+    if paired > 0 {
+        talon_math::config::par_for_2chunks_mut(dl_paired, dr_paired, R128_D, |j, ol, or| {
+            fill_pair(j, Some(ol), Some(or));
         });
     }
     if !dl_tail.is_empty() {
         talon_math::config::par_for_chunks_mut(dl_tail, R128_D, |dj, ol| {
-            fill_pair(right_polys + dj, ol, None);
+            fill_pair(paired + dj, Some(ol), None);
+        });
+    }
+    if !dr_tail.is_empty() {
+        talon_math::config::par_for_chunks_mut(dr_tail, R128_D, |dj, or| {
+            fill_pair(paired + dj, None, Some(or));
         });
     }
 }

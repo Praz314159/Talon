@@ -2,7 +2,7 @@
 
 use crate::bridge::{
     SparseOneHotWitness, commit_2tier_stage, commit_2tier_stage_half, commit_2tier_stage_one_hot,
-    commit_2tier_stage_view, commit_t_hat_from_col_nodes,
+    commit_2tier_stage_prefix_view, commit_2tier_stage_view, commit_t_hat_from_col_nodes,
 };
 use crate::flat_ajtai::FlatWitness;
 use crate::gadget::decompose_i32_poly_b16;
@@ -32,6 +32,24 @@ pub fn commit_inner(params: &KestrelParams, w: &[i64]) -> KestrelCommitState {
 pub struct KestrelHalfState {
     pub root: Q64SisNode,
     pub stage0_col_nodes: Vec<Q64SisNode>,
+}
+
+/// Commit to a prefix of `n_cols` Stage-0 columns (`n_cols <= active_m`) directly from a compact
+/// [`FlatWitness`] view (`I8`/`I16`/`I64`, zero widening) for symmetric or asymmetric Split-Root.
+pub fn commit_split_part_view_inner(
+    params: &KestrelParams,
+    w_part: FlatWitness<'_>,
+    n_cols: usize,
+) -> KestrelHalfState {
+    let st0 = params
+        .stages
+        .first()
+        .expect("split-root requires at least 1 2-tier stage");
+    let (root, stage0_col_nodes) = commit_2tier_stage_prefix_view(st0, w_part, n_cols);
+    KestrelHalfState {
+        root,
+        stage0_col_nodes,
+    }
 }
 
 /// Commit to the left half (`m_len / 2` scalars) of a Split-Root `KestrelResetPcs` witness.

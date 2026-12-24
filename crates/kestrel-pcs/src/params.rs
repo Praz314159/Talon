@@ -86,6 +86,12 @@ pub(crate) fn min_kappa_q64_z(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize
     min_kappa_q64_from(2, log2_beta, min_cl, min_pq)
 }
 
+/// Pick minimal rank `k >= 2` over $R_{128, q_{64}}$ meeting `profile`'s Core-SVP targets.
+pub fn min_kappa_q64(log2_beta: f64, profile: KestrelProfile) -> usize {
+    let (min_cl, min_pq) = profile.min_svp_targets();
+    min_kappa_q64_z(log2_beta, min_cl, min_pq)
+}
+
 /// Pick minimal rank `k >= k_min` over $R_{128, q_{64}}$ meeting `(min_cl, min_pq)` Core-SVP.
 fn min_kappa_q64_from(k_min: usize, log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
     assert!(

@@ -11,7 +11,7 @@ mod verify;
 
 pub use commit::{
     KestrelHalfState, combine_half_states_inner, commit_half_inner, commit_i8_inner,
-    commit_i32_b16_inner, commit_inner, commit_one_hot_inner,
+    commit_i32_b16_inner, commit_inner, commit_one_hot_inner, commit_split_part_view_inner,
 };
 pub use fused::{
     FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, fused_effective_params,
@@ -22,12 +22,13 @@ pub use fused::{
 pub(crate) use open::{CompactWitness, open_remaining_stages_and_tail};
 pub use open::{
     open_i8_inner, open_i8_with_seed_inner, open_i32_b16_inner, open_i32_b16_with_seed_inner,
-    open_inner, open_one_hot_with_seed_inner, open_split_inner, open_split_with_seed_inner,
-    open_with_seed_inner,
+    open_inner, open_one_hot_with_seed_inner, open_split_inner, open_split_view_with_seed_inner,
+    open_split_with_seed_inner, open_with_seed_inner,
 };
 pub(crate) use verify::verify_remaining_stages_and_tail;
 pub use verify::{
-    verify_inner, verify_split_inner, verify_split_with_seed_inner, verify_with_seed_inner,
+    verify_inner, verify_split_inner, verify_split_prefix_with_seed_inner,
+    verify_split_with_seed_inner, verify_with_seed_inner,
 };
 
 // =============================================================================

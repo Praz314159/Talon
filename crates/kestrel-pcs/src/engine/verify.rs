@@ -50,6 +50,36 @@ pub fn verify_split_with_seed_inner(
             "kestrel_reset: split-root verification requires at least one 2-tier outer stage",
         ));
     }
+    let half_m = params.stages[0].layout.m_i / 2;
+    verify_split_prefix_with_seed_inner(
+        params, u_left, u_right, half_m, r_query, claim, proof, extra_seed,
+    )
+}
+
+/// Verify a symmetric or asymmetric Split-Root proof where `u_left` binds columns `0..left_cols`
+/// and `u_right` binds columns `left_cols..active_m` of Stage 0.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_split_prefix_with_seed_inner(
+    params: &KestrelParams,
+    u_left: &Q64SisNode,
+    u_right: &Q64SisNode,
+    left_cols: usize,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    proof: &KestrelProof,
+    extra_seed: Option<&[u8; 32]>,
+) -> Result<(), VerifyError> {
+    if params.stages.is_empty() {
+        return Err(VerifyError::InvalidDimension(
+            "kestrel_reset: split-root verification requires at least one 2-tier outer stage",
+        ));
+    }
+    let lay0 = &params.stages[0].layout;
+    if left_cols == 0 || left_cols >= lay0.active_m {
+        return Err(VerifyError::InvalidDimension(
+            "kestrel_reset: split-root left_cols out of range",
+        ));
+    }
     if u_right.kappa() != params.commit_kappa() || !u_right.is_canonical() {
         return Err(VerifyError::CommitmentMismatch(
             "kestrel_reset: right root commitment rank or canonicality mismatch",
@@ -61,7 +91,7 @@ pub fn verify_split_with_seed_inner(
     verify_inner_impl(
         params,
         &comm,
-        Some(u_right),
+        Some((u_right, left_cols)),
         r_query,
         claim,
         proof,
@@ -94,7 +124,7 @@ pub fn verify_with_seed_inner(
 fn verify_inner_impl(
     params: &KestrelParams,
     comm: &KestrelCommitment,
-    split_right_root: Option<&Q64SisNode>,
+    split_right_root: Option<(&Q64SisNode, usize)>,
     r_query: &[Q64Ext],
     claim: Q64Ext,
     proof: &KestrelProof,
@@ -166,7 +196,7 @@ fn verify_inner_impl(
         tr.absorb_bytes(b"ext_seed", seed);
     }
     comm.root.absorb_into(b"u1", &mut tr);
-    if let Some(ur) = split_right_root {
+    if let Some((ur, _)) = split_right_root {
         ur.absorb_into(b"u1_right", &mut tr);
     }
     for &ri in r_query {
@@ -389,15 +419,13 @@ fn verify_inner_impl(
         let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
-        let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(
-                &mut tr,
-                b"alpha_b_r",
-                lay.kappa * R128_D,
-            ))
-        } else {
-            None
-        };
+        let alpha_b_right = split_right_root.map(|(_, lc)| {
+            (
+                challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D),
+                lc,
+            )
+        });
+        let abr_ref = alpha_b_right.as_ref().map(|(v, lc)| (v.as_slice(), *lc));
         let alpha_bz = challenge_q64_ext_vec(&mut tr, b"alpha_bz", lay.kappa_z * R128_D);
         let alpha_a = challenge_q64_ext_vec(&mut tr, b"alpha_a", lay.kappa_a_mat * R128_D);
         let alpha_z = challenge_q64_ext_vec(&mut tr, b"alpha_z", R128_D);
@@ -409,7 +437,7 @@ fn verify_inner_impl(
         let g5 = g4.mul(gamma);
         let g6 = g3.mul(g3);
         let mut b_rhs = cur_u.dot_q64_ext(&alpha_b);
-        if let (Some(ur), Some(abr)) = (split_right_root, alpha_b_right.as_ref()) {
+        if let (Some((ur, _)), Some((abr, _))) = (split_right_root, alpha_b_right.as_ref()) {
             b_rhs = b_rhs.add(ur.dot_q64_ext(abr));
         }
         let mut rhs = b_rhs
@@ -436,7 +464,7 @@ fn verify_inner_impl(
                 &cur_r,
                 &r_next,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
@@ -449,7 +477,7 @@ fn verify_inner_impl(
                 &cur_r,
                 &r_next,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
@@ -464,7 +492,7 @@ fn verify_inner_impl(
                 &cur_r,
                 &r_next,
                 &alpha_b,
-                alpha_b_right.as_deref(),
+                abr_ref,
                 &alpha_bz,
                 &alpha_a,
                 &alpha_z,
