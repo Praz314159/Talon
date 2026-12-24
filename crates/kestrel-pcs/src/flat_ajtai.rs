@@ -854,7 +854,7 @@ pub(crate) fn flat_expand_transpose_q64(
 ) -> Vec<Q64Ext> {
     debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
     #[cfg(target_arch = "x86_64")]
-    if talon_math::arch::avx512::has_avx512_ifma() {
+    if talon_math::arch::avx512::has_avx512_ifma() && kappa <= FLAT_MAX_KAPPA {
         let mut a0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
         let mut a1_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
         for r in 0..3 {
@@ -874,9 +874,9 @@ pub(crate) fn flat_expand_transpose_q64(
         let a0_ref = &a0_ntt;
         let a1_ref = &a1_ntt;
         let eval_col = |j: usize| -> [Q64Ext; R128_D] {
-            let mut raws = Vec::with_capacity(kappa);
+            let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
             for k in 0..kappa {
-                raws.push(negacyclic_adjoint_poly_q(&key.gen_poly(k, j)));
+                raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
             }
             let mut res_c0 = [[0u64; R128_D]; 3];
             let mut res_c1 = [[0u64; R128_D]; 3];
@@ -982,7 +982,7 @@ pub(crate) fn flat_expand_transpose_split_q64(
     debug_assert_eq!(alpha_left.len(), kappa * R128_D);
     debug_assert_eq!(alpha_right.len(), kappa * R128_D);
     #[cfg(target_arch = "x86_64")]
-    if talon_math::arch::avx512::has_avx512_ifma() {
+    if talon_math::arch::avx512::has_avx512_ifma() && kappa <= FLAT_MAX_KAPPA {
         let mut l0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
         let mut l1_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
         let mut r0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
@@ -1006,9 +1006,9 @@ pub(crate) fn flat_expand_transpose_split_q64(
             }
         }
         let eval_pair = |j: usize| -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
-            let mut raws = Vec::with_capacity(kappa);
+            let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
             for k in 0..kappa {
-                raws.push(negacyclic_adjoint_poly_q(&key.gen_poly(k, j)));
+                raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
             }
             let mut lc0 = [[0u64; R128_D]; 3];
             let mut lc1 = [[0u64; R128_D]; 3];

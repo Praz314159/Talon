@@ -39,8 +39,8 @@ pub struct SparseOneHotWitness {
 }
 
 impl SparseOneHotWitness {
-    /// Validate shape invariants and bounds on every hot index (`hk == ONE_HOT_ABSENT || hk < k_len`).
-    pub fn validate(&self, m_len: usize) {
+    /// Validate O(1) structural shape invariants without scanning every hot index.
+    pub(crate) fn validate_shape(&self, m_len: usize) {
         assert!(
             self.t_len.is_power_of_two() && self.k_len.is_power_of_two(),
             "SparseOneHotWitness: t_len and k_len must be powers of two"
@@ -73,13 +73,27 @@ impl SparseOneHotWitness {
                 self.t_len,
                 "SparseOneHotWitness: hot_indices[{c}].len() != t_len"
             );
+        }
+    }
+
+    /// Validate shape invariants and bounds on every hot index (`hk == ONE_HOT_ABSENT || hk < k_len`)
+    /// in parallel across columns.
+    pub fn validate(&self, m_len: usize) {
+        self.validate_shape(m_len);
+        let k_len = self.k_len;
+        let bad: Vec<Option<(usize, usize, u16)>> = par_map_range(self.num_cols, |c| {
+            let row = &self.hot_indices[c];
             for (t, &hk) in row.iter().enumerate() {
-                assert!(
-                    hk == ONE_HOT_ABSENT || (hk as usize) < self.k_len,
-                    "SparseOneHotWitness: hot_indices[{c}][{t}] = {hk} >= k_len ({})",
-                    self.k_len
-                );
+                if hk != ONE_HOT_ABSENT && (hk as usize) >= k_len {
+                    return Some((c, t, hk));
+                }
             }
+            None
+        });
+        if let Some((c, t, hk)) = bad.into_iter().flatten().next() {
+            panic!(
+                "SparseOneHotWitness: hot_indices[{c}][{t}] = {hk} >= k_len ({k_len})"
+            );
         }
     }
 
@@ -124,17 +138,25 @@ pub(crate) fn commit_2tier_stage_one_hot(
         .min(lay.m_i);
 
     let key = st.a_tree.flat_stream_key();
-    const ONE_HOT_TILE: usize = 256;
+    // 64 polys x kappa <= 6 x 256 u64 = 768 KiB (stays inside Zen 5's 1 MiB per-core L2 cache)
+    // and reuse one pre-allocated tile buffer across all tiles to avoid repeated page faults.
+    const ONE_HOT_TILE: usize = 64;
     let tile_polys = ONE_HOT_TILE.min(lay.r_i);
     let tile_len = tile_polys * R128_D;
     let n_tiles = lay.r_i / tile_polys;
+    let mut a_tile_ext = vec![[0u64; 2 * R128_D]; kappa * tile_polys];
     let mut col_nodes = vec![Q64SisNode::zero(kappa); active_m];
+    let gen_chunk = ((kappa * tile_polys) / (num_threads().max(1) * 2)).max(1);
     for ti in 0..n_tiles {
         let rho_base = ti * tile_polys;
-        let a_tile_ext: Vec<[u64; 2 * R128_D]> = par_map_range(kappa * tile_polys, |idx| {
-            let k = idx / tile_polys;
-            let dj = idx % tile_polys;
-            key.gen_poly_ext(k, rho_base + dj)
+        par_for_chunks_mut(&mut a_tile_ext, gen_chunk, |ci, dst| {
+            let base_idx = ci * gen_chunk;
+            for (off, slot) in dst.iter_mut().enumerate() {
+                let idx = base_idx + off;
+                let k = idx / tile_polys;
+                let dj = idx % tile_polys;
+                *slot = key.gen_poly_ext(k, rho_base + dj);
+            }
         });
         let tile_ref = &a_tile_ext;
         let chunk_cols = (active_m / (num_threads().max(1) * 2)).clamp(1, 8);
@@ -255,7 +277,7 @@ pub(crate) fn compute_stage_zs_one_hot(
     m_i: usize,
     r_poly: &[Q64Ext],
 ) -> Vec<[Q64Ext; R128_D]> {
-    witness.validate(r_i * m_i * R128_D);
+    witness.validate_shape(r_i * m_i * R128_D);
     let eq_poly = build_eq_table_q64_lsb(r_poly);
     debug_assert_eq!(eq_poly.len(), r_i);
     let col_scalars = r_i * R128_D;
@@ -311,7 +333,7 @@ pub(crate) fn fold_and_decompose_w_one_hot(
     ell_w: usize,
     ell_w_pad: usize,
 ) -> Vec<i64> {
-    witness.validate(r_i * m_i * R128_D);
+    witness.validate_shape(r_i * m_i * R128_D);
     let col_scalars = r_i * R128_D;
     let poly_scalars = witness.t_len * witness.k_len;
     let log_t = witness.t_len.trailing_zeros() as usize;
