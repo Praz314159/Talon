@@ -11,9 +11,9 @@
 
 use talon_math::aes128::Aes128Key;
 use talon_math::arch::avx512::{Avx512IfmaToken, Avx512Q64Token};
-use talon_math::config::{num_threads, par_map_range};
 #[cfg(target_arch = "x86_64")]
-use talon_math::config::{par_for_chunks_mut, par_scope};
+use talon_math::config::par_scope;
+use talon_math::config::{num_threads, par_map_range};
 use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
     DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb,
@@ -25,7 +25,7 @@ use talon_math::ring::ifma_ntt::centered_q64_to_ifma_p;
 use talon_math::transcript::Shake256;
 
 #[cfg(target_arch = "x86_64")]
-use crate::bridge::SparseOneHotWitness;
+use crate::bridge::{OneHotIndices, SparseOneHotWitness};
 use crate::gadget::{KR_ELL_G, gadget_decompose_q64_b8};
 use crate::tree_ajtai::Q64SisNode;
 
@@ -1042,7 +1042,23 @@ pub(crate) fn flat_commit_many_cols_view(
         };
         let col_stride = n_primes * kappa;
         let mut acc_mod = vec![[0u64; R128_D]; n_act * col_stride];
-        // Pre-allocate `a_by_prime` ONCE outside the tile loop (eliminating per-tile alloc + serial repack!).
+        // Pre-allocate `a_by_prime` and per-worker IFMA scratch buffers ONCE outside the tile
+        // loop (eliminating thousands of per-tile 256 KiB `mmap`/`munmap` allocations!).
+        let nt = num_threads().max(1);
+        let sub_cap = FLAT_IFMA_SUBTILE_POLYS.min(r_i);
+        let n_groups = if grouped_q64_b8 { n_act / KR_ELL_G } else { 0 };
+        let n_pairs = n_act.div_ceil(2);
+        let n_workers = if grouped_q64_b8 {
+            (nt * 2).min(n_groups).max(1)
+        } else {
+            nt.min(n_pairs).max(1)
+        };
+        let mut x_scratches = vec![vec![[[0u64; R128_D]; 2]; sub_cap]; n_workers];
+        let mut limbs_scratches = if grouped_q64_b8 {
+            vec![vec![[[0i16; R128_D]; KR_ELL_G]; sub_cap]; n_workers]
+        } else {
+            Vec::new()
+        };
         let mut a_p0 = vec![[0u64; R128_D]; FLAT_DENSE_TILE_POLYS.min(r_i) * kappa];
         let mut a_p1 = vec![[0u64; R128_D]; FLAT_DENSE_TILE_POLYS.min(r_i) * kappa];
         let mut a_p2 = if n_primes == 3 {
@@ -1055,7 +1071,6 @@ pub(crate) fn flat_commit_many_cols_view(
             let cnt = FLAT_DENSE_TILE_POLYS.min(r_i - tile_lo);
             let total_entries = cnt * kappa;
             // Generate & forward-NTT all `n_primes` DIRECTLY into contiguous `a_p0/a_p1(/a_p2)` in ONE parallel pass!
-            let nt = num_threads().max(1);
             let ch = total_entries.div_ceil(nt * 2).max(1);
             if n_primes == 2 {
                 talon_math::config::par_for_2chunks_mut(
@@ -1124,213 +1139,252 @@ pub(crate) fn flat_commit_many_cols_view(
                     unreachable!()
                 };
                 // Single-DRAM-pass 8-limb streaming Q64B8 commit: unpacks `vals` ONCE per subtile
-                // for all 8 limbs and skips every all-zero limb pair before NTT + IFMA MAC!
-                par_for_chunks_mut(&mut acc_mod, KR_ELL_G * col_stride, |grp_idx, dst_grp| {
-                    let j_sub = active_ref[grp_idx * KR_ELL_G];
-                    let col_base = j_sub * col_scalars;
-                    let mut limbs_buf =
-                        vec![[[0i16; R128_D]; KR_ELL_G]; FLAT_IFMA_SUBTILE_POLYS.min(cnt)];
-                    let mut nz_masks = [0u8; FLAT_IFMA_SUBTILE_POLYS];
-                    let mut x_buf = vec![[[0u64; R128_D]; 2]; FLAT_IFMA_SUBTILE_POLYS.min(cnt)];
-                    let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
-
-                    let mut sub_lo = 0usize;
-                    while sub_lo < cnt {
-                        let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
-                        let mut union_mask = 0u8;
-                        for sdj in 0..sub_cnt {
-                            let elem_off = col_base + (tile_lo + sub_lo + sdj) * R128_D;
-                            let m = unpack_q64_b8_8limbs_128(vals, elem_off, &mut limbs_buf[sdj]);
-                            nz_masks[sdj] = m;
-                            union_mask |= m;
-                        }
-                        if union_mask != 0 {
-                            for r in 0..n_primes {
-                                let plan = &ifma_ntt.plans[r];
-                                let a_plane = &a_planes[r][sub_lo * kappa..];
-                                for pair in 0..4usize {
-                                    let l0 = pair * 2;
-                                    let l1 = l0 + 1;
-                                    if (union_mask & (3u8 << l0)) == 0 {
-                                        continue;
-                                    }
+                // for all 8 limbs, skips every all-zero limb pair, and reuses pre-allocated scratch!
+                let groups_per_worker = n_groups.div_ceil(n_workers);
+                let worker_len = groups_per_worker * KR_ELL_G * col_stride;
+                par_scope(|s| {
+                    for (wi, (worker_dst, (x_buf, limbs_buf))) in acc_mod
+                        .chunks_mut(worker_len)
+                        .zip(x_scratches.iter_mut().zip(limbs_scratches.iter_mut()))
+                        .enumerate()
+                    {
+                        let grp_start = wi * groups_per_worker;
+                        s.spawn(move || {
+                            let mut nz_masks = [0u8; FLAT_IFMA_SUBTILE_POLYS];
+                            let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
+                            for (local_g, dst_grp) in
+                                worker_dst.chunks_mut(KR_ELL_G * col_stride).enumerate()
+                            {
+                                let grp_idx = grp_start + local_g;
+                                let j_sub = active_ref[grp_idx * KR_ELL_G];
+                                let col_base = j_sub * col_scalars;
+                                let mut sub_lo = 0usize;
+                                while sub_lo < cnt {
+                                    let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
+                                    let mut union_mask = 0u8;
                                     for sdj in 0..sub_cnt {
-                                        let m = nz_masks[sdj];
-                                        if ((m >> l0) & 1) != 0 {
-                                            let _ = ifma.ifma_i16_to_p_128(
-                                                &limbs_buf[sdj][l0],
-                                                &mut x_buf[sdj][0],
-                                                plan.p,
-                                            );
-                                            ifma.ifma_ntt128_fwd(&mut x_buf[sdj][0], plan);
-                                            x_nz[sdj][0] = true;
-                                        } else {
-                                            x_nz[sdj][0] = false;
-                                        }
-                                        if ((m >> l1) & 1) != 0 {
-                                            let _ = ifma.ifma_i16_to_p_128(
-                                                &limbs_buf[sdj][l1],
-                                                &mut x_buf[sdj][1],
-                                                plan.p,
-                                            );
-                                            ifma.ifma_ntt128_fwd(&mut x_buf[sdj][1], plan);
-                                            x_nz[sdj][1] = true;
-                                        } else {
-                                            x_nz[sdj][1] = false;
+                                        let elem_off = col_base + (tile_lo + sub_lo + sdj) * R128_D;
+                                        let m = unpack_q64_b8_8limbs_128(
+                                            vals,
+                                            elem_off,
+                                            &mut limbs_buf[sdj],
+                                        );
+                                        nz_masks[sdj] = m;
+                                        union_mask |= m;
+                                    }
+                                    if union_mask != 0 {
+                                        for r in 0..n_primes {
+                                            let plan = &ifma_ntt.plans[r];
+                                            let a_plane = &a_planes[r][sub_lo * kappa..];
+                                            for pair in 0..4usize {
+                                                let l0 = pair * 2;
+                                                let l1 = l0 + 1;
+                                                if (union_mask & (3u8 << l0)) == 0 {
+                                                    continue;
+                                                }
+                                                for sdj in 0..sub_cnt {
+                                                    let m = nz_masks[sdj];
+                                                    if ((m >> l0) & 1) != 0 {
+                                                        let _ = ifma.ifma_i16_to_p_128(
+                                                            &limbs_buf[sdj][l0],
+                                                            &mut x_buf[sdj][0],
+                                                            plan.p,
+                                                        );
+                                                        ifma.ifma_ntt128_fwd(
+                                                            &mut x_buf[sdj][0],
+                                                            plan,
+                                                        );
+                                                        x_nz[sdj][0] = true;
+                                                    } else {
+                                                        x_nz[sdj][0] = false;
+                                                    }
+                                                    if ((m >> l1) & 1) != 0 {
+                                                        let _ = ifma.ifma_i16_to_p_128(
+                                                            &limbs_buf[sdj][l1],
+                                                            &mut x_buf[sdj][1],
+                                                            plan.p,
+                                                        );
+                                                        ifma.ifma_ntt128_fwd(
+                                                            &mut x_buf[sdj][1],
+                                                            plan,
+                                                        );
+                                                        x_nz[sdj][1] = true;
+                                                    } else {
+                                                        x_nz[sdj][1] = false;
+                                                    }
+                                                }
+                                                let pair_dst = &mut dst_grp
+                                                    [l0 * col_stride..(l0 + 2) * col_stride];
+                                                let (d0, d1) = pair_dst.split_at_mut(col_stride);
+                                                ifma.ifma_accum_subtile(
+                                                    a_plane,
+                                                    x_buf.as_slice(),
+                                                    &x_nz,
+                                                    sub_cnt,
+                                                    kappa,
+                                                    plan,
+                                                    &mut d0[r * kappa..(r + 1) * kappa],
+                                                    Some(&mut d1[r * kappa..(r + 1) * kappa]),
+                                                );
+                                            }
                                         }
                                     }
-                                    let pair_dst =
-                                        &mut dst_grp[l0 * col_stride..(l0 + 2) * col_stride];
-                                    let (d0, d1) = pair_dst.split_at_mut(col_stride);
-                                    ifma.ifma_accum_subtile(
-                                        a_plane,
-                                        &x_buf,
-                                        &x_nz,
-                                        sub_cnt,
-                                        kappa,
-                                        plan,
-                                        &mut d0[r * kappa..(r + 1) * kappa],
-                                        Some(&mut d1[r * kappa..(r + 1) * kappa]),
-                                    );
+                                    sub_lo += sub_cnt;
                                 }
                             }
-                        }
-                        sub_lo += sub_cnt;
+                        });
                     }
                 });
                 tile_lo += cnt;
                 continue;
             }
 
-            // Process `nb <= 2` columns per task with 128-poly L2-hot sub-tiles, fused ZMM witness
-            // unpacking (`I32B16`/`I16`/`I8`/`I64`), and register-tiled `ifma_accum_subtile`!
-            par_for_chunks_mut(&mut acc_mod, 2 * col_stride, |chunk_idx, dst_chunk| {
-                let nb = dst_chunk.len() / col_stride;
-                let c_base = chunk_idx * 2;
-                let mut x_buf = vec![[[0u64; R128_D]; 2]; FLAT_IFMA_SUBTILE_POLYS.min(cnt)];
-                let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
-                let mut w_scratch = [0i64; R128_D];
+            // Process coarse column-pair chunks reusing pre-allocated per-worker `x_buf` with
+            // 128-poly L2-hot sub-tiles, fused ZMM unpacking, and register-tiled `ifma_accum_subtile`!
+            let pairs_per_worker = n_pairs.div_ceil(n_workers);
+            let worker_len = pairs_per_worker * 2 * col_stride;
+            par_scope(|s| {
+                for (wi, (worker_dst, x_buf)) in acc_mod
+                    .chunks_mut(worker_len)
+                    .zip(x_scratches.iter_mut())
+                    .enumerate()
+                {
+                    let pair_start = wi * pairs_per_worker;
+                    s.spawn(move || {
+                        let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
+                        let mut w_scratch = [0i64; R128_D];
+                        for (local_p, dst_chunk) in
+                            worker_dst.chunks_mut(2 * col_stride).enumerate()
+                        {
+                            let nb = dst_chunk.len() / col_stride;
+                            let c_base = (pair_start + local_p) * 2;
 
-                let paired_i32 = matches!(w, FlatWitness::I32B16(_))
-                    && nb == 2
-                    && active_ref[c_base] < half_cols
-                    && active_ref[c_base + 1] == active_ref[c_base] + half_cols;
+                            let paired_i32 = matches!(w, FlatWitness::I32B16(_))
+                                && nb == 2
+                                && active_ref[c_base] < half_cols
+                                && active_ref[c_base + 1] == active_ref[c_base] + half_cols;
 
-                let mut sub_lo = 0usize;
-                while sub_lo < cnt {
-                    let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
-                    for r in 0..n_primes {
-                        let plan = &ifma_ntt.plans[r];
-                        let a_plane = &a_planes[r][sub_lo * kappa..];
-                        let mut any_sub = false;
-                        if paired_i32 {
-                            let FlatWitness::I32B16(ws) = w else {
-                                unreachable!()
-                            };
-                            let col_base = active_ref[c_base] * col_scalars;
-                            for sdj in 0..sub_cnt {
-                                let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
-                                let src = &ws[col_base + rho_off..col_base + rho_off + R128_D];
-                                let [xb0, xb1] = &mut x_buf[sdj];
-                                let (o0, o1) = ifma.ifma_i32_b16_to_p_128(src, xb0, xb1, plan.p);
-                                if o0 != 0 {
-                                    any_sub = true;
-                                    x_nz[sdj][0] = true;
-                                    ifma.ifma_ntt128_fwd(xb0, plan);
-                                } else {
-                                    x_nz[sdj][0] = false;
-                                }
-                                if o1 != 0 {
-                                    any_sub = true;
-                                    x_nz[sdj][1] = true;
-                                    ifma.ifma_ntt128_fwd(xb1, plan);
-                                } else {
-                                    x_nz[sdj][1] = false;
-                                }
-                            }
-                        } else {
-                            for sdj in 0..sub_cnt {
-                                let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
-                                for b in 0..nb {
-                                    let col_j = active_ref[c_base + b];
-                                    let or_mag = match w {
-                                        FlatWitness::I64(ws) => {
-                                            let off = col_j * col_scalars + rho_off;
-                                            ifma.ifma_i64_small_to_p_128(
-                                                &ws[off..off + R128_D],
-                                                &mut x_buf[sdj][b],
-                                                plan.p,
-                                            )
+                            let mut sub_lo = 0usize;
+                            while sub_lo < cnt {
+                                let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
+                                for r in 0..n_primes {
+                                    let plan = &ifma_ntt.plans[r];
+                                    let a_plane = &a_planes[r][sub_lo * kappa..];
+                                    let mut any_sub = false;
+                                    if paired_i32 {
+                                        let FlatWitness::I32B16(ws) = w else {
+                                            unreachable!()
+                                        };
+                                        let col_base = active_ref[c_base] * col_scalars;
+                                        for sdj in 0..sub_cnt {
+                                            let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                            let src = &ws
+                                                [col_base + rho_off..col_base + rho_off + R128_D];
+                                            let [xb0, xb1] = &mut x_buf[sdj];
+                                            let (o0, o1) =
+                                                ifma.ifma_i32_b16_to_p_128(src, xb0, xb1, plan.p);
+                                            if o0 != 0 {
+                                                any_sub = true;
+                                                x_nz[sdj][0] = true;
+                                                ifma.ifma_ntt128_fwd(xb0, plan);
+                                            } else {
+                                                x_nz[sdj][0] = false;
+                                            }
+                                            if o1 != 0 {
+                                                any_sub = true;
+                                                x_nz[sdj][1] = true;
+                                                ifma.ifma_ntt128_fwd(xb1, plan);
+                                            } else {
+                                                x_nz[sdj][1] = false;
+                                            }
                                         }
-                                        FlatWitness::I16(ws) => {
-                                            let off = col_j * col_scalars + rho_off;
-                                            ifma.ifma_i16_to_p_128(
-                                                &ws[off..off + R128_D],
-                                                &mut x_buf[sdj][b],
-                                                plan.p,
-                                            )
-                                        }
-                                        FlatWitness::I8(ws) => {
-                                            let off = col_j * col_scalars + rho_off;
-                                            ifma.ifma_i8_to_p_128(
-                                                &ws[off..off + R128_D],
-                                                &mut x_buf[sdj][b],
-                                                plan.p,
-                                            )
-                                        }
-                                        FlatWitness::I32B16(_) | FlatWitness::Q64B8 { .. } => {
-                                            let sl = w.poly_slice(
-                                                col_j,
-                                                col_scalars,
-                                                n_cols,
-                                                rho_off,
-                                                &mut w_scratch,
-                                            );
-                                            ifma.ifma_i64_small_to_p_128(
-                                                sl,
-                                                &mut x_buf[sdj][b],
-                                                plan.p,
-                                            )
-                                        }
-                                    };
-                                    if or_mag != 0 {
-                                        any_sub = true;
-                                        x_nz[sdj][b] = true;
-                                        ifma.ifma_ntt128_fwd(&mut x_buf[sdj][b], plan);
                                     } else {
-                                        x_nz[sdj][b] = false;
+                                        for sdj in 0..sub_cnt {
+                                            let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                            for b in 0..nb {
+                                                let col_j = active_ref[c_base + b];
+                                                let or_mag = match w {
+                                                    FlatWitness::I64(ws) => {
+                                                        let off = col_j * col_scalars + rho_off;
+                                                        ifma.ifma_i64_small_to_p_128(
+                                                            &ws[off..off + R128_D],
+                                                            &mut x_buf[sdj][b],
+                                                            plan.p,
+                                                        )
+                                                    }
+                                                    FlatWitness::I16(ws) => {
+                                                        let off = col_j * col_scalars + rho_off;
+                                                        ifma.ifma_i16_to_p_128(
+                                                            &ws[off..off + R128_D],
+                                                            &mut x_buf[sdj][b],
+                                                            plan.p,
+                                                        )
+                                                    }
+                                                    FlatWitness::I8(ws) => {
+                                                        let off = col_j * col_scalars + rho_off;
+                                                        ifma.ifma_i8_to_p_128(
+                                                            &ws[off..off + R128_D],
+                                                            &mut x_buf[sdj][b],
+                                                            plan.p,
+                                                        )
+                                                    }
+                                                    FlatWitness::I32B16(_)
+                                                    | FlatWitness::Q64B8 { .. } => {
+                                                        let sl = w.poly_slice(
+                                                            col_j,
+                                                            col_scalars,
+                                                            n_cols,
+                                                            rho_off,
+                                                            &mut w_scratch,
+                                                        );
+                                                        ifma.ifma_i64_small_to_p_128(
+                                                            sl,
+                                                            &mut x_buf[sdj][b],
+                                                            plan.p,
+                                                        )
+                                                    }
+                                                };
+                                                if or_mag != 0 {
+                                                    any_sub = true;
+                                                    x_nz[sdj][b] = true;
+                                                    ifma.ifma_ntt128_fwd(&mut x_buf[sdj][b], plan);
+                                                } else {
+                                                    x_nz[sdj][b] = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if any_sub {
+                                        if nb == 2 {
+                                            let (d0, d1) = dst_chunk.split_at_mut(col_stride);
+                                            ifma.ifma_accum_subtile(
+                                                a_plane,
+                                                x_buf.as_slice(),
+                                                &x_nz,
+                                                sub_cnt,
+                                                kappa,
+                                                plan,
+                                                &mut d0[r * kappa..(r + 1) * kappa],
+                                                Some(&mut d1[r * kappa..(r + 1) * kappa]),
+                                            );
+                                        } else {
+                                            ifma.ifma_accum_subtile(
+                                                a_plane,
+                                                x_buf.as_slice(),
+                                                &x_nz,
+                                                sub_cnt,
+                                                kappa,
+                                                plan,
+                                                &mut dst_chunk[r * kappa..(r + 1) * kappa],
+                                                None,
+                                            );
+                                        }
                                     }
                                 }
+                                sub_lo += sub_cnt;
                             }
                         }
-                        if any_sub {
-                            if nb == 2 {
-                                let (d0, d1) = dst_chunk.split_at_mut(col_stride);
-                                ifma.ifma_accum_subtile(
-                                    a_plane,
-                                    &x_buf,
-                                    &x_nz,
-                                    sub_cnt,
-                                    kappa,
-                                    plan,
-                                    &mut d0[r * kappa..(r + 1) * kappa],
-                                    Some(&mut d1[r * kappa..(r + 1) * kappa]),
-                                );
-                            } else {
-                                ifma.ifma_accum_subtile(
-                                    a_plane,
-                                    &x_buf,
-                                    &x_nz,
-                                    sub_cnt,
-                                    kappa,
-                                    plan,
-                                    &mut dst_chunk[r * kappa..(r + 1) * kappa],
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    sub_lo += sub_cnt;
+                    });
                 }
             });
             tile_lo += cnt;
@@ -1618,12 +1672,22 @@ pub(crate) fn flat_commit_one_hot_ifma(
     let tile_cap = FLAT_DENSE_TILE_POLYS.min(r_i);
     let mut a_p0 = vec![[0u64; R128_D]; tile_cap * kappa];
     let mut a_p1 = vec![[0u64; R128_D]; tile_cap * kappa];
+    let nt = num_threads().max(1);
+    let n_pairs = active_m.div_ceil(2);
+    let n_workers = (nt * 2).min(n_pairs).max(1);
+    let pairs_per_worker = n_pairs.div_ceil(n_workers);
+    let worker_len = pairs_per_worker * 2 * col_stride;
+    let sub_cap = FLAT_IFMA_SUBTILE_POLYS.min(r_i);
+    let mut x_scratches = vec![vec![[[0u64; R128_D]; 2]; sub_cap]; n_workers];
+    let fast_u8_k16: Option<&[Vec<u8>]> = match &witness.indices {
+        OneHotIndices::U8(cols) if single_col_poly && witness.k_len == 16 => Some(cols.as_slice()),
+        _ => None,
+    };
 
     let mut tile_lo = 0usize;
     while tile_lo < r_i {
         let cnt = FLAT_DENSE_TILE_POLYS.min(r_i - tile_lo);
         let total_entries = cnt * kappa;
-        let nt = num_threads().max(1);
         let ch = total_entries.div_ceil(nt * 2).max(1);
         talon_math::config::par_for_2chunks_mut(
             &mut a_p0[..total_entries],
@@ -1651,148 +1715,219 @@ pub(crate) fn flat_commit_one_hot_ifma(
         );
 
         let a_planes: [&[[u64; R128_D]]; 2] = [&a_p0[..total_entries], &a_p1[..total_entries]];
-        par_for_chunks_mut(&mut acc_mod, 2 * col_stride, |chunk_idx, dst_chunk| {
-            let nb = dst_chunk.len() / col_stride;
-            let c_base = chunk_idx * 2;
-            let mut x_buf = vec![[[0u64; R128_D]; 2]; FLAT_IFMA_SUBTILE_POLYS.min(cnt)];
-            let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
-            // Cache per-poly `(nz, all_k0)` pattern across both primes so we only scan `witness` once!
-            let mut pat_kind = [[0u8; 2]; FLAT_IFMA_SUBTILE_POLYS]; // 0=empty, 1=all_k0, 2=general
+        par_scope(|s| {
+            for (wi, (worker_dst, x_buf)) in acc_mod
+                .chunks_mut(worker_len)
+                .zip(x_scratches.iter_mut())
+                .enumerate()
+            {
+                let pair_start = wi * pairs_per_worker;
+                s.spawn(move || {
+                    let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
+                    // Cache per-poly pattern across both primes (and packed 8-cycle u64 word for
+                    // Jolt `K = 16` U8) so `witness` DRAM is read ONCE per tile!
+                    // 0 = empty, 1 = all_k0, 2 = general fallback, 3 = packed 8-byte U8 (`K = 16`).
+                    let mut pat_kind = [[0u8; 2]; FLAT_IFMA_SUBTILE_POLYS];
+                    let mut pat_word = [[0u64; 2]; FLAT_IFMA_SUBTILE_POLYS];
 
-            let mut sub_lo = 0usize;
-            while sub_lo < cnt {
-                let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
-                let mut any_sub = false;
-                for sdj in 0..sub_cnt {
-                    let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
-                    for b in 0..nb {
-                        let col_j = c_base + b;
-                        let cyc_start = (col_j * col_scalars + rho_off) >> log_k;
-                        if single_col_poly {
-                            let c = cyc_start >> log_t;
-                            let t0 = cyc_start & t_mask;
-                            if c >= witness.num_cols || t0 >= witness.nz_rows {
-                                pat_kind[sdj][b] = 0;
-                                continue;
-                            }
-                            let end_loc = (witness.nz_rows - t0).min(cycles_per_poly);
-                            let mut nz_cnt = 0usize;
-                            let mut all_zero = end_loc == cycles_per_poly;
-                            for loc in 0..end_loc {
-                                if let Some(hk) = witness.get_hot(c, t0 + loc) {
-                                    nz_cnt += 1;
-                                    if hk != 0 {
-                                        all_zero = false;
-                                    }
-                                } else {
-                                    all_zero = false;
-                                }
-                            }
-                            if nz_cnt == 0 {
-                                pat_kind[sdj][b] = 0;
-                            } else if all_zero {
-                                pat_kind[sdj][b] = 1;
-                                any_sub = true;
-                            } else {
-                                pat_kind[sdj][b] = 2;
-                                any_sub = true;
-                            }
-                        } else {
-                            let mut nz_cnt = 0usize;
-                            for loc in 0..cycles_per_poly {
-                                let cyc_abs = cyc_start + loc;
-                                let c = cyc_abs >> log_t;
-                                let t = cyc_abs & t_mask;
-                                if c < witness.num_cols && witness.get_hot(c, t).is_some() {
-                                    nz_cnt += 1;
-                                }
-                            }
-                            if nz_cnt == 0 {
-                                pat_kind[sdj][b] = 0;
-                            } else {
-                                pat_kind[sdj][b] = 2;
-                                any_sub = true;
-                            }
-                        }
-                    }
-                }
-                if !any_sub {
-                    sub_lo += sub_cnt;
-                    continue;
-                }
-
-                for r in 0..2usize {
-                    let plan = &ifma_ntt.plans[r];
-                    let a_plane = &a_planes[r][sub_lo * kappa..];
-                    for sdj in 0..sub_cnt {
-                        let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
-                        for b in 0..nb {
-                            match pat_kind[sdj][b] {
-                                0 => {
-                                    x_nz[sdj][b] = false;
-                                }
-                                1 => {
-                                    x_buf[sdj][b] = all_k0_hat[r];
-                                    x_nz[sdj][b] = true;
-                                }
-                                _ => {
-                                    let col_j = c_base + b;
-                                    let cyc_start = (col_j * col_scalars + rho_off) >> log_k;
-                                    let dst = &mut x_buf[sdj][b];
-                                    dst.fill(0);
-                                    if single_col_poly {
+                    for (local_p, dst_chunk) in worker_dst.chunks_mut(2 * col_stride).enumerate() {
+                        let nb = dst_chunk.len() / col_stride;
+                        let c_base = (pair_start + local_p) * 2;
+                        let mut sub_lo = 0usize;
+                        while sub_lo < cnt {
+                            let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
+                            let mut any_sub = false;
+                            if let Some(u8_cols) = fast_u8_k16 {
+                                for sdj in 0..sub_cnt {
+                                    let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                    for b in 0..nb {
+                                        let col_j = c_base + b;
+                                        let cyc_start = (col_j * col_scalars + rho_off) >> 4;
                                         let c = cyc_start >> log_t;
                                         let t0 = cyc_start & t_mask;
-                                        let end_loc = (witness.nz_rows - t0).min(cycles_per_poly);
-                                        for loc in 0..end_loc {
-                                            if let Some(hk) = witness.get_hot(c, t0 + loc) {
-                                                dst[(loc << log_k) | hk] = 1;
-                                            }
+                                        if c >= witness.num_cols || t0 >= witness.nz_rows {
+                                            pat_kind[sdj][b] = 0;
+                                            continue;
                                         }
-                                    } else {
-                                        for loc in 0..cycles_per_poly {
-                                            let cyc_abs = cyc_start + loc;
-                                            let c = cyc_abs >> log_t;
-                                            let t = cyc_abs & t_mask;
-                                            if c < witness.num_cols
-                                                && let Some(hk) = witness.get_hot(c, t)
-                                            {
-                                                dst[(loc << log_k) | hk] = 1;
+                                        let w8 = if t0 + 8 <= witness.nz_rows {
+                                            u64::from_le_bytes(
+                                                u8_cols[c][t0..t0 + 8].try_into().unwrap(),
+                                            )
+                                        } else {
+                                            let end_loc = witness.nz_rows - t0;
+                                            let mut bytes = [0xFFu8; 8];
+                                            bytes[..end_loc]
+                                                .copy_from_slice(&u8_cols[c][t0..t0 + end_loc]);
+                                            u64::from_le_bytes(bytes)
+                                        };
+                                        if w8 == u64::MAX {
+                                            pat_kind[sdj][b] = 0;
+                                        } else if w8 == 0 {
+                                            pat_kind[sdj][b] = 1;
+                                            any_sub = true;
+                                        } else {
+                                            pat_kind[sdj][b] = 3;
+                                            pat_word[sdj][b] = w8;
+                                            any_sub = true;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for sdj in 0..sub_cnt {
+                                    let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                    for b in 0..nb {
+                                        let col_j = c_base + b;
+                                        let cyc_start = (col_j * col_scalars + rho_off) >> log_k;
+                                        if single_col_poly {
+                                            let c = cyc_start >> log_t;
+                                            let t0 = cyc_start & t_mask;
+                                            if c >= witness.num_cols || t0 >= witness.nz_rows {
+                                                pat_kind[sdj][b] = 0;
+                                                continue;
+                                            }
+                                            let end_loc =
+                                                (witness.nz_rows - t0).min(cycles_per_poly);
+                                            let mut nz_cnt = 0usize;
+                                            let mut all_zero = end_loc == cycles_per_poly;
+                                            for loc in 0..end_loc {
+                                                if let Some(hk) = witness.get_hot(c, t0 + loc) {
+                                                    nz_cnt += 1;
+                                                    if hk != 0 {
+                                                        all_zero = false;
+                                                    }
+                                                } else {
+                                                    all_zero = false;
+                                                }
+                                            }
+                                            if nz_cnt == 0 {
+                                                pat_kind[sdj][b] = 0;
+                                            } else if all_zero {
+                                                pat_kind[sdj][b] = 1;
+                                                any_sub = true;
+                                            } else {
+                                                pat_kind[sdj][b] = 2;
+                                                any_sub = true;
+                                            }
+                                        } else {
+                                            let mut nz_cnt = 0usize;
+                                            for loc in 0..cycles_per_poly {
+                                                let cyc_abs = cyc_start + loc;
+                                                let c = cyc_abs >> log_t;
+                                                let t = cyc_abs & t_mask;
+                                                if c < witness.num_cols
+                                                    && witness.get_hot(c, t).is_some()
+                                                {
+                                                    nz_cnt += 1;
+                                                }
+                                            }
+                                            if nz_cnt == 0 {
+                                                pat_kind[sdj][b] = 0;
+                                            } else {
+                                                pat_kind[sdj][b] = 2;
+                                                any_sub = true;
                                             }
                                         }
                                     }
-                                    ifma.ifma_ntt128_fwd(dst, plan);
-                                    x_nz[sdj][b] = true;
                                 }
                             }
+                            if !any_sub {
+                                sub_lo += sub_cnt;
+                                continue;
+                            }
+
+                            for r in 0..2usize {
+                                let plan = &ifma_ntt.plans[r];
+                                let a_plane = &a_planes[r][sub_lo * kappa..];
+                                for sdj in 0..sub_cnt {
+                                    let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                    for b in 0..nb {
+                                        match pat_kind[sdj][b] {
+                                            0 => {
+                                                x_nz[sdj][b] = false;
+                                            }
+                                            1 => {
+                                                x_buf[sdj][b] = all_k0_hat[r];
+                                                x_nz[sdj][b] = true;
+                                            }
+                                            3 => {
+                                                let dst = &mut x_buf[sdj][b];
+                                                dst.fill(0);
+                                                let mut w = pat_word[sdj][b];
+                                                for loc in 0..8usize {
+                                                    let hk = (w & 0xFF) as usize;
+                                                    w >>= 8;
+                                                    if hk != 0xFF {
+                                                        dst[(loc << 4) | hk] = 1;
+                                                    }
+                                                }
+                                                ifma.ifma_ntt128_fwd(dst, plan);
+                                                x_nz[sdj][b] = true;
+                                            }
+                                            _ => {
+                                                let col_j = c_base + b;
+                                                let cyc_start =
+                                                    (col_j * col_scalars + rho_off) >> log_k;
+                                                let dst = &mut x_buf[sdj][b];
+                                                dst.fill(0);
+                                                if single_col_poly {
+                                                    let c = cyc_start >> log_t;
+                                                    let t0 = cyc_start & t_mask;
+                                                    let end_loc =
+                                                        (witness.nz_rows - t0).min(cycles_per_poly);
+                                                    for loc in 0..end_loc {
+                                                        if let Some(hk) =
+                                                            witness.get_hot(c, t0 + loc)
+                                                        {
+                                                            dst[(loc << log_k) | hk] = 1;
+                                                        }
+                                                    }
+                                                } else {
+                                                    for loc in 0..cycles_per_poly {
+                                                        let cyc_abs = cyc_start + loc;
+                                                        let c = cyc_abs >> log_t;
+                                                        let t = cyc_abs & t_mask;
+                                                        if c < witness.num_cols
+                                                            && let Some(hk) = witness.get_hot(c, t)
+                                                        {
+                                                            dst[(loc << log_k) | hk] = 1;
+                                                        }
+                                                    }
+                                                }
+                                                ifma.ifma_ntt128_fwd(dst, plan);
+                                                x_nz[sdj][b] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if nb == 2 {
+                                    let (d0, d1) = dst_chunk.split_at_mut(col_stride);
+                                    ifma.ifma_accum_subtile(
+                                        a_plane,
+                                        x_buf.as_slice(),
+                                        &x_nz,
+                                        sub_cnt,
+                                        kappa,
+                                        plan,
+                                        &mut d0[r * kappa..(r + 1) * kappa],
+                                        Some(&mut d1[r * kappa..(r + 1) * kappa]),
+                                    );
+                                } else {
+                                    ifma.ifma_accum_subtile(
+                                        a_plane,
+                                        x_buf.as_slice(),
+                                        &x_nz,
+                                        sub_cnt,
+                                        kappa,
+                                        plan,
+                                        &mut dst_chunk[r * kappa..(r + 1) * kappa],
+                                        None,
+                                    );
+                                }
+                            }
+                            sub_lo += sub_cnt;
                         }
                     }
-                    if nb == 2 {
-                        let (d0, d1) = dst_chunk.split_at_mut(col_stride);
-                        ifma.ifma_accum_subtile(
-                            a_plane,
-                            &x_buf,
-                            &x_nz,
-                            sub_cnt,
-                            kappa,
-                            plan,
-                            &mut d0[r * kappa..(r + 1) * kappa],
-                            Some(&mut d1[r * kappa..(r + 1) * kappa]),
-                        );
-                    } else {
-                        ifma.ifma_accum_subtile(
-                            a_plane,
-                            &x_buf,
-                            &x_nz,
-                            sub_cnt,
-                            kappa,
-                            plan,
-                            &mut dst_chunk[r * kappa..(r + 1) * kappa],
-                            None,
-                        );
-                    }
-                }
-                sub_lo += sub_cnt;
+                });
             }
         });
         tile_lo += cnt;

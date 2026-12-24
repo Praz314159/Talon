@@ -600,33 +600,56 @@ pub(crate) fn compute_stage_zs_one_hot(
         "compute_stage_zs_one_hot: active_m ({active_m}) > out_active_m ({out_active_m})"
     );
 
+    let fast_u8: Option<&[Vec<u8>]> = match &witness.indices {
+        OneHotIndices::U8(cols) if witness.k_len <= R128_D => Some(cols.as_slice()),
+        _ => None,
+    };
+
     let mut out = par_map_range(active_m, |j| {
         let start_idx = j * col_scalars;
         let end_idx = start_idx + col_scalars;
         let mut acc = [Q64ExtAcc::ZERO; R128_D];
         let cyc_start = start_idx >> log_k;
         let cyc_end = (end_idx - 1) >> log_k;
-        let mut cyc_abs = cyc_start;
-        while cyc_abs <= cyc_end {
-            let c = cyc_abs >> log_t;
-            if c >= witness.num_cols {
-                break;
-            }
-            let t = cyc_abs & t_mask;
-            if t >= witness.nz_rows {
-                cyc_abs = (c + 1) << log_t;
-                continue;
-            }
-            if let Some(hk) = witness.get_hot(c, t) {
-                let pos_abs = (cyc_abs << log_k) | hk;
-                if pos_abs >= start_idx && pos_abs < end_idx {
-                    let local = pos_abs - start_idx;
-                    let rho = local >> R128_LOG_D;
-                    let coeff = local & (R128_D - 1);
-                    acc[coeff].add_assign(eq_poly[rho]);
+        if let Some(u8_cols) = fast_u8
+            && (cyc_start >> log_t) == (cyc_end >> log_t)
+        {
+            let c = cyc_start >> log_t;
+            let t_start = cyc_start & t_mask;
+            if c < witness.num_cols && t_start < witness.nz_rows {
+                let t_end = ((cyc_end & t_mask) + 1).min(witness.nz_rows);
+                for (dt, &hk_u8) in u8_cols[c][t_start..t_end].iter().enumerate() {
+                    if hk_u8 != ONE_HOT_ABSENT_U8 {
+                        let local = (dt << log_k) | (hk_u8 as usize);
+                        let rho = local >> R128_LOG_D;
+                        let coeff = local & (R128_D - 1);
+                        acc[coeff].add_assign(eq_poly[rho]);
+                    }
                 }
             }
-            cyc_abs += 1;
+        } else {
+            let mut cyc_abs = cyc_start;
+            while cyc_abs <= cyc_end {
+                let c = cyc_abs >> log_t;
+                if c >= witness.num_cols {
+                    break;
+                }
+                let t = cyc_abs & t_mask;
+                if t >= witness.nz_rows {
+                    cyc_abs = (c + 1) << log_t;
+                    continue;
+                }
+                if let Some(hk) = witness.get_hot(c, t) {
+                    let pos_abs = (cyc_abs << log_k) | hk;
+                    if pos_abs >= start_idx && pos_abs < end_idx {
+                        let local = pos_abs - start_idx;
+                        let rho = local >> R128_LOG_D;
+                        let coeff = local & (R128_D - 1);
+                        acc[coeff].add_assign(eq_poly[rho]);
+                    }
+                }
+                cyc_abs += 1;
+            }
         }
         let mut res = [Q64Ext::ZERO; R128_D];
         for k in 0..R128_D {
@@ -678,61 +701,96 @@ pub(crate) fn fold_w_one_hot_to_rows(
 
     const TILE: usize = 64;
     let tile_rows = TILE.min(r_i);
+    let n_tiles = r_i.div_ceil(tile_rows);
+    let nt = num_threads().max(1);
+    let n_workers = (nt * 2).min(n_tiles).max(1);
+    let tiles_per_worker = n_tiles.div_ceil(n_workers);
+    let worker_rows = tiles_per_worker * tile_rows;
+    let fast_u8: Option<&[Vec<u8>]> = match &witness.indices {
+        OneHotIndices::U8(cols) if witness.k_len <= R128_D => Some(cols.as_slice()),
+        _ => None,
+    };
     let avx = Avx512Q64Token::try_new();
     let mut w_folded = vec![0i64; r_i * R128_D];
-    par_for_chunks_mut(&mut w_folded, tile_rows * R128_D, |ti, dst_tile| {
-        let rho_base = ti * tile_rows;
-        let tile_off = rho_base * R128_D;
-        let tile_scalars = tile_rows * R128_D;
+    par_for_chunks_mut(&mut w_folded, worker_rows * R128_D, |wi, dst_worker| {
+        // Allocate `ops_per_row` ONCE per coarse worker instead of once per 64-row tile!
         let mut ops_per_row: Vec<Vec<(u16, u8)>> = (0..tile_rows)
             .map(|_| Vec::with_capacity(active_m * (R128_D >> log_k).max(1) / 2))
             .collect();
 
-        for j in 0..active_m {
-            let block_start = j * col_scalars + tile_off;
-            let block_end = block_start + tile_scalars;
-            let cyc_start = block_start >> log_k;
-            let cyc_end = (block_end - 1) >> log_k;
-            let mut cyc_abs = cyc_start;
-            while cyc_abs <= cyc_end {
-                let c = cyc_abs >> log_t;
-                if c >= witness.num_cols {
-                    break;
-                }
-                let t = cyc_abs & t_mask;
-                if t >= witness.nz_rows {
-                    cyc_abs = (c + 1) << log_t;
-                    continue;
-                }
-                if let Some(hk) = witness.get_hot(c, t) {
-                    let pos_abs = (cyc_abs << log_k) | hk;
-                    if pos_abs >= block_start && pos_abs < block_end {
-                        let local = pos_abs - block_start;
-                        let local_rho = local >> R128_LOG_D;
-                        let pos = local & (R128_D - 1);
-                        ops_per_row[local_rho].push((j as u16, (R128_D - pos) as u8));
+        for (lti, dst_tile) in dst_worker.chunks_mut(tile_rows * R128_D).enumerate() {
+            let cur_rows = dst_tile.len() / R128_D;
+            let rho_base = wi * worker_rows + lti * tile_rows;
+            let tile_off = rho_base * R128_D;
+            let tile_scalars = cur_rows * R128_D;
+            for ops in &mut ops_per_row[..cur_rows] {
+                ops.clear();
+            }
+
+            for j in 0..active_m {
+                let block_start = j * col_scalars + tile_off;
+                let block_end = block_start + tile_scalars;
+                let cyc_start = block_start >> log_k;
+                let cyc_end = (block_end - 1) >> log_k;
+                if let Some(u8_cols) = fast_u8
+                    && (cyc_start >> log_t) == (cyc_end >> log_t)
+                {
+                    let c = cyc_start >> log_t;
+                    let t_start = cyc_start & t_mask;
+                    if c < witness.num_cols && t_start < witness.nz_rows {
+                        let t_end = ((cyc_end & t_mask) + 1).min(witness.nz_rows);
+                        for (dt, &hk_u8) in u8_cols[c][t_start..t_end].iter().enumerate() {
+                            if hk_u8 != ONE_HOT_ABSENT_U8 {
+                                let local = (dt << log_k) | (hk_u8 as usize);
+                                let local_rho = local >> R128_LOG_D;
+                                let pos = local & (R128_D - 1);
+                                ops_per_row[local_rho].push((j as u16, (R128_D - pos) as u8));
+                            }
+                        }
+                    }
+                } else {
+                    let mut cyc_abs = cyc_start;
+                    while cyc_abs <= cyc_end {
+                        let c = cyc_abs >> log_t;
+                        if c >= witness.num_cols {
+                            break;
+                        }
+                        let t = cyc_abs & t_mask;
+                        if t >= witness.nz_rows {
+                            cyc_abs = (c + 1) << log_t;
+                            continue;
+                        }
+                        if let Some(hk) = witness.get_hot(c, t) {
+                            let pos_abs = (cyc_abs << log_k) | hk;
+                            if pos_abs >= block_start && pos_abs < block_end {
+                                let local = pos_abs - block_start;
+                                let local_rho = local >> R128_LOG_D;
+                                let pos = local & (R128_D - 1);
+                                ops_per_row[local_rho].push((j as u16, (R128_D - pos) as u8));
+                            }
+                        }
+                        cyc_abs += 1;
                     }
                 }
-                cyc_abs += 1;
             }
-        }
 
-        for r in 0..tile_rows {
-            let ops = &ops_per_row[r];
-            if ops.is_empty() {
-                continue;
-            }
-            let row: &mut [i64; R128_D] = (&mut dst_tile[r * R128_D..(r + 1) * R128_D])
-                .try_into()
-                .unwrap();
-            if let Some(avx_tok) = avx {
-                avx_tok.fold_one_hot_i32(&cs_ext, ops, row);
-                continue;
-            }
-            for &(col_j, off) in ops {
-                let src = &cs_ext[col_j as usize][off as usize..off as usize + R128_D];
-                for i in 0..R128_D {
-                    row[i] += src[i] as i64;
+            for r in 0..cur_rows {
+                let ops = &ops_per_row[r];
+                if ops.is_empty() {
+                    continue;
+                }
+                let row: &mut [i64; R128_D] = (&mut dst_tile[r * R128_D..(r + 1) * R128_D])
+                    .try_into()
+                    .unwrap();
+                if let Some(avx_tok) = avx {
+                    avx_tok.fold_one_hot_i32(&cs_ext, ops, row);
+                    continue;
+                }
+                for &(col_j, off) in ops {
+                    let src = &cs_ext[col_j as usize][off as usize..off as usize + R128_D];
+                    for i in 0..R128_D {
+                        row[i] += src[i] as i64;
+                    }
                 }
             }
         }
