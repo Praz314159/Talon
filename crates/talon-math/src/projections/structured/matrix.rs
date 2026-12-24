@@ -20,8 +20,14 @@ pub struct KaneNelsonMatrix {
 
 impl KaneNelsonMatrix {
     pub fn from_seed(seed: &[u8; 32], stream_id: u64, n_in: usize, n_out: usize, s: usize) -> Self {
-        assert!(s >= 1 && n_out >= s && n_out.is_multiple_of(s), "n_out must be divisible by s");
-        assert!(n_out <= 65536, "KaneNelsonMatrix: n_out ({n_out}) exceeds u16 row_idx limit 65536");
+        assert!(
+            s >= 1 && n_out >= s && n_out.is_multiple_of(s),
+            "n_out must be divisible by s"
+        );
+        assert!(
+            n_out <= 65536,
+            "KaneNelsonMatrix: n_out ({n_out}) exceeds u16 row_idx limit 65536"
+        );
         let block_size = n_out / s;
         let mut xof = Shake256::from_seed_domain(seed, stream_id);
         let total = n_in * s;
@@ -55,7 +61,11 @@ impl KaneNelsonMatrix {
                             break (r % b_u64) as usize;
                         }
                     };
-                    let sgn = if (xof.squeeze_u64() & 1) == 0 { 1i8 } else { -1i8 };
+                    let sgn = if (xof.squeeze_u64() & 1) == 0 {
+                        1i8
+                    } else {
+                        -1i8
+                    };
                     row_idx[idx] = (base_row + off) as u16;
                     signs[idx] = sgn;
                     idx += 1;
@@ -63,7 +73,14 @@ impl KaneNelsonMatrix {
                 }
             }
         }
-        Self { n_in, n_out, s, block_size, row_idx, signs }
+        Self {
+            n_in,
+            n_out,
+            s,
+            block_size,
+            row_idx,
+            signs,
+        }
     }
 
     /// Forward sparse mat-vec over i64: `out = Psi * inp` (`inp.len() == n_in`, `out.len() == n_out`).
@@ -309,7 +326,13 @@ impl KaneNelsonMatrix {
 
     /// Adjoint (transpose) sparse mat-vec over `ExtElem`: `out = Psi^T * y` (`y.len() == n_out`, `out.len() == n_in`).
     #[inline]
-    pub fn apply_transpose_ext(&self, y: &[ExtElem], y_neg: &[ExtElem], fp: ExtFieldParams, out: &mut [ExtElem]) {
+    pub fn apply_transpose_ext(
+        &self,
+        y: &[ExtElem],
+        y_neg: &[ExtElem],
+        fp: ExtFieldParams,
+        out: &mut [ExtElem],
+    ) {
         debug_assert_eq!(y.len(), self.n_out);
         debug_assert_eq!(out.len(), self.n_in);
         let s = self.s;
@@ -317,10 +340,26 @@ impl KaneNelsonMatrix {
             // Fast path for Stage 0..L-2 (`s_step = 4`): 3 SIMD ExtElem::adds instead of ExtAcc + 10 Barretts!
             for col in 0..self.n_in {
                 let base = col * 4;
-                let v0 = if self.signs[base] > 0 { y[self.row_idx[base] as usize] } else { y_neg[self.row_idx[base] as usize] };
-                let v1 = if self.signs[base + 1] > 0 { y[self.row_idx[base + 1] as usize] } else { y_neg[self.row_idx[base + 1] as usize] };
-                let v2 = if self.signs[base + 2] > 0 { y[self.row_idx[base + 2] as usize] } else { y_neg[self.row_idx[base + 2] as usize] };
-                let v3 = if self.signs[base + 3] > 0 { y[self.row_idx[base + 3] as usize] } else { y_neg[self.row_idx[base + 3] as usize] };
+                let v0 = if self.signs[base] > 0 {
+                    y[self.row_idx[base] as usize]
+                } else {
+                    y_neg[self.row_idx[base] as usize]
+                };
+                let v1 = if self.signs[base + 1] > 0 {
+                    y[self.row_idx[base + 1] as usize]
+                } else {
+                    y_neg[self.row_idx[base + 1] as usize]
+                };
+                let v2 = if self.signs[base + 2] > 0 {
+                    y[self.row_idx[base + 2] as usize]
+                } else {
+                    y_neg[self.row_idx[base + 2] as usize]
+                };
+                let v3 = if self.signs[base + 3] > 0 {
+                    y[self.row_idx[base + 3] as usize]
+                } else {
+                    y_neg[self.row_idx[base + 3] as usize]
+                };
                 out[col] = v0.add(v1, fp).add(v2.add(v3, fp), fp);
             }
             return;
@@ -340,4 +379,3 @@ impl KaneNelsonMatrix {
         }
     }
 }
-

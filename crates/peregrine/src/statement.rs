@@ -6,8 +6,8 @@ use talon_math::config::{num_threads, par_map_range, par_scope};
 use talon_math::field::q64::{Q64Ext, Q64ExtAcc};
 use talon_math::transcript::Transcript;
 
-use crate::piop::{absorb_u64s, UnifiedSumcheckProofQ64};
-use crate::{StreamingTargets, FALCON_N, FALCON_Q};
+use crate::piop::{UnifiedSumcheckProofQ64, absorb_u64s};
+use crate::{FALCON_N, FALCON_Q, StreamingTargets};
 
 /// Parallel AVX-512IFMA (Zen 5) / portable `u128` streaming contraction
 /// `sum_i eq_sig[i] * <u, rows[i]>` for centered `i16` Falcon rows (`[-6144, 6144]`).
@@ -148,17 +148,14 @@ pub(crate) fn absorb_streaming_statement_i16(
         let base = gid * 8;
         let cnt = (n_leaves - base).min(8);
         let full_uniform = cnt == 8 && (base + 8) * LEAF_SIGS <= pks.len();
-        if full_uniform
-            && let Some(avx) = avx_q64
-        {
-            let cap = 4
-                + LEAF_SIGS
-                    * FALCON_N
-                    * if matches!(targets, StreamingTargets::PerRecord(_)) {
-                        4
-                    } else {
-                        2
-                    };
+        if full_uniform && let Some(avx) = avx_q64 {
+            let cap = 4 + LEAF_SIGS
+                * FALCON_N
+                * if matches!(targets, StreamingTargets::PerRecord(_)) {
+                    4
+                } else {
+                    2
+                };
             let mut bufs: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::with_capacity(cap));
             for k in 0..8 {
                 fill_leaf(base + k, &mut bufs[k]);
@@ -268,7 +265,6 @@ pub(crate) fn absorb_quad_finals(tr: &mut Transcript, sc: &UnifiedSumcheckProofQ
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_unified_final_rhs(
     en_at_r: Q64Ext,
     es_at_r: Q64Ext,
@@ -291,4 +287,3 @@ pub(crate) fn compute_unified_final_rhs(
     let ring_term = gamma_ring.mul(es_at_r).mul(ring_inner);
     norm_term.add(ring_term).add(gamma_bin1.mul(bin1_inner))
 }
-

@@ -5,7 +5,7 @@
 //! [`KestrelParams`], and trailing/non-zero padding bits are rejected strictly.
 
 use talon_math::error::WireError;
-use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64, Q64_P, R128_D};
+use talon_math::field::q64::{Q64_P, Q64Ext, R128_D, SumcheckProofDeg2Q64};
 use talon_math::projections::bin1::BIN1_OUT;
 use talon_math::projections::kane_nelson::KN_OUT;
 use talon_math::wire::{ByteReader, ByteWriter};
@@ -132,10 +132,12 @@ fn write_stage_yw_and_aux(w: &mut ByteWriter, st: &KestrelStageProof) {
     }
 }
 
+type StageYwAndAux = (u16, Vec<i64>, Vec<(u16, Vec<i64>)>);
+
 fn read_stage_yw_and_aux(
     r: &mut ByteReader<'_>,
     spec: &StageWireSpec,
-) -> Result<(u16, Vec<i64>, Vec<(u16, Vec<i64>)>), VerifyError> {
+) -> Result<StageYwAndAux, VerifyError> {
     let (y_w_nonce, y_w) = if spec.has_y_w {
         let lo = r.read_u8()?;
         let hi = r.read_u8()?;
@@ -568,10 +570,7 @@ impl KestrelProof {
             .map(|(idx, st_p)| StageWireSpec {
                 kappa_z: st_p.layout.kappa_z,
                 aux_u_z_kappas: Vec::new(),
-                next_kappa: params
-                    .stages
-                    .get(idx + 1)
-                    .map_or(kappa, |s| s.layout.kappa),
+                next_kappa: params.stages.get(idx + 1).map_or(kappa, |s| s.layout.kappa),
                 has_y_w: st_p.layout.ell_w > 1,
                 aux_y_w_count: 0,
                 out_rounds: (st_p.layout.out_polys * R128_D).trailing_zeros() as usize,
@@ -621,7 +620,9 @@ impl KestrelProof {
         let st0_lay = &main_params
             .stages
             .first()
-            .ok_or(VerifyError::InvalidDimension("fused proof requires Stage 0"))?
+            .ok_or(VerifyError::InvalidDimension(
+                "fused proof requires Stage 0",
+            ))?
             .layout;
         let orig_out = st0_lay.out_polys;
 
@@ -681,10 +682,7 @@ impl KestrelProof {
                     specs.push(StageWireSpec {
                         kappa_z: st_p.layout.kappa_z,
                         aux_u_z_kappas: Vec::new(),
-                        next_kappa: next
-                            .stages
-                            .get(idx + 1)
-                            .map_or(kappa, |s| s.layout.kappa),
+                        next_kappa: next.stages.get(idx + 1).map_or(kappa, |s| s.layout.kappa),
                         has_y_w: st_p.layout.ell_w > 1,
                         aux_y_w_count: 0,
                         out_rounds: (st_p.layout.out_polys * R128_D).trailing_zeros() as usize,
@@ -702,7 +700,8 @@ impl KestrelProof {
         if ver != WIRE_VERSION {
             return Err(WireError::InvalidTag(ver).into());
         }
-        let proof = Self::read_body_with_specs(&mut r, tail_params, &stage_specs, false, main_params.mu)?;
+        let proof =
+            Self::read_body_with_specs(&mut r, tail_params, &stage_specs, false, main_params.mu)?;
         r.finish()?;
         Ok(proof)
     }
@@ -711,7 +710,7 @@ impl KestrelProof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{commit, open, verify, KestrelProfile};
+    use crate::{KestrelProfile, commit, open, verify};
     use talon_math::config::ProverConfig;
     use talon_math::field::q64::build_eq_table_q64_lsb;
     use talon_math::transcript::FastPrng;
@@ -814,15 +813,17 @@ mod tests {
             );
             assert!(b_c36.len() < b_q64.len());
 
-            assert!(verify(
-                &p_c36,
-                &st_c36.commitment,
-                &r,
-                claim.add(Q64Ext::ONE),
-                &dec_c36,
-                &cfg
-            )
-            .is_err());
+            assert!(
+                verify(
+                    &p_c36,
+                    &st_c36.commitment,
+                    &r,
+                    claim.add(Q64Ext::ONE),
+                    &dec_c36,
+                    &cfg
+                )
+                .is_err()
+            );
             assert!(KestrelProof::from_bytes(&b_c36[..b_c36.len() - 1], &p_c36).is_err());
 
             if mu >= 20 {
@@ -847,24 +848,21 @@ mod tests {
                     pq32
                 );
                 assert!(b_c32.len() < b_c36.len());
-                assert!(verify(
-                    &p_c32,
-                    &st_c32.commitment,
-                    &r,
-                    claim.add(Q64Ext::ONE),
-                    &dec_c32,
-                    &cfg
-                )
-                .is_err());
+                assert!(
+                    verify(
+                        &p_c32,
+                        &st_c32.commitment,
+                        &r,
+                        claim.add(Q64Ext::ONE),
+                        &dec_c32,
+                        &cfg
+                    )
+                    .is_err()
+                );
                 assert!(KestrelProof::from_bytes(&b_c32[..b_c32.len() - 1], &p_c32).is_err());
 
-                let p_ul = KestrelParams::setup_tucked(
-                    &seed,
-                    m_len,
-                    KestrelProfile::Profile160,
-                    2,
-                    None,
-                );
+                let p_ul =
+                    KestrelParams::setup_tucked(&seed, m_len, KestrelProfile::Profile160, 2, None);
                 let st_ul = commit(&p_ul, &w, &cfg);
                 assert_eq!(st_q64.commitment, st_ul.commitment);
                 let pr_ul = open(&p_ul, &st_ul, &w, &r, claim, &cfg);
@@ -879,15 +877,17 @@ mod tests {
                     pq_u
                 );
                 assert!(b_ul.len() < b_c32.len());
-                assert!(verify(
-                    &p_ul,
-                    &st_ul.commitment,
-                    &r,
-                    claim.add(Q64Ext::ONE),
-                    &dec_ul,
-                    &cfg
-                )
-                .is_err());
+                assert!(
+                    verify(
+                        &p_ul,
+                        &st_ul.commitment,
+                        &r,
+                        claim.add(Q64Ext::ONE),
+                        &dec_ul,
+                        &cfg
+                    )
+                    .is_err()
+                );
                 assert!(KestrelProof::from_bytes(&b_ul[..b_ul.len() - 1], &p_ul).is_err());
             }
         }

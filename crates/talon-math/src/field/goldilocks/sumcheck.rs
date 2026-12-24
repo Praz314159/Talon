@@ -104,4 +104,3 @@ pub fn verify_unified_rounds_gl2(
     }
     Ok((ch, cur))
 }
-

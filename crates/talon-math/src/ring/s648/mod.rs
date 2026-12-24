@@ -50,16 +50,15 @@ pub const S648_PINV: [i16; S648_NUM_PRIMES] = [-29623, -15383, 17681];
 /// Weight of signed $R^{(3)}$ challenges ($\binom{162}{40} > 2^{130.9}$, injective mod 2!).
 pub const S648_CHALLENGE_WEIGHT: usize = 40;
 
-
 #[cfg(test)]
 #[allow(unused_unsafe)]
 mod tests {
     use super::*;
+    use crate::field::f2_162::{F2_162, R162_D};
+    use crate::transcript::FastPrng;
+    use crate::transcript::Transcript;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-    use crate::field::f2_162::{F2_162, R162_D};
-    use crate::transcript::Transcript;
-    use crate::transcript::FastPrng;
 
     #[test]
     fn test_s648_ntt_roundtrip_and_mul_all_primes() {
@@ -85,7 +84,11 @@ mod tests {
             let fa = ntt.forward_i16(&a);
             let ra = ntt.inverse_i16(&fa);
             for i in 0..S648_D {
-                assert_eq!((ra[i] as i64 - a[i] as i64).rem_euclid(p), 0, "roundtrip p={p} i={i}");
+                assert_eq!(
+                    (ra[i] as i64 - a[i] as i64).rem_euclid(p),
+                    0,
+                    "roundtrip p={p} i={i}"
+                );
             }
             // Product vs schoolbook mod (Y^648 - Y^324 + 1)
             let fb = ntt.forward_i16(&b);
@@ -122,13 +125,14 @@ mod tests {
     fn test_s648_binary_lut_and_4lane_interleaving() {
         let rns = S648RnsNtt::new();
         let mut prng = FastPrng::from_seed(&[7u8; 32], 2);
-        let mut rand_f2 = || {
-            F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64())
-        };
+        let mut rand_f2 = || F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64());
         let elems = [rand_f2(), rand_f2(), rand_f2(), rand_f2()];
         let bytes = pack_4_f2_162_to_s648_bytes(&elems);
         let unpacked = unpack_s648_bytes_to_4_f2_162(&bytes);
-        assert_eq!(unpacked, elems, "unpack_s648_bytes_to_4_f2_162 roundtrip mismatch");
+        assert_eq!(
+            unpacked, elems,
+            "unpack_s648_bytes_to_4_f2_162 roundtrip mismatch"
+        );
 
         // Build explicit binary coefficient vector in S
         let mut w_s = [0i16; S648_D];
@@ -172,7 +176,10 @@ mod tests {
         let lanes_in = unpack_s648_to_4_r162_i64(&w_s64);
         for u in 0..4 {
             let lane_ref = ch.mul_r162_i64(&lanes_in[u]);
-            assert_eq!(lanes_got[u], lane_ref, "4-lane interleaving mismatch on lane {u}");
+            assert_eq!(
+                lanes_got[u], lane_ref,
+                "4-lane interleaving mismatch on lane {u}"
+            );
             // And check reduction mod 2 matches F_{2^162} multiplication!
             let mut got_f2 = [0u64; 3];
             for c in 0..R162_D {
@@ -181,7 +188,11 @@ mod tests {
                 }
             }
             let expected_f2 = elems[u].mul(ch.to_f2_162());
-            assert_eq!(F2_162 { w: got_f2 }, expected_f2, "mod-2 F2_162 mismatch on lane {u}");
+            assert_eq!(
+                F2_162 { w: got_f2 },
+                expected_f2,
+                "mod-2 F2_162 mismatch on lane {u}"
+            );
         }
     }
 
@@ -192,21 +203,18 @@ mod tests {
             return;
         }
         #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-        unsafe fn run_4way(
-            ntt: &S648PrimeNtt,
-            b: &[[u8; S648_N81]; 4],
-        ) -> [[I16x8; S648_N81]; 4] {
+        unsafe fn run_4way(ntt: &S648PrimeNtt, b: &[[u8; S648_N81]; 4]) -> [[I16x8; S648_N81]; 4] {
             unsafe {
-            let mut buf = [_mm512_setzero_si512(); S648_N81];
-            ntt.forward_bin_bytes_4way_avx512(&b[0], &b[1], &b[2], &b[3], &mut buf);
-            let mut out = [[I16x8::default(); S648_N81]; 4];
-            for i in 0..S648_N81 {
-                let u = S648PrimeNtt::unpack4_i16x8_avx512(buf[i]);
-                for k in 0..4 {
-                    out[k][i] = u[k];
+                let mut buf = [_mm512_setzero_si512(); S648_N81];
+                ntt.forward_bin_bytes_4way_avx512(&b[0], &b[1], &b[2], &b[3], &mut buf);
+                let mut out = [[I16x8::default(); S648_N81]; 4];
+                for i in 0..S648_N81 {
+                    let u = S648PrimeNtt::unpack4_i16x8_avx512(buf[i]);
+                    for k in 0..4 {
+                        out[k][i] = u[k];
+                    }
                 }
-            }
-            out
+                out
             }
         }
         #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
@@ -216,38 +224,36 @@ mod tests {
             w_bytes: &[[[u8; S648_N81]; 4]; 8],
         ) -> ([[I16x8; S648_N81]; 4], [[I16x8; S648_N81]; 4]) {
             unsafe {
-            let mut w_rows = [[_mm512_setzero_si512(); S648_N81]; 8];
-            for r in 0..8 {
-                ntt.forward_bin_bytes_4way_avx512(
-                    &w_bytes[r][0],
-                    &w_bytes[r][1],
-                    &w_bytes[r][2],
-                    &w_bytes[r][3],
-                    &mut w_rows[r],
-                );
-            }
-            let mut dst0 = [_mm512_setzero_si512(); S648_N81];
-            let mut dst1 = [_mm512_setzero_si512(); S648_N81];
-            ntt.ajtai_mac_8rows_4cols_avx512(a_slice, 0, &w_rows, &mut dst0, &mut dst1);
-            let mut o0 = [[I16x8::default(); S648_N81]; 4];
-            let mut o1 = [[I16x8::default(); S648_N81]; 4];
-            for i in 0..S648_N81 {
-                let u0 = S648PrimeNtt::unpack4_i16x8_avx512(dst0[i]);
-                let u1 = S648PrimeNtt::unpack4_i16x8_avx512(dst1[i]);
-                for k in 0..4 {
-                    o0[k][i] = u0[k];
-                    o1[k][i] = u1[k];
+                let mut w_rows = [[_mm512_setzero_si512(); S648_N81]; 8];
+                for r in 0..8 {
+                    ntt.forward_bin_bytes_4way_avx512(
+                        &w_bytes[r][0],
+                        &w_bytes[r][1],
+                        &w_bytes[r][2],
+                        &w_bytes[r][3],
+                        &mut w_rows[r],
+                    );
                 }
-            }
-            (o0, o1)
+                let mut dst0 = [_mm512_setzero_si512(); S648_N81];
+                let mut dst1 = [_mm512_setzero_si512(); S648_N81];
+                ntt.ajtai_mac_8rows_4cols_avx512(a_slice, 0, &w_rows, &mut dst0, &mut dst1);
+                let mut o0 = [[I16x8::default(); S648_N81]; 4];
+                let mut o1 = [[I16x8::default(); S648_N81]; 4];
+                for i in 0..S648_N81 {
+                    let u0 = S648PrimeNtt::unpack4_i16x8_avx512(dst0[i]);
+                    let u1 = S648PrimeNtt::unpack4_i16x8_avx512(dst1[i]);
+                    for k in 0..4 {
+                        o0[k][i] = u0[k];
+                        o1[k][i] = u1[k];
+                    }
+                }
+                (o0, o1)
             }
         }
 
         let rns = S648RnsNtt::new();
         let mut prng = FastPrng::from_seed(&[99u8; 32], 7);
-        let mut rand_f2 = || {
-            F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64())
-        };
+        let mut rand_f2 = || F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64());
         let mut w_bytes = [[[[0u8; S648_N81]; 4]; 8]; 1][0];
         for r in 0..8 {
             for k in 0..4 {
@@ -299,8 +305,12 @@ mod tests {
                     }
                 }
                 for i in 0..S648_N81 {
-                    let ref0 = acc0[i].mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec).to_array();
-                    let ref1 = acc1[i].mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec).to_array();
+                    let ref0 = acc0[i]
+                        .mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec)
+                        .to_array();
+                    let ref1 = acc1[i]
+                        .mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec)
+                        .to_array();
                     let g0 = avx0[k][i].to_array();
                     let g1 = avx1[k][i].to_array();
                     for lane in 0..8 {
@@ -348,9 +358,8 @@ mod tests {
 
                 // 2. Test pack_4_f2_162_to_s648_bytes_avx512 & unpack_s648_bytes_to_4_f2_162_avx512
                 let mut prng = FastPrng::from_seed(&[123u8; 32], 55);
-                let mut rand_f2 = || {
-                    F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64())
-                };
+                let mut rand_f2 =
+                    || F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64());
                 for _ in 0..128 {
                     let q = [rand_f2(), rand_f2(), rand_f2(), rand_f2()];
                     let ref_b = pack_4_f2_162_to_s648_bytes(&q);
@@ -456,9 +465,15 @@ mod tests {
                             }
                         }
                         for i in 0..S648_N81 {
-                            let ref0 = acc0[i].mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec).to_array();
-                            let ref1 = acc1[i].mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec).to_array();
-                            let refr1 = acc_r1[i].mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec).to_array();
+                            let ref0 = acc0[i]
+                                .mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec)
+                                .to_array();
+                            let ref1 = acc1[i]
+                                .mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec)
+                                .to_array();
+                            let refr1 = acc_r1[i]
+                                .mont_reduce_to_i16(ntt.p_vec, ntt.pinv_vec)
+                                .to_array();
                             let g0 = S648PrimeNtt::unpack4_i16x8_avx512(dst0[i])[k].to_array();
                             let g1 = S648PrimeNtt::unpack4_i16x8_avx512(dst1[i])[k].to_array();
                             let gr1 = S648PrimeNtt::unpack4_i16x8_avx512(dst_r1[i])[k].to_array();
@@ -466,7 +481,10 @@ mod tests {
                             for lane in 0..8 {
                                 assert_eq!((g0[lane] as i64 - ref0[lane] as i64).rem_euclid(p), 0);
                                 assert_eq!((g1[lane] as i64 - ref1[lane] as i64).rem_euclid(p), 0);
-                                assert_eq!((gr1[lane] as i64 - refr1[lane] as i64).rem_euclid(p), 0);
+                                assert_eq!(
+                                    (gr1[lane] as i64 - refr1[lane] as i64).rem_euclid(p),
+                                    0
+                                );
                                 assert_eq!((gf[lane] as i64 - refr1[lane] as i64).rem_euclid(p), 0);
                             }
                         }

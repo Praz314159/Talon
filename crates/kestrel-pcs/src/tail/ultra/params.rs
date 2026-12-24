@@ -1,13 +1,13 @@
 //! `UltraTailParams`, `UltraStageParams`, and strict Module-SIS Core-SVP sizing.
 
 use super::tree::*;
-use super::{ULTRA_BASE_CHOICES, ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+use super::{ULTRA_BASE_CHOICES, ULTRA_LIFT_HI_LEN, ULTRA_LIFTS};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use talon_math::projections::bin1::{BIN1_EXTRACTION_FACTOR, BIN1_OUT};
 use talon_math::ring::r64_q32::{PartialNtt64Q32, Q32_BITS, Q32_P};
-use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND_F64, R64_D};
+use talon_math::ring::r64_q36::{CHALLENGE64_OP_BOUND_F64, Challenge64, R64_D};
 
 use crate::params::KestrelProfile;
 use crate::tail::core_svp_bits_generic;
@@ -28,9 +28,8 @@ fn log2_delta_threshold(min_cl: f64, min_pq: f64) -> f64 {
     }
     let bp = (b_req - 1) as f64;
     let two_pi_e = 2.0 * std::f64::consts::PI * std::f64::consts::E;
-    (((std::f64::consts::PI * bp).powf(1.0 / bp) * bp / two_pi_e)
-        .powf(1.0 / (2.0 * (bp - 1.0))))
-    .log2()
+    (((std::f64::consts::PI * bp).powf(1.0 / bp) * bp / two_pi_e).powf(1.0 / (2.0 * (bp - 1.0))))
+        .log2()
 }
 
 /// Bit-exact O(1) lookup of minimal `k in 3..=64` meeting the precomputed `log2_delta_prev` threshold.
@@ -146,6 +145,7 @@ impl PlanStage {
 }
 
 type CachedUltraPlan = (Vec<PlanStage>, usize, usize, usize, u128);
+type UltraPlanCache = Mutex<HashMap<(usize, usize, u64), CachedUltraPlan>>;
 
 /// Pure seed-independent 3D Pareto-frontier DP schedule solver, memoized by
 /// `(in_polys_r64, profile.kappa(), init_rms.to_bits())`.
@@ -154,8 +154,7 @@ fn solve_ultra_plan(
     profile: KestrelProfile,
     init_rms: f64,
 ) -> CachedUltraPlan {
-    static PLAN_CACHE: OnceLock<Mutex<HashMap<(usize, usize, u64), CachedUltraPlan>>> =
-        OnceLock::new();
+    static PLAN_CACHE: OnceLock<UltraPlanCache> = OnceLock::new();
     let key = (in_polys_r64, profile.kappa(), init_rms.to_bits());
     let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(&key) {
@@ -378,7 +377,7 @@ impl UltraTailParams {
         profile: KestrelProfile,
         init_rms: f64,
     ) -> Self {
-        assert!(n_scalars >= 4096 && n_scalars % R64_D == 0);
+        assert!(n_scalars >= 4096 && n_scalars.is_multiple_of(R64_D));
         let ntt = Arc::new(PartialNtt64Q32::new());
         let in_polys_r64 = n_scalars / R64_D;
 
@@ -489,7 +488,8 @@ impl UltraTailParams {
         let mut min_pq = f64::INFINITY;
         let mut min_cl = f64::INFINITY;
         for st in &self.stages {
-            let ext_a = 8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * (st.beta_w as f64);
+            let ext_a =
+                8.0 * CHALLENGE64_OP_BOUND_F64 * BIN1_EXTRACTION_FACTOR * (st.beta_w as f64);
             let (pq_a, cl_a) = core_svp_bits_generic(st.k1 * R64_D, ext_a.log2(), Q32_BITS as f64);
             min_pq = min_pq.min(pq_a);
             min_cl = min_cl.min(cl_a);

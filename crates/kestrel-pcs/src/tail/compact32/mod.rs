@@ -16,7 +16,6 @@
 //!    stage's power-of-2 blocks evenly across the 4 rows so columns `200..256` are identically zero
 //!    in all 4 rows, serializing only `leaf_active_polys` ($\approx 200$) Golomb–Rice polynomials!
 
-
 pub mod params;
 pub mod protocol;
 mod stage;
@@ -28,9 +27,7 @@ pub use protocol::{
     precommit_compact32_tail, prove_compact32_tail, verify_compact32_tail,
     verify_precommit_compact32_tail,
 };
-pub use wire::{
-    Compact32PreCommit, Compact32TailProof, Compact32WireBreakdown,
-};
+pub use wire::{Compact32PreCommit, Compact32TailProof, Compact32WireBreakdown};
 
 /// Base-2^8 digits for 32-bit residues (`4 * 8 = 32` bits, digits in `[-128, 128]`).
 pub(crate) const C32_ELL_TH: usize = 4;
@@ -41,21 +38,21 @@ pub(crate) const C32_LOG_ELL_W: usize = 1;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::stage::*;
+    use super::*;
     use crate::params::KestrelProfile;
     use talon_math::config::num_threads;
-    use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext};
-    use talon_math::projections::bin1::{dot_eta_y_bin1_q32, Bin1Proj256, BIN1_OUT};
+    use talon_math::field::q64::Q64_P;
+    use talon_math::field::q64::{Q64Ext, build_eq_table_q64_lsb};
+    use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj256, dot_eta_y_bin1_q32};
     use talon_math::projections::kane_nelson::absorb_kn_y;
     use talon_math::ring::r64_q32::{
-        build_eq_table_q32_lsb, challenge_q32_ext4, challenge_q32_ext4_vec,
-        verify_deg2_q32, Q32Ext4,
+        Q32Ext4, build_eq_table_q32_lsb, challenge_q32_ext4, challenge_q32_ext4_vec,
+        verify_deg2_q32,
     };
     use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_LOG_D};
     use talon_math::transcript::{FastPrng, Transcript};
     use talon_math::wire::{ByteReader, ByteWriter};
-    use talon_math::field::q64::Q64_P;
 
     #[test]
     fn test_compact32_tail_full_e2e_wire_and_tamper() {
@@ -132,28 +129,68 @@ mod tests {
         // Tamper claim -> must reject
         let mut tr_bad = Transcript::new(b"test_c32_e2e");
         let bin1_bad = verify_precommit_compact32_tail(&params, &dec, &mut tr_bad).unwrap();
-        assert!(verify_compact32_tail(&params, &bin1_bad, &r_q64, claim_q64.add(Q64Ext::ONE), &dec, &mut tr_bad).is_err());
+        assert!(
+            verify_compact32_tail(
+                &params,
+                &bin1_bad,
+                &r_q64,
+                claim_q64.add(Q64Ext::ONE),
+                &dec,
+                &mut tr_bad
+            )
+            .is_err()
+        );
 
         // Tamper leaf -> must reject
         let mut bad_proof = dec.clone();
         bad_proof.leaf[0] ^= 1;
         let mut tr_bad2 = Transcript::new(b"test_c32_e2e");
         let bin1_bad2 = verify_precommit_compact32_tail(&params, &bad_proof, &mut tr_bad2).unwrap();
-        assert!(verify_compact32_tail(&params, &bin1_bad2, &r_q64, claim_q64, &bad_proof, &mut tr_bad2).is_err());
+        assert!(
+            verify_compact32_tail(
+                &params,
+                &bin1_bad2,
+                &r_q64,
+                claim_q64,
+                &bad_proof,
+                &mut tr_bad2
+            )
+            .is_err()
+        );
 
         // Tamper leaf_z_hash -> must reject
         let mut bad_zh = dec.clone();
         bad_zh.leaf_z_hash[0] ^= 1;
         let mut tr_bad3 = Transcript::new(b"test_c32_e2e");
         let bin1_bad3 = verify_precommit_compact32_tail(&params, &bad_zh, &mut tr_bad3).unwrap();
-        assert!(verify_compact32_tail(&params, &bin1_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3).is_err());
+        assert!(
+            verify_compact32_tail(
+                &params,
+                &bin1_bad3,
+                &r_q64,
+                claim_q64,
+                &bad_zh,
+                &mut tr_bad3
+            )
+            .is_err()
+        );
 
         // Tamper leaf_chunk_zs[0] -> must reject
         let mut bad_lz = dec.clone();
         bad_lz.leaf_chunk_zs[0][0] = bad_lz.leaf_chunk_zs[0][0].add(Q32Ext4::ONE);
         let mut tr_bad4 = Transcript::new(b"test_c32_e2e");
         let bin1_bad4 = verify_precommit_compact32_tail(&params, &bad_lz, &mut tr_bad4).unwrap();
-        assert!(verify_compact32_tail(&params, &bin1_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4).is_err());
+        assert!(
+            verify_compact32_tail(
+                &params,
+                &bin1_bad4,
+                &r_q64,
+                claim_q64,
+                &bad_lz,
+                &mut tr_bad4
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -188,14 +225,22 @@ mod tests {
         let t_op = Instant::now();
         let proof = prove_compact32_tail(&params, pre, &bin1_0, &w0, &r_q64, &mut tr_p);
         let op_ms = t_op.elapsed().as_secs_f64() * 1e3;
-        eprintln!("=== Compact32 Tail Profile (threads={}, n_scalars={}, open={:.2}ms) ===", num_threads(), n_scalars, op_ms);
+        eprintln!(
+            "=== Compact32 Tail Profile (threads={}, n_scalars={}, open={:.2}ms) ===",
+            num_threads(),
+            n_scalars,
+            op_ms
+        );
 
         // Warmup + timed breakdown
         let mut tr = Transcript::new(b"prof_c32");
         let bin1_0_v = verify_precommit_compact32_tail(&params, &proof, &mut tr).unwrap();
         let t_tot = Instant::now();
         verify_compact32_tail(&params, &bin1_0_v, &r_q64, claim_q64, &proof, &mut tr).unwrap();
-        eprintln!("Warmup verify_compact32_tail: {:.2} ms", t_tot.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "Warmup verify_compact32_tail: {:.2} ms",
+            t_tot.elapsed().as_secs_f64() * 1e3
+        );
 
         let mut tr = Transcript::new(b"prof_c32");
         let bin1_0 = verify_precommit_compact32_tail(&params, &proof, &mut tr).unwrap();
@@ -225,7 +270,10 @@ mod tests {
         let t_b0 = Instant::now();
         let _v_b0 = bin1_0.eval_transpose_at_q32(&eta_0, &cur_r);
         let b0_ms = t_b0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("  Stage LIMB: limb_eval={:.2}ms, bin1_0_eval(n={})={:.2}ms", limb_ms, bin1_0.active_len, b0_ms);
+        eprintln!(
+            "  Stage LIMB: limb_eval={:.2}ms, bin1_0_eval(n={})={:.2}ms",
+            limb_ms, bin1_0.active_len, b0_ms
+        );
 
         let mut cur_u = proof.u_init.clone();
         for (idx, (st, st_proof)) in params.stages.iter().zip(proof.stages.iter()).enumerate() {
@@ -236,13 +284,18 @@ mod tests {
             } else {
                 st_proof.u_next.absorb_into(b"c32_u_next", &mut tr);
             }
-            let bin1_len = if idx + 1 < params.stages.len() { st.active_polys * R64_D } else { st.out_polys * R64_D };
+            let bin1_len = if idx + 1 < params.stages.len() {
+                st.active_polys * R64_D
+            } else {
+                st.out_polys * R64_D
+            };
             let seed_n = tr.challenge_seed(b"c32_bn");
             let bin1_next = Bin1Proj256::from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len);
             tr.absorb_bytes(b"c32_nn", &st_proof.y_nonce.to_le_bytes());
             absorb_kn_y(b"c32_yn", &st_proof.y_next, &mut tr);
             let seed_w = tr.challenge_seed(b"c32_bw");
-            let bin1_w = Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
+            let bin1_w =
+                Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
             tr.absorb_bytes(b"c32_nw", &st_proof.y_w_nonce.to_le_bytes());
             absorb_kn_y(b"c32_yw", &st_proof.y_w, &mut tr);
             let eta_next = challenge_q32_ext4_vec(&mut tr, b"c32_eta_n", BIN1_OUT);
@@ -257,7 +310,8 @@ mod tests {
             let g4 = g3.mul(gamma);
             let g5 = g4.mul(gamma);
             let g6 = g5.mul(gamma);
-            let rhs = cur_u.dot_q32_ext4(&alpha_b)
+            let rhs = cur_u
+                .dot_q32_ext4(&alpha_b)
                 .add(g3.mul(cur_claim))
                 .add(g4.mul(dot_eta_y_bin1_q32(&eta_next, &st_proof.y_next)))
                 .add(g5.mul(st_proof.u_z.dot_q32_ext4(&alpha_bz)))
@@ -276,17 +330,32 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(blk_idx, &(_, _, blk))| {
-                    (st.t_tree_offsets[blk_idx], blk.size, block_prefix_eq_q32(blk, r_next_poly))
+                    (
+                        st.t_tree_offsets[blk_idx],
+                        blk.size,
+                        block_prefix_eq_q32(blk, r_next_poly),
+                    )
                 })
                 .collect();
-            let _ = st.b_tree.eval_transpose_blocks_q32(&alpha_b, &eq_next_coef, r_next_poly, &b_blocks);
+            let _ = st.b_tree.eval_transpose_blocks_q32(
+                &alpha_b,
+                &eq_next_coef,
+                r_next_poly,
+                &b_blocks,
+            );
             let bt_ms = t_bt.elapsed().as_secs_f64() * 1e3;
 
             let t_at = Instant::now();
             let a_blocks: Vec<(usize, usize, Q32Ext4)> = st
                 .w_blocks
                 .iter()
-                .map(|wb| (wb.col_start, wb.col_len, block_prefix_eq_q32(wb.blk, r_next_poly)))
+                .map(|wb| {
+                    (
+                        wb.col_start,
+                        wb.col_len,
+                        block_prefix_eq_q32(wb.blk, r_next_poly),
+                    )
+                })
                 .collect();
             let _ = st.a_tree.eval_transpose_blocks_q32(
                 &alpha_a,
@@ -301,11 +370,18 @@ mod tests {
             let bn_ms = t_bn.elapsed().as_secs_f64() * 1e3;
 
             let t_br = Instant::now();
-            let _ = eval_c32_bridge_linear_at(st, &cs, &cur_r, &r_next, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &bin1_next, &eta_next, &bin1_w, &eta_w, gamma);
+            let _ = eval_c32_bridge_linear_at(
+                st, &cs, &cur_r, &r_next, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &bin1_next,
+                &eta_next, &bin1_w, &eta_w, gamma,
+            );
             let br_ms = t_br.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "  Stage R{idx}: total_bridge={br_ms:.2}ms | b_tree({} blks, k2={})={bt_ms:.2}ms, a_tree({} blks, k1={})={at_ms:.2}ms, bin1(n={})={bn_ms:.2}ms",
-                st.t_blocks.len(), st.k2, st.w_blocks.len(), st.k1, bin1_len
+                st.t_blocks.len(),
+                st.k2,
+                st.w_blocks.len(),
+                st.k1,
+                bin1_len
             );
             cur_u = st_proof.u_next.clone();
             cur_r = r_next;
@@ -317,8 +393,16 @@ mod tests {
         let lf_cm_ms = t_lf.elapsed().as_secs_f64() * 1e3;
         let t_lz = Instant::now();
         let log_sub = params.leaf_stride_polys.trailing_zeros() as usize;
-        let _ = compute_stage_zs_q32(&proof.leaf, params.leaf_stride_polys, 1, &cur_r[R64_LOG_D..R64_LOG_D + log_sub]);
+        let _ = compute_stage_zs_q32(
+            &proof.leaf,
+            params.leaf_stride_polys,
+            1,
+            &cur_r[R64_LOG_D..R64_LOG_D + log_sub],
+        );
         let lf_z_ms = t_lz.elapsed().as_secs_f64() * 1e3;
-        eprintln!("  Leaf: commit={lf_cm_ms:.2}ms, zs={lf_z_ms:.2}ms | total_measured={:.2}ms", t0.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "  Leaf: commit={lf_cm_ms:.2}ms, zs={lf_z_ms:.2}ms | total_measured={:.2}ms",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
     }
 }

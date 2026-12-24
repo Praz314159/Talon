@@ -1,11 +1,11 @@
 //! Single-level 256-row dense $\mathrm{Bin}_1$ projection (`Bin1Proj256`) and L1-tiled transpose evaluators.
 
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
-use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64ExtAcc};
-use crate::projections::bin1::{q_from_i128, BIN1_MAX_NONCE, BIN1_NORM_SQ_NUM, BIN1_OUT};
+use crate::field::q64::{Q64Ext, Q64ExtAcc, build_eq_table_q64_lsb};
+use crate::projections::bin1::{BIN1_MAX_NONCE, BIN1_NORM_SQ_NUM, BIN1_OUT, q_from_i128};
 use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
 use crate::ring::r64_q32::{
-    build_eq_table_q32_lsb, q32_from_i128, q32_from_i64, PartialNtt64Q32, Q32Ext4, Q32Ext8,
+    PartialNtt64Q32, Q32Ext4, Q32Ext8, build_eq_table_q32_lsb, q32_from_i64, q32_from_i128,
 };
 use crate::ring::r64_q36::{R64_D, R64_SLOTS};
 use crate::transcript::Transcript;
@@ -39,11 +39,7 @@ impl Bin1Proj256 {
     }
 
     /// Checked verifier constructor rejecting `nonce > BIN1_MAX_NONCE`.
-    pub fn try_from_seed_and_nonce(
-        seed: [u8; 32],
-        nonce: u16,
-        active_len: usize,
-    ) -> Option<Self> {
+    pub fn try_from_seed_and_nonce(seed: [u8; 32], nonce: u16, active_len: usize) -> Option<Self> {
         if nonce > BIN1_MAX_NONCE {
             return None;
         }
@@ -612,12 +608,7 @@ impl Bin1Proj256 {
         }
     }
 
-    pub fn add_scaled_transpose_into_q64(
-        &self,
-        dst: &mut [Q64Ext],
-        eta: &[Q64Ext],
-        gamma: Q64Ext,
-    ) {
+    pub fn add_scaled_transpose_into_q64(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
         let n = self.active_len.min(dst.len());
         let (k0, k1) = self.keys();
         let eta_t = Self::split_q64_eta_limbs(eta, gamma);
@@ -631,8 +622,7 @@ impl Bin1Proj256 {
                     let len = TILE.min(slice.len() - off);
                     Self::eval_block_dots_l1(k0, k1, base + off, len, &luts, &mut acc);
                     for j in 0..len {
-                        slice[off + j] =
-                            slice[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
+                        slice[off + j] = slice[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                     }
                     off += len;
                 }
@@ -640,9 +630,7 @@ impl Bin1Proj256 {
             if n >= 4096 && num_threads() > 1 {
                 let nt = num_threads();
                 let blk = n.div_ceil(nt).div_ceil(TILE) * TILE;
-                par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
-                    run_slice(cid * blk, slice)
-                });
+                par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| run_slice(cid * blk, slice));
             } else {
                 run_slice(0, &mut dst[..n]);
             }
@@ -905,9 +893,23 @@ impl Bin1Proj256 {
                     let start_sc = p * R64_D;
                     let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                     if use_nibble {
-                        Self::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                        Self::eval_block_dots_nibble_l1(
+                            k0,
+                            k1,
+                            start_sc,
+                            len_sc,
+                            &nib_luts,
+                            &mut dot_buf,
+                        );
                     } else {
-                        Self::eval_block_dots_l1(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                        Self::eval_block_dots_l1(
+                            k0,
+                            k1,
+                            start_sc,
+                            len_sc,
+                            &byte_luts,
+                            &mut dot_buf,
+                        );
                     }
                     for bp in 0..batch_p {
                         let off = bp * R64_D;
@@ -947,7 +949,14 @@ impl Bin1Proj256 {
                 let start_sc = p * R64_D;
                 let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                 if use_nibble {
-                    Self::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                    Self::eval_block_dots_nibble_l1(
+                        k0,
+                        k1,
+                        start_sc,
+                        len_sc,
+                        &nib_luts,
+                        &mut dot_buf,
+                    );
                 } else {
                     Self::eval_block_dots_l1(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
                 }
@@ -1017,4 +1026,3 @@ impl Bin1Proj256 {
         }
     }
 }
-

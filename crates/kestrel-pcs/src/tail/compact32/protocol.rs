@@ -1,18 +1,18 @@
 //! Top-level `TailMode::Compact32` precommit, prove, and verify protocol entry points.
 
+use super::C32_ELL_W;
 use super::params::*;
 use super::stage::*;
 use super::tree::hash_z_polys_q32;
 use super::wire::*;
-use super::C32_ELL_W;
 
 use talon_math::config::{par_for_chunks_mut, par_join};
 use talon_math::field::q64::Q64Ext;
-use talon_math::projections::bin1::{dot_eta_y_bin1_q32, Bin1Proj256, BIN1_NORM_SQ_NUM, BIN1_OUT};
+use talon_math::projections::bin1::{BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj256, dot_eta_y_bin1_q32};
 use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
-    build_eq_table_q32_lsb, challenge64_mac_q32, challenge64_mac_q32_ext4, challenge_q32_ext4,
-    challenge_q32_ext4_vec, prove_deg2_q32_small, q32_sub, verify_deg2_q32, Q32Ext4, Q32_P,
+    Q32_P, Q32Ext4, build_eq_table_q32_lsb, challenge_q32_ext4, challenge_q32_ext4_vec,
+    challenge64_mac_q32, challenge64_mac_q32_ext4, prove_deg2_q32_small, q32_sub, verify_deg2_q32,
 };
 use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_LOG_D};
 use talon_math::transcript::Transcript;
@@ -20,7 +20,7 @@ use talon_math::transcript::Transcript;
 use crate::error::VerifyError;
 use crate::gadget::linf_norm_i64;
 use crate::tail::ultra::tree::hash_q32_nodes;
-use crate::tail::{compute_limb_dots, verify_limb_recombination_q64, Q32SisNode};
+use crate::tail::{Q32SisNode, compute_limb_dots, verify_limb_recombination_q64};
 
 #[inline]
 fn check_bin1_y_norm(y: &[i64], beta: u128, err: &'static str) -> Result<(), VerifyError> {
@@ -129,7 +129,9 @@ pub fn verify_precommit_compact32_tail(
         tr.absorb_bytes(b"c32_u_init_hash", &h);
     }
     if proof.y_0.len() != BIN1_OUT {
-        return Err(VerifyError::CommitmentMismatch("compact32: y_0 length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: y_0 length mismatch",
+        ));
     }
     let seed0 = tr.challenge_seed(b"c32_b0");
     let bin1_0 = Bin1Proj256::try_from_seed_and_nonce(seed0, proof.y0_nonce, params.n_scalars)
@@ -138,7 +140,11 @@ pub fn verify_precommit_compact32_tail(
         ))?;
     tr.absorb_bytes(b"c32_n0", &proof.y0_nonce.to_le_bytes());
     absorb_kn_y(b"c32_y0", &proof.y_0, tr);
-    check_bin1_y_norm(&proof.y_0, params.beta_0, "compact32: y_0 Bin1 norm bound exceeded")?;
+    check_bin1_y_norm(
+        &proof.y_0,
+        params.beta_0,
+        "compact32: y_0 Bin1 norm bound exceeded",
+    )?;
     Ok(bin1_0)
 }
 
@@ -249,18 +255,8 @@ pub fn prove_compact32_tail(
         let gamma = challenge_q32_ext4(tr, b"c32_gam");
 
         let l_vec = build_c32_bridge_linear_vec(
-            st,
-            &cs,
-            &cur_r,
-            &alpha_b,
-            &alpha_bz,
-            &alpha_a,
-            &alpha_z,
-            &bin1_next,
-            &eta_next,
-            &bin1_w,
-            &eta_w,
-            gamma,
+            st, &cs, &cur_r, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &bin1_next, &eta_next,
+            &bin1_w, &eta_w, gamma,
         );
         let (bridge_sc, r_next) = prove_deg2_q32_small(&s_next, l_vec, tr, b"c32_sc");
 
@@ -335,24 +331,34 @@ pub fn verify_compact32_tail(
     tr: &mut Transcript,
 ) -> Result<(), VerifyError> {
     if proof.stages.len() != params.stages.len() {
-        return Err(VerifyError::CommitmentMismatch("compact32: stage count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: stage count mismatch",
+        ));
     }
     if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
         || proof.leaf_chunk_zs.len() != params.leaf_arity.saturating_sub(1)
     {
-        return Err(VerifyError::CommitmentMismatch("compact32: leaf chunk count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: leaf chunk count mismatch",
+        ));
     }
     if proof.leaf.len() != params.leaf_active_polys * R64_D {
-        return Err(VerifyError::CommitmentMismatch("compact32: leaf length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: leaf length mismatch",
+        ));
     }
 
     let total_limbs = 2 * params.limbs_per_coord;
     if proof.limb_dots.len() != total_limbs {
-        return Err(VerifyError::CommitmentMismatch("compact32: limb dot count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: limb dot count mismatch",
+        ));
     }
     for &s in &proof.limb_dots {
         if (s.unsigned_abs() as u128) > params.max_limb_dot {
-            return Err(VerifyError::NormBoundExceeded("compact32: limb dot exceeds no-wrap bound"));
+            return Err(VerifyError::NormBoundExceeded(
+                "compact32: limb dot exceeds no-wrap bound",
+            ));
         }
     }
     if !verify_limb_recombination_q64(
@@ -361,7 +367,9 @@ pub fn verify_compact32_tail(
         params.limb_bits,
         params.limbs_per_coord,
     ) {
-        return Err(VerifyError::CommitmentMismatch("compact32: limb recombination mod q64 failed"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: limb recombination mod q64 failed",
+        ));
     }
     absorb_kn_y(b"c32_limbs", &proof.limb_dots, tr);
     let rhos = challenge_q32_ext4_vec(tr, b"c32_rhos", total_limbs);
@@ -392,7 +400,9 @@ pub fn verify_compact32_tail(
     );
     let exp_b0 = v_limb.add(gamma_0.mul(v_bin0));
     if final_b0 != exp_b0 {
-        return Err(VerifyError::CommitmentMismatch("compact32: limb sumcheck final_b mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: limb sumcheck final_b mismatch",
+        ));
     }
 
     let mut cur_u = proof.u_init.clone();
@@ -407,7 +417,9 @@ pub fn verify_compact32_tail(
         }
         if is_last {
             if st_proof.u_next_hash.is_none() || st_proof.u_next.kappa() != 0 {
-                return Err(VerifyError::CommitmentMismatch("compact32: missing flat leaf hash"));
+                return Err(VerifyError::CommitmentMismatch(
+                    "compact32: missing flat leaf hash",
+                ));
             }
         } else {
             let next_kappa = params.stages[idx + 1].k2;
@@ -421,7 +433,9 @@ pub fn verify_compact32_tail(
             }
         }
         if st_proof.y_next.len() != BIN1_OUT || st_proof.y_w.len() != BIN1_OUT {
-            return Err(VerifyError::CommitmentMismatch("compact32: y length mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "compact32: y length mismatch",
+            ));
         }
         // CRIT-1: Absorb pre-challenge `u_z` strictly BEFORE sampling `fold_c`!
         st_proof.u_z.absorb_into(b"c32_uz", tr);
@@ -453,10 +467,11 @@ pub fn verify_compact32_tail(
         )?;
 
         let seed_w = tr.challenge_seed(b"c32_bw");
-        let bin1_w = Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
-            .ok_or(VerifyError::NormBoundExceeded(
-                "compact32: y_w nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+        let bin1_w =
+            Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
+                .ok_or(VerifyError::NormBoundExceeded(
+                    "compact32: y_w nonce exceeds BIN1_MAX_NONCE",
+                ))?;
         tr.absorb_bytes(b"c32_nw", &st_proof.y_w_nonce.to_le_bytes());
         absorb_kn_y(b"c32_yw", &st_proof.y_w, tr);
         check_bin1_y_norm(
@@ -490,22 +505,13 @@ pub fn verify_compact32_tail(
             verify_deg2_q32(rhs, mu_next, &st_proof.bridge_sc, tr, b"c32_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
         let exp_b = eval_c32_bridge_linear_at(
-            st,
-            &cs,
-            &cur_r,
-            &r_next,
-            &alpha_b,
-            &alpha_bz,
-            &alpha_a,
-            &alpha_z,
-            &bin1_next,
-            &eta_next,
-            &bin1_w,
-            &eta_w,
-            gamma,
+            st, &cs, &cur_r, &r_next, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &bin1_next,
+            &eta_next, &bin1_w, &eta_w, gamma,
         );
         if final_b != exp_b {
-            return Err(VerifyError::CommitmentMismatch("compact32: bridge sumcheck final_b mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "compact32: bridge sumcheck final_b mismatch",
+            ));
         }
 
         cur_u = st_proof.u_next.clone();
@@ -523,24 +529,36 @@ pub fn verify_compact32_tail(
             ));
         }
     }
-    check_z_polys_canonical(&proof.leaf_chunk_zs, "compact32: non-canonical leaf_chunk_zs")?;
-    let exp_hash =
-        leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("compact32: missing leaf hash"))?;
+    check_z_polys_canonical(
+        &proof.leaf_chunk_zs,
+        "compact32: non-canonical leaf_chunk_zs",
+    )?;
+    let exp_hash = leaf_root_hash.ok_or(VerifyError::CommitmentMismatch(
+        "compact32: missing leaf hash",
+    ))?;
     tr.absorb_bytes(b"c32_lz_hash", &proof.leaf_z_hash);
 
     let cs_leaf = Challenge64::sample_vec(tr, b"c32_lc", ar.saturating_sub(1));
     let leaf_linf = linf_norm_i64(&proof.leaf) as u128;
     if leaf_linf > params.leaf_beta {
-        return Err(VerifyError::NormBoundExceeded("compact32: leaf L_inf norm exceeded"));
+        return Err(VerifyError::NormBoundExceeded(
+            "compact32: leaf L_inf norm exceeded",
+        ));
     }
-    let leaf_max_sq = params
-        .leaf_beta
-        .checked_mul(params.leaf_beta)
-        .ok_or(VerifyError::NormBoundExceeded("compact32: leaf_beta^2 overflow"))?;
-    let leaf_norm_sq = checked_l2_norm_sq_i64(&proof.leaf)
-        .ok_or(VerifyError::NormBoundExceeded("compact32: leaf L2 norm overflow"))?;
+    let leaf_max_sq =
+        params
+            .leaf_beta
+            .checked_mul(params.leaf_beta)
+            .ok_or(VerifyError::NormBoundExceeded(
+                "compact32: leaf_beta^2 overflow",
+            ))?;
+    let leaf_norm_sq = checked_l2_norm_sq_i64(&proof.leaf).ok_or(
+        VerifyError::NormBoundExceeded("compact32: leaf L2 norm overflow"),
+    )?;
     if leaf_norm_sq > leaf_max_sq {
-        return Err(VerifyError::NormBoundExceeded("compact32: leaf L2 norm exceeded"));
+        return Err(VerifyError::NormBoundExceeded(
+            "compact32: leaf L2 norm exceeded",
+        ));
     }
 
     let log_sub = stride_polys.trailing_zeros() as usize;
@@ -572,7 +590,9 @@ pub fn verify_compact32_tail(
     full_nodes.push(u0);
     full_nodes.extend_from_slice(&proof.leaf_chunk_nodes);
     if hash_q32_nodes(b"c32_leaf_root", &full_nodes) != exp_hash {
-        return Err(VerifyError::CommitmentMismatch("compact32: leaf Ajtai opening / hash mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: leaf Ajtai opening / hash mismatch",
+        ));
     }
 
     // Reconstruct z_0 = z_folded - sum_{j=1}^{ar-1} c_j z_j, verify pre-challenge digest & scalar claim
@@ -588,7 +608,9 @@ pub fn verify_compact32_tail(
     full_zs.push(z0);
     full_zs.extend_from_slice(&proof.leaf_chunk_zs);
     if hash_z_polys_q32(b"c32_leaf_z", &full_zs) != proof.leaf_z_hash {
-        return Err(VerifyError::CommitmentMismatch("compact32: leaf Z_j hash / opening mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: leaf Z_j hash / opening mismatch",
+        ));
     }
 
     let eq_coef = build_eq_table_q32_lsb(&cur_r[..R64_LOG_D]);
@@ -602,7 +624,9 @@ pub fn verify_compact32_tail(
         z_claim = z_claim.add(eq_row[j].mul(z_at_coef));
     }
     if z_claim != cur_claim {
-        return Err(VerifyError::CommitmentMismatch("compact32: leaf Z_j evaluation mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact32: leaf Z_j evaluation mismatch",
+        ));
     }
 
     Ok(())

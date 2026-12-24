@@ -302,4 +302,3 @@ pub fn mul_poly_q36_ext4_by_coeff(
     }
     out
 }
-

@@ -19,8 +19,8 @@ pub use sumcheck::*;
 mod tests {
     use super::*;
     use crate::projections::structured::StructuredKaneNelson;
-    use crate::transcript::Transcript;
     use crate::transcript::FastPrng;
+    use crate::transcript::Transcript;
 
     #[test]
     fn test_goldilocks_solinas_and_gl2_arithmetic() {
@@ -146,6 +146,9 @@ mod tests {
         ch_msb.reverse();
         let basis = skn_eval_basis_gl2(&skn, &ch_msb);
         let ver_val = skn_dot_basis_gl2(&basis, &lam);
-        assert_eq!(w_cur[0], ver_val, "Gl2 DeferredSknState vs verifier contraction mismatch!");
+        assert_eq!(
+            w_cur[0], ver_val,
+            "Gl2 DeferredSknState vs verifier contraction mismatch!"
+        );
     }
 }

@@ -223,10 +223,18 @@ impl<'a> DeferredSknStateGl2<'a> {
         for i in 0..half {
             let av0 = self.a_tbl[i];
             let av1 = self.a_tbl[i + half];
-            self.a_tbl[i] = if av0 == av1 { av0 } else { av0.add(r.mul(av1.sub(av0))) };
+            self.a_tbl[i] = if av0 == av1 {
+                av0
+            } else {
+                av0.add(r.mul(av1.sub(av0)))
+            };
             let wv0 = self.w_tbl[i];
             let wv1 = self.w_tbl[i + half];
-            self.w_tbl[i] = if wv0 == wv1 { wv0 } else { wv0.add(r.mul(wv1.sub(wv0))) };
+            self.w_tbl[i] = if wv0 == wv1 {
+                wv0
+            } else {
+                wv0.add(r.mul(wv1.sub(wv0)))
+            };
         }
         self.a_tbl.truncate(half);
         self.w_tbl.truncate(half);
@@ -262,9 +270,7 @@ impl<'a> DeferredSknStateGl2<'a> {
 
                 let mut next_a = vec![Gl2::ZERO; row_len];
                 if raw_tbl.len() >= 65536 {
-                    let nt = crate::config::num_threads()
-                        .min(row_len / 256)
-                        .max(1);
+                    let nt = crate::config::num_threads().min(row_len / 256).max(1);
                     let ch = row_len.div_ceil(nt);
                     let eq_ref = &eq_outer;
                     crate::config::par_scope(|s| {
@@ -283,7 +289,8 @@ impl<'a> DeferredSknStateGl2<'a> {
                                     let c0 = col_start + off;
                                     for o in 0..m_outer {
                                         let eq_o = eq_ref[o];
-                                        let src_row = &raw_tbl[o * row_len + c0..o * row_len + c0 + tlen];
+                                        let src_row =
+                                            &raw_tbl[o * row_len + c0..o * row_len + c0 + tlen];
                                         for loc in 0..tlen {
                                             let val = src_row[loc];
                                             if val != 0 {
@@ -333,5 +340,3 @@ impl<'a> DeferredSknStateGl2<'a> {
         w0
     }
 }
-
-

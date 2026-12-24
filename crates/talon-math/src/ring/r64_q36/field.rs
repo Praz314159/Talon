@@ -238,7 +238,9 @@ impl Q36Ext4 {
 
     #[inline(always)]
     pub const fn from_i64(x: i64) -> Self {
-        Self { c: [q36_from_i64(x), 0, 0, 0] }
+        Self {
+            c: [q36_from_i64(x), 0, 0, 0],
+        }
     }
 
     #[inline(always)]
@@ -377,7 +379,9 @@ impl Q36Ext4 {
         if c0 >= Q36_P || c1 >= Q36_P || c2 >= Q36_P || c3 >= Q36_P {
             return Err(WireError::NonCanonicalFieldElement);
         }
-        Ok(Self { c: [c0, c1, c2, c3] })
+        Ok(Self {
+            c: [c0, c1, c2, c3],
+        })
     }
 }
 
@@ -513,4 +517,3 @@ mod low1_tests {
         }
     }
 }
-

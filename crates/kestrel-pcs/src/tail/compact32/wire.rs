@@ -5,7 +5,7 @@ use super::params::*;
 use talon_math::projections::bin1::BIN1_OUT;
 use talon_math::ring::r64_q32::{Q32Ext4, SumcheckProofDeg2Q32};
 use talon_math::ring::r64_q36::R64_D;
-use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
+use talon_math::wire::{ByteReader, ByteWriter, golomb_rice_i64_bytes};
 
 use crate::error::VerifyError;
 use crate::tail::Q32SisNode;
@@ -92,10 +92,8 @@ impl Compact32TailProof {
                 } else {
                     st.u_next.wire_bytes()
                 };
-            b.stage_kn_bytes += 2
-                + golomb_rice_i64_bytes(&st.y_next)
-                + 2
-                + golomb_rice_i64_bytes(&st.y_w);
+            b.stage_kn_bytes +=
+                2 + golomb_rice_i64_bytes(&st.y_next) + 2 + golomb_rice_i64_bytes(&st.y_w);
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
         }
         for u in &self.leaf_chunk_nodes {

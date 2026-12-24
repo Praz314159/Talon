@@ -38,7 +38,6 @@ pub const BIN1_2L_NORM_SQ_NUM: u128 = 136 * 136;
 /// at `t = 22.7`: `136 / 22.7 = 5.991 < 6` and `256 * 2^{-141.93} = 2^{-133.93} << 2^{-128}`).
 pub const BIN1_2L_EXTRACTION_FACTOR: u128 = 6;
 
-
 /// Dot product `<eta, y>` over $\F_{q_{32}^4}$.
 #[inline]
 pub fn dot_eta_y_bin1_q32(eta: &[Q32Ext4], y: &[i64]) -> Q32Ext4 {
@@ -59,10 +58,10 @@ pub fn dot_eta_y_bin1_q32(eta: &[Q32Ext4], y: &[i64]) -> Q32Ext4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext};
+    use crate::field::q64::{Q64Ext, build_eq_table_q64_lsb};
     use crate::projections::kane_nelson::l2_norm_sq_i64;
     use crate::ring::r64_q32::{
-        build_eq_table_q32_lsb, challenge_q32_ext4_vec, q32_from_i64, PartialNtt64Q32, Q32Ext8,
+        PartialNtt64Q32, Q32Ext8, build_eq_table_q32_lsb, challenge_q32_ext4_vec, q32_from_i64,
     };
     use crate::ring::r64_q36::{R64_D, R64_SLOTS};
     use crate::transcript::{FastPrng, Transcript};
@@ -103,18 +102,19 @@ mod tests {
 
     #[test]
     fn test_bin1_2level_q64_and_4base_k0_exact() {
-        use crate::field::q64::{Q64_P};
+        use crate::field::q64::Q64_P;
         use crate::projections::kane_nelson::dot_eta_y;
         use crate::ring::r64_q32::{
-            build_eq_table_q32_ext8_lsb, challenge_q32_ext8_vec,
-            q32_add, q32_mul, Q32_P,
+            Q32_P, build_eq_table_q32_ext8_lsb, challenge_q32_ext8_vec, q32_add, q32_mul,
         };
 
         // 1. Test Bin1Proj2Level over Q64Ext
         let mut tr = Transcript::new(b"test_bin1_2l");
         let n = 16384usize;
         let mut prng = FastPrng::from_seed(&[0xB2u8; 32], 3);
-        let w: Vec<i64> = (0..n).map(|_| ((prng.next_u64() % 257) as i64) - 128).collect();
+        let w: Vec<i64> = (0..n)
+            .map(|_| ((prng.next_u64() % 257) as i64) - 128)
+            .collect();
         let beta = ((n as f64).sqrt() * 80.0 * 1.25).ceil() as u128;
         let (p2l, y) = Bin1Proj2Level::sample_and_apply_resampled(&mut tr, b"j2", &w, n, n, beta);
         assert!(l2_norm_sq_i64(&y) <= BIN1_2L_NORM_SQ_NUM * beta * beta);
@@ -159,8 +159,16 @@ mod tests {
         let mut ref_4q = Q64Ext::ZERO;
         for q in 0..4 {
             let mut rf = r_lsb.to_vec();
-            rf.push(if (q & 1) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
-            rf.push(if (q & 2) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            rf.push(if (q & 1) != 0 {
+                Q64Ext::ONE
+            } else {
+                Q64Ext::ZERO
+            });
+            rf.push(if (q & 2) != 0 {
+                Q64Ext::ONE
+            } else {
+                Q64Ext::ZERO
+            });
             ref_4q = ref_4q.add(w4[q].mul(p2l.eval_transpose_at_q64(&eta, &rf)));
         }
         let fast_4q = p2l.eval_transpose_weighted_4quads_q64(&eta, r_lsb, &w4);
@@ -170,7 +178,8 @@ mod tests {
         let ntt = PartialNtt64Q32::new();
         let n_sc = 1024usize;
         let n_p = n_sc / R64_D;
-        let (proj, y_s) = Bin1Proj256::sample_and_apply_resampled(&mut tr, b"j4", &w[..n_sc], n_sc, beta);
+        let (proj, y_s) =
+            Bin1Proj256::sample_and_apply_resampled(&mut tr, b"j4", &w[..n_sc], n_sc, beta);
         let mut eta4 = [[0u32; BIN1_OUT]; 4];
         for b in 0..4 {
             for i in 0..BIN1_OUT {
@@ -217,7 +226,8 @@ mod tests {
                 }
                 let slots = ntt.r64_base_to_k0_lift_slots(&vk);
                 for s in 0..R64_SLOTS {
-                    direct_k0 = direct_k0.add(eq_poly[k].mul(eq_slot[s]).mul(betas_k0[b]).mul(slots[s]));
+                    direct_k0 =
+                        direct_k0.add(eq_poly[k].mul(eq_slot[s]).mul(betas_k0[b]).mul(slots[s]));
                 }
             }
         }

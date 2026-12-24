@@ -147,90 +147,100 @@ impl NttPlan {
     unsafe fn forward_neon(&self, a: &mut [i32]) {
         use std::arch::aarch64::*;
         unsafe {
-        let n = self.n;
-        let vq = vdupq_n_s32(self.q as i32);
-        let vq_inv = vdupq_n_s32(self.q_inv_31);
-        let ptr = a.as_mut_ptr();
+            let n = self.n;
+            let vq = vdupq_n_s32(self.q as i32);
+            let vq_inv = vdupq_n_s32(self.q_inv_31);
+            let ptr = a.as_mut_ptr();
 
-        let mut k = 1usize;
-        let mut len = n >> 1;
-        while len >= 4 {
+            let mut k = 1usize;
+            let mut len = n >> 1;
+            while len >= 4 {
+                let mut start = 0;
+                while start < n {
+                    let vw = vdupq_n_s32(self.fwd_w[k]);
+                    let vwb = vdupq_n_s32(self.fwd_w_bar[k]);
+                    k += 1;
+                    let mut j = start;
+                    while j < start + len {
+                        let u = vld1q_s32(ptr.add(j));
+                        let v = vld1q_s32(ptr.add(j + len));
+                        let t_hi = vqrdmulhq_s32(v, vwb);
+                        let t = vmlsq_s32(vmulq_s32(v, vw), t_hi, vq);
+                        vst1q_s32(ptr.add(j), vaddq_s32(u, t));
+                        vst1q_s32(ptr.add(j + len), vsubq_s32(u, t));
+                        j += 4;
+                    }
+                    start += 2 * len;
+                }
+                if len == 64 || len == 16 || len == 4 {
+                    let mut i = 0;
+                    while i < n {
+                        let x = vld1q_s32(ptr.add(i));
+                        let t = vqrdmulhq_s32(x, vq_inv);
+                        vst1q_s32(ptr.add(i), vmlsq_s32(x, t, vq));
+                        i += 4;
+                    }
+                }
+                len >>= 1;
+            }
+            // len = 2
             let mut start = 0;
             while start < n {
-                let vw = vdupq_n_s32(self.fwd_w[k]);
-                let vwb = vdupq_n_s32(self.fwd_w_bar[k]);
-                k += 1;
-                let mut j = start;
-                while j < start + len {
-                    let u = vld1q_s32(ptr.add(j));
-                    let v = vld1q_s32(ptr.add(j + len));
-                    let t_hi = vqrdmulhq_s32(v, vwb);
-                    let t = vmlsq_s32(vmulq_s32(v, vw), t_hi, vq);
-                    vst1q_s32(ptr.add(j), vaddq_s32(u, t));
-                    vst1q_s32(ptr.add(j + len), vsubq_s32(u, t));
-                    j += 4;
-                }
-                start += 2 * len;
+                let w0 = self.fwd_w[k];
+                let wb0 = self.fwd_w_bar[k];
+                let w1 = self.fwd_w[k + 1];
+                let wb1 = self.fwd_w_bar[k + 1];
+                k += 2;
+                let u_arr = [
+                    *ptr.add(start),
+                    *ptr.add(start + 1),
+                    *ptr.add(start + 4),
+                    *ptr.add(start + 5),
+                ];
+                let v_arr = [
+                    *ptr.add(start + 2),
+                    *ptr.add(start + 3),
+                    *ptr.add(start + 6),
+                    *ptr.add(start + 7),
+                ];
+                let w_arr = [w0, w0, w1, w1];
+                let wb_arr = [wb0, wb0, wb1, wb1];
+                let u = vld1q_s32(u_arr.as_ptr());
+                let v = vld1q_s32(v_arr.as_ptr());
+                let vw = vld1q_s32(w_arr.as_ptr());
+                let vwb = vld1q_s32(wb_arr.as_ptr());
+                let t_hi = vqrdmulhq_s32(v, vwb);
+                let t = vmlsq_s32(vmulq_s32(v, vw), t_hi, vq);
+                let mut s_arr = [0i32; 4];
+                let mut d_arr = [0i32; 4];
+                vst1q_s32(s_arr.as_mut_ptr(), vaddq_s32(u, t));
+                vst1q_s32(d_arr.as_mut_ptr(), vsubq_s32(u, t));
+                *ptr.add(start) = s_arr[0];
+                *ptr.add(start + 1) = s_arr[1];
+                *ptr.add(start + 2) = d_arr[0];
+                *ptr.add(start + 3) = d_arr[1];
+                *ptr.add(start + 4) = s_arr[2];
+                *ptr.add(start + 5) = s_arr[3];
+                *ptr.add(start + 6) = d_arr[2];
+                *ptr.add(start + 7) = d_arr[3];
+                start += 8;
             }
-            if len == 64 || len == 16 || len == 4 {
-                let mut i = 0;
-                while i < n {
-                    let x = vld1q_s32(ptr.add(i));
-                    let t = vqrdmulhq_s32(x, vq_inv);
-                    vst1q_s32(ptr.add(i), vmlsq_s32(x, t, vq));
-                    i += 4;
-                }
+            // len = 1
+            start = 0;
+            while start < n {
+                let vw = vld1q_s32(self.fwd_w.as_ptr().add(k));
+                let vwb = vld1q_s32(self.fwd_w_bar.as_ptr().add(k));
+                k += 4;
+                let pairs = vld2q_s32(ptr.add(start));
+                let t_hi = vqrdmulhq_s32(pairs.1, vwb);
+                let t = vmlsq_s32(vmulq_s32(pairs.1, vw), t_hi, vq);
+                let s = vaddq_s32(pairs.0, t);
+                let d = vsubq_s32(pairs.0, t);
+                let s_red = vmlsq_s32(s, vqrdmulhq_s32(s, vq_inv), vq);
+                let d_red = vmlsq_s32(d, vqrdmulhq_s32(d, vq_inv), vq);
+                vst2q_s32(ptr.add(start), int32x4x2_t(s_red, d_red));
+                start += 8;
             }
-            len >>= 1;
-        }
-        // len = 2
-        let mut start = 0;
-        while start < n {
-            let w0 = self.fwd_w[k];
-            let wb0 = self.fwd_w_bar[k];
-            let w1 = self.fwd_w[k + 1];
-            let wb1 = self.fwd_w_bar[k + 1];
-            k += 2;
-            let u_arr = [*ptr.add(start), *ptr.add(start + 1), *ptr.add(start + 4), *ptr.add(start + 5)];
-            let v_arr = [*ptr.add(start + 2), *ptr.add(start + 3), *ptr.add(start + 6), *ptr.add(start + 7)];
-            let w_arr = [w0, w0, w1, w1];
-            let wb_arr = [wb0, wb0, wb1, wb1];
-            let u = vld1q_s32(u_arr.as_ptr());
-            let v = vld1q_s32(v_arr.as_ptr());
-            let vw = vld1q_s32(w_arr.as_ptr());
-            let vwb = vld1q_s32(wb_arr.as_ptr());
-            let t_hi = vqrdmulhq_s32(v, vwb);
-            let t = vmlsq_s32(vmulq_s32(v, vw), t_hi, vq);
-            let mut s_arr = [0i32; 4];
-            let mut d_arr = [0i32; 4];
-            vst1q_s32(s_arr.as_mut_ptr(), vaddq_s32(u, t));
-            vst1q_s32(d_arr.as_mut_ptr(), vsubq_s32(u, t));
-            *ptr.add(start) = s_arr[0];
-            *ptr.add(start + 1) = s_arr[1];
-            *ptr.add(start + 2) = d_arr[0];
-            *ptr.add(start + 3) = d_arr[1];
-            *ptr.add(start + 4) = s_arr[2];
-            *ptr.add(start + 5) = s_arr[3];
-            *ptr.add(start + 6) = d_arr[2];
-            *ptr.add(start + 7) = d_arr[3];
-            start += 8;
-        }
-        // len = 1
-        start = 0;
-        while start < n {
-            let vw = vld1q_s32(self.fwd_w.as_ptr().add(k));
-            let vwb = vld1q_s32(self.fwd_w_bar.as_ptr().add(k));
-            k += 4;
-            let pairs = vld2q_s32(ptr.add(start));
-            let t_hi = vqrdmulhq_s32(pairs.1, vwb);
-            let t = vmlsq_s32(vmulq_s32(pairs.1, vw), t_hi, vq);
-            let s = vaddq_s32(pairs.0, t);
-            let d = vsubq_s32(pairs.0, t);
-            let s_red = vmlsq_s32(s, vqrdmulhq_s32(s, vq_inv), vq);
-            let d_red = vmlsq_s32(d, vqrdmulhq_s32(d, vq_inv), vq);
-            vst2q_s32(ptr.add(start), int32x4x2_t(s_red, d_red));
-            start += 8;
-        }
         }
     }
 
@@ -313,8 +323,12 @@ impl NttPlan {
                 let w1 = self.fwd_w[k + 1];
                 let wb1 = self.fwd_w_bar[k + 1];
                 k += 2;
-                let w_arr = [w0, w0, w0, w0, w0, w0, w0, w0, w1, w1, w1, w1, w1, w1, w1, w1];
-                let wb_arr = [wb0, wb0, wb0, wb0, wb0, wb0, wb0, wb0, wb1, wb1, wb1, wb1, wb1, wb1, wb1, wb1];
+                let w_arr = [
+                    w0, w0, w0, w0, w0, w0, w0, w0, w1, w1, w1, w1, w1, w1, w1, w1,
+                ];
+                let wb_arr = [
+                    wb0, wb0, wb0, wb0, wb0, wb0, wb0, wb0, wb1, wb1, wb1, wb1, wb1, wb1, wb1, wb1,
+                ];
                 let vw = _mm512_loadu_epi32(w_arr.as_ptr());
                 let vwb = _mm512_loadu_epi32(wb_arr.as_ptr());
 
@@ -329,10 +343,22 @@ impl NttPlan {
                 let s = _mm512_add_epi32(u, t);
                 let d = _mm512_sub_epi32(u, t);
 
-                _mm256_storeu_si256(ptr.add(start) as *mut __m256i, _mm512_extracti64x4_epi64::<0>(s));
-                _mm256_storeu_si256(ptr.add(start + 8) as *mut __m256i, _mm512_extracti64x4_epi64::<0>(d));
-                _mm256_storeu_si256(ptr.add(start + 16) as *mut __m256i, _mm512_extracti64x4_epi64::<1>(s));
-                _mm256_storeu_si256(ptr.add(start + 24) as *mut __m256i, _mm512_extracti64x4_epi64::<1>(d));
+                _mm256_storeu_si256(
+                    ptr.add(start) as *mut __m256i,
+                    _mm512_extracti64x4_epi64::<0>(s),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(start + 8) as *mut __m256i,
+                    _mm512_extracti64x4_epi64::<0>(d),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(start + 16) as *mut __m256i,
+                    _mm512_extracti64x4_epi64::<1>(s),
+                );
+                _mm256_storeu_si256(
+                    ptr.add(start + 24) as *mut __m256i,
+                    _mm512_extracti64x4_epi64::<1>(d),
+                );
                 start += 32;
             }
 
@@ -340,14 +366,20 @@ impl NttPlan {
             const IDX_U4: [i32; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
             const IDX_V4: [i32; 16] = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31];
             const SCAT_LO4: [i32; 16] = [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23];
-            const SCAT_HI4: [i32; 16] = [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31];
+            const SCAT_HI4: [i32; 16] =
+                [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31];
             let iu4 = _mm512_loadu_epi32(IDX_U4.as_ptr());
             let iv4 = _mm512_loadu_epi32(IDX_V4.as_ptr());
             let slo4 = _mm512_loadu_epi32(SCAT_LO4.as_ptr());
             let shi4 = _mm512_loadu_epi32(SCAT_HI4.as_ptr());
             start = 0;
             while start < n {
-                let (w0, w1, w2, w3) = (self.fwd_w[k], self.fwd_w[k + 1], self.fwd_w[k + 2], self.fwd_w[k + 3]);
+                let (w0, w1, w2, w3) = (
+                    self.fwd_w[k],
+                    self.fwd_w[k + 1],
+                    self.fwd_w[k + 2],
+                    self.fwd_w[k + 3],
+                );
                 let (wb0, wb1, wb2, wb3) = (
                     self.fwd_w_bar[k],
                     self.fwd_w_bar[k + 1],
@@ -355,8 +387,12 @@ impl NttPlan {
                     self.fwd_w_bar[k + 3],
                 );
                 k += 4;
-                let w_arr = [w0, w0, w0, w0, w1, w1, w1, w1, w2, w2, w2, w2, w3, w3, w3, w3];
-                let wb_arr = [wb0, wb0, wb0, wb0, wb1, wb1, wb1, wb1, wb2, wb2, wb2, wb2, wb3, wb3, wb3, wb3];
+                let w_arr = [
+                    w0, w0, w0, w0, w1, w1, w1, w1, w2, w2, w2, w2, w3, w3, w3, w3,
+                ];
+                let wb_arr = [
+                    wb0, wb0, wb0, wb0, wb1, wb1, wb1, wb1, wb2, wb2, wb2, wb2, wb3, wb3, wb3, wb3,
+                ];
                 let vw = _mm512_loadu_epi32(w_arr.as_ptr());
                 let vwb = _mm512_loadu_epi32(wb_arr.as_ptr());
 
@@ -376,7 +412,8 @@ impl NttPlan {
             const IDX_U2: [i32; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
             const IDX_V2: [i32; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
             const SCAT_LO2: [i32; 16] = [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23];
-            const SCAT_HI2: [i32; 16] = [8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31];
+            const SCAT_HI2: [i32; 16] =
+                [8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31];
             let iu2 = _mm512_loadu_epi32(IDX_U2.as_ptr());
             let iv2 = _mm512_loadu_epi32(IDX_V2.as_ptr());
             let slo2 = _mm512_loadu_epi32(SCAT_LO2.as_ptr());
@@ -411,7 +448,8 @@ impl NttPlan {
             const IDX_U1: [i32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
             const IDX_V1: [i32; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31];
             const SCAT_LO1: [i32; 16] = [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23];
-            const SCAT_HI1: [i32; 16] = [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31];
+            const SCAT_HI1: [i32; 16] =
+                [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31];
             let iu1 = _mm512_loadu_epi32(IDX_U1.as_ptr());
             let iv1 = _mm512_loadu_epi32(IDX_V1.as_ptr());
             let slo1 = _mm512_loadu_epi32(SCAT_LO1.as_ptr());
@@ -428,8 +466,14 @@ impl NttPlan {
                 let t = mulmod_avx512!(v, vw, vwb, vq, vhalf);
                 let s_red = barrett_avx512!(_mm512_add_epi32(u, t), vq_inv, vq, vhalf);
                 let d_red = barrett_avx512!(_mm512_sub_epi32(u, t), vq_inv, vq, vhalf);
-                _mm512_storeu_epi32(ptr.add(start), _mm512_permutex2var_epi32(s_red, slo1, d_red));
-                _mm512_storeu_epi32(ptr.add(start + 16), _mm512_permutex2var_epi32(s_red, shi1, d_red));
+                _mm512_storeu_epi32(
+                    ptr.add(start),
+                    _mm512_permutex2var_epi32(s_red, slo1, d_red),
+                );
+                _mm512_storeu_epi32(
+                    ptr.add(start + 16),
+                    _mm512_permutex2var_epi32(s_red, shi1, d_red),
+                );
                 start += 32;
             }
         }
@@ -518,7 +562,11 @@ mod tests {
             let got = plan.negacyclic_mul(&a, &b);
             let ref_u = negacyclic_mul_512_mod(&a64, &b64, q as i64);
             for i in 0..512 {
-                assert_eq!(got[i], center_u32(ref_u[i] as u32, q), "mismatch at q={q} i={i}");
+                assert_eq!(
+                    got[i],
+                    center_u32(ref_u[i] as u32, q),
+                    "mismatch at q={q} i={i}"
+                );
             }
         }
     }
@@ -532,13 +580,17 @@ mod tests {
         for &n in &[512usize, 1024] {
             for &q in &[12289u32, 18433, 40961, 59393] {
                 let plan = NttPlan::new(q, n);
-                let mut a_scalar: Vec<i32> = (0..n).map(|i| ((i as i32 * 73) % 4096) - 2048).collect();
+                let mut a_scalar: Vec<i32> =
+                    (0..n).map(|i| ((i as i32 * 73) % 4096) - 2048).collect();
                 let mut a_avx512 = a_scalar.clone();
                 plan.forward_scalar(&mut a_scalar);
                 unsafe {
                     plan.forward_avx512(&mut a_avx512);
                 }
-                assert_eq!(a_avx512, a_scalar, "AVX-512 NTT mismatch vs scalar for q={q}, n={n}");
+                assert_eq!(
+                    a_avx512, a_scalar,
+                    "AVX-512 NTT mismatch vs scalar for q={q}, n={n}"
+                );
             }
         }
     }

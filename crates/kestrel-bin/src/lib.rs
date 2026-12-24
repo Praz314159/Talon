@@ -19,12 +19,12 @@ pub mod wire;
 
 pub use error::VerifyError;
 pub use protocol::{
-    CommitProfile, KestrelBinCommitState, KestrelBinCommitment, KestrelBinLayout,
-    KestrelBinParams, KestrelBinProof, OpenProfile,
+    CommitProfile, KestrelBinCommitState, KestrelBinCommitment, KestrelBinLayout, KestrelBinParams,
+    KestrelBinProof, OpenProfile,
 };
 pub use stage1::BinaryWitness;
 
-use talon_math::config::{with_threads, ProverConfig};
+use talon_math::config::{ProverConfig, with_threads};
 use talon_math::field::f2_162::F2_162;
 
 /// Universal worst-case 180–197-bit PQ preset ($\kappa_S = 2$, $3$ primes `[9721, 17497, 19441]`).
@@ -117,7 +117,14 @@ mod tests {
 
         // 1. Standard F2Slice witness + wire roundtrip + verification
         let st = commit(&params, BinaryWitness::F2Slice(&w1), &cfg);
-        let proof = open(&params, &st, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
+        let proof = open(
+            &params,
+            &st,
+            BinaryWitness::F2Slice(&w1),
+            &r_query,
+            claim,
+            &cfg,
+        );
         let cm_bytes = st.commitment.to_bytes();
         let cm_dec = KestrelBinCommitment::from_bytes(&cm_bytes, &params).unwrap();
         assert_eq!(cm_dec, st.commitment);
@@ -140,23 +147,27 @@ mod tests {
         verify(&params, &st_pk.commitment, &r_query, claim, &proof_pk, &cfg).unwrap();
 
         // 3. Forgery & malformed wire checks
-        assert!(verify(
-            &params,
-            &cm_dec,
-            &r_query,
-            claim.add(F2_162::ONE),
-            &proof_dec,
-            &cfg
-        )
-        .is_err());
+        assert!(
+            verify(
+                &params,
+                &cm_dec,
+                &r_query,
+                claim.add(F2_162::ONE),
+                &proof_dec,
+                &cfg
+            )
+            .is_err()
+        );
         let mut bad_p = proof_dec.clone();
         bad_p.q_quot[0][0][0] += 1;
         assert!(verify(&params, &cm_dec, &r_query, claim, &bad_p, &cfg).is_err());
-        assert!(KestrelBinProof::<KAPPA_S, NP>::from_bytes(
-            &proof_bytes[..proof_bytes.len() - 1],
-            &params
-        )
-        .is_err());
+        assert!(
+            KestrelBinProof::<KAPPA_S, NP>::from_bytes(
+                &proof_bytes[..proof_bytes.len() - 1],
+                &params
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -183,14 +194,38 @@ mod tests {
         let st_q = commit(&p_q64, BinaryWitness::F2Slice(&w1), &cfg);
         let st_u = commit(&p_ul, BinaryWitness::F2Slice(&w1), &cfg);
         assert_eq!(st_q.commitment, st_u.commitment);
-        let pr_q = open(&p_q64, &st_q, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
-        let pr_u = open(&p_ul, &st_u, BinaryWitness::F2Slice(&w1), &r_query, claim, &cfg);
+        let pr_q = open(
+            &p_q64,
+            &st_q,
+            BinaryWitness::F2Slice(&w1),
+            &r_query,
+            claim,
+            &cfg,
+        );
+        let pr_u = open(
+            &p_ul,
+            &st_u,
+            BinaryWitness::F2Slice(&w1),
+            &r_query,
+            claim,
+            &cfg,
+        );
         let b_q = pr_q.to_bytes();
         let b_u = pr_u.to_bytes();
         assert!(b_u.len() < b_q.len());
         let dec_u = KestrelBinProof::<2, 2>::from_bytes(&b_u, &p_ul).unwrap();
         verify(&p_ul, &st_u.commitment, &r_query, claim, &dec_u, &cfg).unwrap();
-        assert!(verify(&p_ul, &st_u.commitment, &r_query, claim.add(F2_162::ONE), &dec_u, &cfg).is_err());
+        assert!(
+            verify(
+                &p_ul,
+                &st_u.commitment,
+                &r_query,
+                claim.add(F2_162::ONE),
+                &dec_u,
+                &cfg
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -235,7 +270,15 @@ mod tests {
             F2_162::ZERO,
             &cfg,
         );
-        verify(&params, &st.commitment, &r_query, F2_162::ZERO, &proof, &cfg).unwrap();
+        verify(
+            &params,
+            &st.commitment,
+            &r_query,
+            F2_162::ZERO,
+            &proof,
+            &cfg,
+        )
+        .unwrap();
 
         // CRIT-4a: q_quot bound enforcement (direct overflow + mod-Q64 inversion quotient forgery)
         let inv_p = mod_inv_const(17497, Q64_P);

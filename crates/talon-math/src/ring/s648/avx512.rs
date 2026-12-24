@@ -23,10 +23,10 @@ impl S648PrimeNtt {
     #[inline]
     unsafe fn fqmul_avx512(a: __m512i, bm: __m512i, bp: __m512i, p_vec: __m512i) -> __m512i {
         unsafe {
-        let t_hi = _mm512_mulhi_epi16(a, bm);
-        let m = _mm512_mullo_epi16(a, bp);
-        let u_hi = _mm512_mulhi_epi16(m, p_vec);
-        _mm512_sub_epi16(t_hi, u_hi)
+            let t_hi = _mm512_mulhi_epi16(a, bm);
+            let m = _mm512_mullo_epi16(a, bp);
+            let u_hi = _mm512_mulhi_epi16(m, p_vec);
+            _mm512_sub_epi16(t_hi, u_hi)
         }
     }
 
@@ -64,13 +64,7 @@ impl S648PrimeNtt {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     #[inline]
-    unsafe fn pack4_lut_avx512(
-        lut: *const I16x8,
-        i0: u8,
-        i1: u8,
-        i2: u8,
-        i3: u8,
-    ) -> __m512i {
+    unsafe fn pack4_lut_avx512(lut: *const I16x8, i0: u8, i1: u8, i2: u8, i3: u8) -> __m512i {
         unsafe {
             let v0 = _mm_load_si128(lut.add(i0 as usize) as *const __m128i);
             let v1 = _mm_load_si128(lut.add(i1 as usize) as *const __m128i);
@@ -102,8 +96,8 @@ impl S648PrimeNtt {
     #[inline]
     unsafe fn bcast_i16x8_avx512(v: I16x8) -> __m512i {
         unsafe {
-        let v128 = _mm_loadu_si128(v.0.as_ptr() as *const __m128i);
-        _mm512_broadcast_i32x4(v128)
+            let v128 = _mm_loadu_si128(v.0.as_ptr() as *const __m128i);
+            _mm512_broadcast_i32x4(v128)
         }
     }
 
@@ -112,15 +106,15 @@ impl S648PrimeNtt {
     #[inline]
     pub unsafe fn unpack4_i16x8_avx512(v: __m512i) -> [I16x8; 4] {
         unsafe {
-        let mut raw = [0i16; 32];
-        _mm512_storeu_si512(raw.as_mut_ptr() as *mut __m512i, v);
-        let mut out = [I16x8::default(); 4];
-        for lane in 0..4 {
-            let mut a = [0i16; 8];
-            a.copy_from_slice(&raw[lane * 8..(lane + 1) * 8]);
-            out[lane] = I16x8(a);
-        }
-        out
+            let mut raw = [0i16; 32];
+            _mm512_storeu_si512(raw.as_mut_ptr() as *mut __m512i, v);
+            let mut out = [I16x8::default(); 4];
+            for lane in 0..4 {
+                let mut a = [0i16; 8];
+                a.copy_from_slice(&raw[lane * 8..(lane + 1) * 8]);
+                out[lane] = I16x8(a);
+            }
+            out
         }
     }
 
@@ -134,11 +128,19 @@ impl S648PrimeNtt {
         pinv32: __m512i,
     ) -> __m512i {
         unsafe {
-        let m_lo = _mm512_srai_epi32(_mm512_slli_epi32(_mm512_mullo_epi32(acc_lo, pinv32), 16), 16);
-        let m_hi = _mm512_srai_epi32(_mm512_slli_epi32(_mm512_mullo_epi32(acc_hi, pinv32), 16), 16);
-        let r_lo = _mm512_srai_epi32(_mm512_sub_epi32(acc_lo, _mm512_mullo_epi32(m_lo, p32)), 16);
-        let r_hi = _mm512_srai_epi32(_mm512_sub_epi32(acc_hi, _mm512_mullo_epi32(m_hi, p32)), 16);
-        _mm512_packs_epi32(r_lo, r_hi)
+            let m_lo = _mm512_srai_epi32(
+                _mm512_slli_epi32(_mm512_mullo_epi32(acc_lo, pinv32), 16),
+                16,
+            );
+            let m_hi = _mm512_srai_epi32(
+                _mm512_slli_epi32(_mm512_mullo_epi32(acc_hi, pinv32), 16),
+                16,
+            );
+            let r_lo =
+                _mm512_srai_epi32(_mm512_sub_epi32(acc_lo, _mm512_mullo_epi32(m_lo, p32)), 16);
+            let r_hi =
+                _mm512_srai_epi32(_mm512_sub_epi32(acc_hi, _mm512_mullo_epi32(m_hi, p32)), 16);
+            _mm512_packs_epi32(r_lo, r_hi)
         }
     }
 
@@ -377,7 +379,8 @@ impl S648PrimeNtt {
                         let i0 = base + j;
                         let i1 = i0 + 3;
                         let i2 = i0 + 6;
-                        let x0 = Self::barrett_avx512(*buf.get_unchecked(i0), p_vec, vbar_vec, c512);
+                        let x0 =
+                            Self::barrett_avx512(*buf.get_unchecked(i0), p_vec, vbar_vec, c512);
                         let t1 = Self::fqmul_avx512(*buf.get_unchecked(i1), a1_m, a1_p, p_vec);
                         let t2 = Self::fqmul_avx512(*buf.get_unchecked(i2), a2_m, a2_p, p_vec);
                         let y0 = _mm512_add_epi16(_mm512_add_epi16(x0, t1), t2);
@@ -854,85 +857,87 @@ impl S648PrimeNtt {
         dst1: &mut [__m512i; S648_N81],
     ) {
         unsafe {
-        let p_vec = _mm512_set1_epi16(self.p);
-        let vbar_vec = _mm512_set1_epi16(self.vbar_vec.0[0]);
-        let c512 = _mm512_set1_epi16(512);
-        let p32 = _mm512_set1_epi32(self.p as i32);
-        let pinv32 = _mm512_set1_epi32(self.pinv_scalar as i32);
+            let p_vec = _mm512_set1_epi16(self.p);
+            let vbar_vec = _mm512_set1_epi16(self.vbar_vec.0[0]);
+            let c512 = _mm512_set1_epi16(512);
+            let p32 = _mm512_set1_epi32(self.p as i32);
+            let pinv32 = _mm512_set1_epi32(self.pinv_scalar as i32);
 
-        let a0 = [
-            &a_slice[(rho_blk) * 2],
-            &a_slice[(rho_blk + 1) * 2],
-            &a_slice[(rho_blk + 2) * 2],
-            &a_slice[(rho_blk + 3) * 2],
-            &a_slice[(rho_blk + 4) * 2],
-            &a_slice[(rho_blk + 5) * 2],
-            &a_slice[(rho_blk + 6) * 2],
-            &a_slice[(rho_blk + 7) * 2],
-        ];
-        let a1 = [
-            &a_slice[(rho_blk) * 2 + 1],
-            &a_slice[(rho_blk + 1) * 2 + 1],
-            &a_slice[(rho_blk + 2) * 2 + 1],
-            &a_slice[(rho_blk + 3) * 2 + 1],
-            &a_slice[(rho_blk + 4) * 2 + 1],
-            &a_slice[(rho_blk + 5) * 2 + 1],
-            &a_slice[(rho_blk + 6) * 2 + 1],
-            &a_slice[(rho_blk + 7) * 2 + 1],
-        ];
+            let a0 = [
+                &a_slice[(rho_blk) * 2],
+                &a_slice[(rho_blk + 1) * 2],
+                &a_slice[(rho_blk + 2) * 2],
+                &a_slice[(rho_blk + 3) * 2],
+                &a_slice[(rho_blk + 4) * 2],
+                &a_slice[(rho_blk + 5) * 2],
+                &a_slice[(rho_blk + 6) * 2],
+                &a_slice[(rho_blk + 7) * 2],
+            ];
+            let a1 = [
+                &a_slice[(rho_blk) * 2 + 1],
+                &a_slice[(rho_blk + 1) * 2 + 1],
+                &a_slice[(rho_blk + 2) * 2 + 1],
+                &a_slice[(rho_blk + 3) * 2 + 1],
+                &a_slice[(rho_blk + 4) * 2 + 1],
+                &a_slice[(rho_blk + 5) * 2 + 1],
+                &a_slice[(rho_blk + 6) * 2 + 1],
+                &a_slice[(rho_blk + 7) * 2 + 1],
+            ];
 
-        for i in 0..S648_N81 {
-            let mut acc0_lo = _mm512_setzero_si512();
-            let mut acc0_hi = _mm512_setzero_si512();
-            let mut acc1_lo = _mm512_setzero_si512();
-            let mut acc1_hi = _mm512_setzero_si512();
+            for i in 0..S648_N81 {
+                let mut acc0_lo = _mm512_setzero_si512();
+                let mut acc0_hi = _mm512_setzero_si512();
+                let mut acc1_lo = _mm512_setzero_si512();
+                let mut acc1_hi = _mm512_setzero_si512();
 
-            for pair in 0..4 {
-                let r0 = pair * 2;
-                let r1 = r0 + 1;
-                let wr0 = w_rows[r0][i];
-                let wr1 = w_rows[r1][i];
-                let w_lo = _mm512_unpacklo_epi16(wr0, wr1);
-                let w_hi = _mm512_unpackhi_epi16(wr0, wr1);
+                for pair in 0..4 {
+                    let r0 = pair * 2;
+                    let r1 = r0 + 1;
+                    let wr0 = w_rows[r0][i];
+                    let wr1 = w_rows[r1][i];
+                    let w_lo = _mm512_unpacklo_epi16(wr0, wr1);
+                    let w_hi = _mm512_unpackhi_epi16(wr0, wr1);
 
-                let a0_r0 = Self::bcast_i16x8_avx512(a0[r0][i]);
-                let a0_r1 = Self::bcast_i16x8_avx512(a0[r1][i]);
-                acc0_lo = _mm512_add_epi32(
-                    acc0_lo,
-                    _mm512_madd_epi16(_mm512_unpacklo_epi16(a0_r0, a0_r1), w_lo),
+                    let a0_r0 = Self::bcast_i16x8_avx512(a0[r0][i]);
+                    let a0_r1 = Self::bcast_i16x8_avx512(a0[r1][i]);
+                    acc0_lo = _mm512_add_epi32(
+                        acc0_lo,
+                        _mm512_madd_epi16(_mm512_unpacklo_epi16(a0_r0, a0_r1), w_lo),
+                    );
+                    acc0_hi = _mm512_add_epi32(
+                        acc0_hi,
+                        _mm512_madd_epi16(_mm512_unpackhi_epi16(a0_r0, a0_r1), w_hi),
+                    );
+
+                    let a1_r0 = Self::bcast_i16x8_avx512(a1[r0][i]);
+                    let a1_r1 = Self::bcast_i16x8_avx512(a1[r1][i]);
+                    acc1_lo = _mm512_add_epi32(
+                        acc1_lo,
+                        _mm512_madd_epi16(_mm512_unpacklo_epi16(a1_r0, a1_r1), w_lo),
+                    );
+                    acc1_hi = _mm512_add_epi32(
+                        acc1_hi,
+                        _mm512_madd_epi16(_mm512_unpackhi_epi16(a1_r0, a1_r1), w_hi),
+                    );
+                }
+
+                let red0 = Self::barrett_avx512(
+                    Self::mont_reduce_pair_avx512(acc0_lo, acc0_hi, p32, pinv32),
+                    p_vec,
+                    vbar_vec,
+                    c512,
                 );
-                acc0_hi = _mm512_add_epi32(
-                    acc0_hi,
-                    _mm512_madd_epi16(_mm512_unpackhi_epi16(a0_r0, a0_r1), w_hi),
+                let red1 = Self::barrett_avx512(
+                    Self::mont_reduce_pair_avx512(acc1_lo, acc1_hi, p32, pinv32),
+                    p_vec,
+                    vbar_vec,
+                    c512,
                 );
-
-                let a1_r0 = Self::bcast_i16x8_avx512(a1[r0][i]);
-                let a1_r1 = Self::bcast_i16x8_avx512(a1[r1][i]);
-                acc1_lo = _mm512_add_epi32(
-                    acc1_lo,
-                    _mm512_madd_epi16(_mm512_unpacklo_epi16(a1_r0, a1_r1), w_lo),
-                );
-                acc1_hi = _mm512_add_epi32(
-                    acc1_hi,
-                    _mm512_madd_epi16(_mm512_unpackhi_epi16(a1_r0, a1_r1), w_hi),
-                );
+                dst0[i] =
+                    Self::barrett_avx512(_mm512_add_epi16(dst0[i], red0), p_vec, vbar_vec, c512);
+                dst1[i] =
+                    Self::barrett_avx512(_mm512_add_epi16(dst1[i], red1), p_vec, vbar_vec, c512);
             }
-
-            let red0 = Self::barrett_avx512(
-                Self::mont_reduce_pair_avx512(acc0_lo, acc0_hi, p32, pinv32),
-                p_vec,
-                vbar_vec,
-                c512,
-            );
-            let red1 = Self::barrett_avx512(
-                Self::mont_reduce_pair_avx512(acc1_lo, acc1_hi, p32, pinv32),
-                p_vec,
-                vbar_vec,
-                c512,
-            );
-            dst0[i] = Self::barrett_avx512(_mm512_add_epi16(dst0[i], red0), p_vec, vbar_vec, c512);
-            dst1[i] = Self::barrett_avx512(_mm512_add_epi16(dst1[i], red1), p_vec, vbar_vec, c512);
-        }
         }
     }
 
@@ -1010,70 +1015,70 @@ impl S648PrimeNtt {
         dst: &mut [__m512i; S648_N81],
     ) {
         unsafe {
-        let n_c = c_ntts.len();
-        debug_assert_eq!(n_c, w_cols.len());
-        debug_assert!(n_c <= 8);
-        let p_vec = _mm512_set1_epi16(self.p);
-        let vbar_vec = _mm512_set1_epi16(self.vbar_vec.0[0]);
-        let c512 = _mm512_set1_epi16(512);
-        let p32 = _mm512_set1_epi32(self.p as i32);
-        let pinv32 = _mm512_set1_epi32(self.pinv_scalar as i32);
+            let n_c = c_ntts.len();
+            debug_assert_eq!(n_c, w_cols.len());
+            debug_assert!(n_c <= 8);
+            let p_vec = _mm512_set1_epi16(self.p);
+            let vbar_vec = _mm512_set1_epi16(self.vbar_vec.0[0]);
+            let c512 = _mm512_set1_epi16(512);
+            let p32 = _mm512_set1_epi32(self.p as i32);
+            let pinv32 = _mm512_set1_epi32(self.pinv_scalar as i32);
 
-        let pairs = n_c / 2;
-        let rem = n_c & 1;
+            let pairs = n_c / 2;
+            let rem = n_c & 1;
 
-        for i in 0..S648_N81 {
-            let mut acc_lo = _mm512_setzero_si512();
-            let mut acc_hi = _mm512_setzero_si512();
+            for i in 0..S648_N81 {
+                let mut acc_lo = _mm512_setzero_si512();
+                let mut acc_hi = _mm512_setzero_si512();
 
-            for p in 0..pairs {
-                let c0 = Self::bcast_i16x8_avx512(c_ntts[2 * p][i]);
-                let c1 = Self::bcast_i16x8_avx512(c_ntts[2 * p + 1][i]);
-                let w0 = w_cols[2 * p][i];
-                let w1 = w_cols[2 * p + 1][i];
-                acc_lo = _mm512_add_epi32(
-                    acc_lo,
-                    _mm512_madd_epi16(
-                        _mm512_unpacklo_epi16(c0, c1),
-                        _mm512_unpacklo_epi16(w0, w1),
-                    ),
+                for p in 0..pairs {
+                    let c0 = Self::bcast_i16x8_avx512(c_ntts[2 * p][i]);
+                    let c1 = Self::bcast_i16x8_avx512(c_ntts[2 * p + 1][i]);
+                    let w0 = w_cols[2 * p][i];
+                    let w1 = w_cols[2 * p + 1][i];
+                    acc_lo = _mm512_add_epi32(
+                        acc_lo,
+                        _mm512_madd_epi16(
+                            _mm512_unpacklo_epi16(c0, c1),
+                            _mm512_unpacklo_epi16(w0, w1),
+                        ),
+                    );
+                    acc_hi = _mm512_add_epi32(
+                        acc_hi,
+                        _mm512_madd_epi16(
+                            _mm512_unpackhi_epi16(c0, c1),
+                            _mm512_unpackhi_epi16(w0, w1),
+                        ),
+                    );
+                }
+                if rem == 1 {
+                    let z = _mm512_setzero_si512();
+                    let c0 = Self::bcast_i16x8_avx512(c_ntts[n_c - 1][i]);
+                    let w0 = w_cols[n_c - 1][i];
+                    acc_lo = _mm512_add_epi32(
+                        acc_lo,
+                        _mm512_madd_epi16(
+                            _mm512_unpacklo_epi16(c0, z),
+                            _mm512_unpacklo_epi16(w0, z),
+                        ),
+                    );
+                    acc_hi = _mm512_add_epi32(
+                        acc_hi,
+                        _mm512_madd_epi16(
+                            _mm512_unpackhi_epi16(c0, z),
+                            _mm512_unpackhi_epi16(w0, z),
+                        ),
+                    );
+                }
+
+                let red = Self::barrett_avx512(
+                    Self::mont_reduce_pair_avx512(acc_lo, acc_hi, p32, pinv32),
+                    p_vec,
+                    vbar_vec,
+                    c512,
                 );
-                acc_hi = _mm512_add_epi32(
-                    acc_hi,
-                    _mm512_madd_epi16(
-                        _mm512_unpackhi_epi16(c0, c1),
-                        _mm512_unpackhi_epi16(w0, w1),
-                    ),
-                );
+                dst[i] = Self::barrett_avx512(_mm512_add_epi16(dst[i], red), p_vec, vbar_vec, c512);
             }
-            if rem == 1 {
-                let z = _mm512_setzero_si512();
-                let c0 = Self::bcast_i16x8_avx512(c_ntts[n_c - 1][i]);
-                let w0 = w_cols[n_c - 1][i];
-                acc_lo = _mm512_add_epi32(
-                    acc_lo,
-                    _mm512_madd_epi16(
-                        _mm512_unpacklo_epi16(c0, z),
-                        _mm512_unpacklo_epi16(w0, z),
-                    ),
-                );
-                acc_hi = _mm512_add_epi32(
-                    acc_hi,
-                    _mm512_madd_epi16(
-                        _mm512_unpackhi_epi16(c0, z),
-                        _mm512_unpackhi_epi16(w0, z),
-                    ),
-                );
-            }
-
-            let red = Self::barrett_avx512(
-                Self::mont_reduce_pair_avx512(acc_lo, acc_hi, p32, pinv32),
-                p_vec,
-                vbar_vec,
-                c512,
-            );
-            dst[i] = Self::barrett_avx512(_mm512_add_epi16(dst[i], red), p_vec, vbar_vec, c512);
-        }
         }
     }
 }
@@ -1151,11 +1156,7 @@ pub unsafe fn s648_commit_col_block_f2_avx512<const KAPPA_S: usize, const NP: us
                     } else {
                         let (s0, s1) = col_ntt_avx[q_idx][ps].split_at_mut(1);
                         ntt_p.ajtai_mac_4rows_4cols_avx512(
-                            a_slice,
-                            rho_blk,
-                            &w_rows,
-                            &mut s0[0],
-                            &mut s1[0],
+                            a_slice, rho_blk, &w_rows, &mut s0[0], &mut s1[0],
                         );
                     }
                 }
@@ -1232,11 +1233,7 @@ pub unsafe fn s648_commit_col_block_packed_avx512<const KAPPA_S: usize, const NP
                     } else {
                         let (s0, s1) = col_ntt_avx[q_idx][ps].split_at_mut(1);
                         ntt_p.ajtai_mac_4rows_4cols_avx512(
-                            a_slice,
-                            rho_blk,
-                            &w_rows,
-                            &mut s0[0],
-                            &mut s1[0],
+                            a_slice, rho_blk, &w_rows, &mut s0[0], &mut s1[0],
                         );
                     }
                 }

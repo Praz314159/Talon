@@ -10,7 +10,7 @@ pub mod chain;
 pub mod deferred;
 pub mod matrix;
 
-pub use bilinear::{eval_eq_table, BilinearTensorJl};
+pub use bilinear::{BilinearTensorJl, eval_eq_table};
 pub use chain::StructuredKaneNelson;
 pub use deferred::{DeferredSknState, SknProjection};
 pub use matrix::KaneNelsonMatrix;
@@ -52,13 +52,19 @@ mod tests {
         let ch = tr.challenge_ext_vec(b"ch", 12, fp);
         let fast_val = skn.eval_batched_weight_at(&lam, &ch, fp);
         let slow_val = eval_mle_lsb(w, &ch, fp);
-        assert_eq!(fast_val, slow_val, "Structured Kane-Nelson verifier contraction mismatch!");
+        assert_eq!(
+            fast_val, slow_val,
+            "Structured Kane-Nelson verifier contraction mismatch!"
+        );
 
         // 3. Check norm preservation empirically (~expected_sq_multiplier * ||v||^2)
         let v_sq: u128 = v.iter().map(|&x| (x * x) as u128).sum();
         let p_sq: u128 = p.iter().map(|&x| (x * x) as u128).sum();
         let exp_sq = skn.expected_sq_multiplier() * v_sq;
-        assert!(p_sq * 4 >= exp_sq && p_sq <= exp_sq * 4, "norm ratio out of range: p_sq={p_sq}, exp={exp_sq}");
+        assert!(
+            p_sq * 4 >= exp_sq && p_sq <= exp_sq * 4,
+            "norm ratio out of range: p_sq={p_sq}, exp={exp_sq}"
+        );
     }
 
     #[test]
@@ -108,7 +114,10 @@ mod tests {
         let v_sq: u128 = v.iter().map(|&x| (x * x) as u128).sum();
         let p_sq: u128 = p.iter().map(|&x| (x * x) as u128).sum();
         let exp_sq = skn.expected_sq_multiplier() * v_sq;
-        assert!(p_sq * 2 >= exp_sq && p_sq <= exp_sq * 2, "128-bit SKN norm out of range");
+        assert!(
+            p_sq * 2 >= exp_sq && p_sq <= exp_sq * 2,
+            "128-bit SKN norm out of range"
+        );
     }
 
     #[test]

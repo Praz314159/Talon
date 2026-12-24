@@ -23,17 +23,17 @@ pub(crate) mod tail;
 pub(crate) mod tree_ajtai;
 pub mod wire;
 
-pub use bridge::{SparseOneHotWitness, ONE_HOT_ABSENT};
+pub use bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
 pub use engine::{
-    fused_effective_params, plan_fused_aux_slots, plan_fused_stage0, FusedAuxOpenItem,
-    FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, KestrelHalfState,
+    FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, KestrelHalfState,
+    fused_effective_params, plan_fused_aux_slots, plan_fused_stage0,
 };
 pub use error::VerifyError;
 pub use gadget::{
-    decompose_i32_poly_b16, decompose_i32_poly_b8, decompose_i64_b8, decompose_q64_ext_poly_b8,
-    decompose_q64_poly_b8, gadget_b16_point_i32, gadget_b8_point_ext2, gadget_b8_point_i32,
-    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, KR_ELL_G, KR_GADGET_BASE,
-    KR_GADGET_BITS, KR_GADGET_HALF,
+    KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF, decompose_i32_poly_b8,
+    decompose_i32_poly_b16, decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8,
+    gadget_b8_point_ext2, gadget_b8_point_i32, gadget_b8_point_q64, gadget_b16_point_i32,
+    gadget_decompose_q64_b8, linf_norm_i64,
 };
 pub use params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,
@@ -41,13 +41,13 @@ pub use params::{
     KestrelTailParams, KestrelTailRoundProof, KestrelWireBreakdown, PolyBlock, TailMode,
 };
 pub use tail::{
-    core_svp_bits_generic, Compact32TailParams, Compact32TailProof, Compact32WireBreakdown,
-    CompactTailParams, CompactTailProof, CompactTailWireBreakdown, UltraTailParams,
-    UltraTailProof, UltraWireBreakdown,
+    Compact32TailParams, Compact32TailProof, Compact32WireBreakdown, CompactTailParams,
+    CompactTailProof, CompactTailWireBreakdown, UltraTailParams, UltraTailProof,
+    UltraWireBreakdown, core_svp_bits_generic,
 };
 pub use tree_ajtai::{Q64SisNode, Q64TreeAjtai};
 
-use talon_math::config::{with_threads, ProverConfig};
+use talon_math::config::{ProverConfig, with_threads};
 use talon_math::field::q64::Q64Ext;
 
 /// Commit to a signed integer witness `w` of length `params.m_len`.
@@ -74,7 +74,9 @@ pub fn commit_one_hot(
     witness: &SparseOneHotWitness,
     cfg: &ProverConfig,
 ) -> KestrelCommitState {
-    with_threads(cfg.threads, || engine::commit_one_hot_inner(params, witness))
+    with_threads(cfg.threads, || {
+        engine::commit_one_hot_inner(params, witness)
+    })
 }
 
 /// Open a committed witness `w` at multilinear point `r` with claimed value `claim`.
@@ -86,7 +88,9 @@ pub fn open(
     claim: Q64Ext,
     cfg: &ProverConfig,
 ) -> KestrelProof {
-    with_threads(cfg.threads, || engine::open_inner(params, state, w, r, claim))
+    with_threads(cfg.threads, || {
+        engine::open_inner(params, state, w, r, claim)
+    })
 }
 
 /// Open a committed witness `w` with an external 32-byte Fiat-Shamir bridge seed.
@@ -149,11 +153,7 @@ pub fn verify_with_seed(
 }
 
 /// Commit to one half (`params.m_len / 2` scalars) for Split-Root composition.
-pub fn commit_half(
-    params: &KestrelParams,
-    w_half: &[i64],
-    cfg: &ProverConfig,
-) -> KestrelHalfState {
+pub fn commit_half(params: &KestrelParams, w_half: &[i64], cfg: &ProverConfig) -> KestrelHalfState {
     with_threads(cfg.threads, || engine::commit_half_inner(params, w_half))
 }
 
@@ -173,7 +173,6 @@ pub fn open_split(
 }
 
 /// Open a Split-Root witness `w = [left || right]` with an external 32-byte Fiat-Shamir bridge seed.
-#[allow(clippy::too_many_arguments)]
 pub fn open_split_with_seed(
     params: &KestrelParams,
     left_state: &KestrelHalfState,
@@ -213,7 +212,6 @@ pub fn verify_split(
 }
 
 /// Verify a Split-Root opening proof bound to an external 32-byte Fiat-Shamir bridge seed.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_split_with_seed(
     params: &KestrelParams,
     u_left: &Q64SisNode,
@@ -231,7 +229,6 @@ pub fn verify_split_with_seed(
 
 /// Open a primary [`SparseOneHotWitness`] together with auxiliary dense commitments in ONE single
 /// shared Kestrel opening proof (packing auxiliaries into Stage 0's unused power-of-2 tail).
-#[allow(clippy::too_many_arguments)]
 pub fn open_fused_one_hot_with_seed(
     main_params: &KestrelParams,
     main_state: &KestrelCommitState,
@@ -258,7 +255,6 @@ pub fn open_fused_one_hot_with_seed(
 /// Open a primary [`SparseOneHotWitness`] together with auxiliary dense commitments in one shared
 /// Kestrel opening proof, optionally widening Stage 0 via `overflow_next` when auxiliaries exceed
 /// Stage 0's free zero-padding.
-#[allow(clippy::too_many_arguments)]
 pub fn open_fused_one_hot_with_seed_ext(
     main_params: &KestrelParams,
     overflow_next: Option<&KestrelParams>,
@@ -285,7 +281,6 @@ pub fn open_fused_one_hot_with_seed_ext(
 }
 
 /// Verify a fused Stage-0 Kestrel proof binding `main_comm` and all `aux_items` simultaneously.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_fused_with_seed(
     main_params: &KestrelParams,
     main_comm: &KestrelCommitment,
@@ -310,7 +305,6 @@ pub fn verify_fused_with_seed(
 }
 
 /// Verify a fused Stage-0 Kestrel proof with optional Stage-0 widening via `overflow_next`.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_fused_with_seed_ext(
     main_params: &KestrelParams,
     overflow_next: Option<&KestrelParams>,
@@ -429,7 +423,11 @@ mod tests {
         let aux_m_len = 1usize << 18;
 
         let hot_indices: Vec<Vec<u16>> = (0..num_cols)
-            .map(|c| (0..t_len).map(|t| ((c * 5 + t * 3) % k_len) as u16).collect())
+            .map(|c| {
+                (0..t_len)
+                    .map(|t| ((c * 5 + t * 3) % k_len) as u16)
+                    .collect()
+            })
             .collect();
         let main_witness = SparseOneHotWitness {
             num_cols,
@@ -438,8 +436,12 @@ mod tests {
             hot_indices,
         };
         let main_dense = main_witness.to_dense_i64(main_m_len);
-        let aux1_w: Vec<i64> = (0..aux_m_len).map(|i| ((i * 7 + 3) % 19) as i64 - 9).collect();
-        let aux2_w: Vec<i64> = (0..aux_m_len).map(|i| ((i * 11 + 5) % 23) as i64 - 11).collect();
+        let aux1_w: Vec<i64> = (0..aux_m_len)
+            .map(|i| ((i * 7 + 3) % 19) as i64 - 9)
+            .collect();
+        let aux2_w: Vec<i64> = (0..aux_m_len)
+            .map(|i| ((i * 11 + 5) % 23) as i64 - 11)
+            .collect();
 
         let r_main: Vec<Q64Ext> = (0..18)
             .map(|i| Q64Ext {
@@ -566,34 +568,38 @@ mod tests {
             .unwrap_or_else(|e| panic!("overflow fused verify failed for {mode:?}: {e:?}"));
 
             // Forgery 1: tampered main claim
-            assert!(verify_fused_with_seed_ext(
-                &main_params,
-                Some(&overflow_next),
-                &main_state.commitment,
-                &r_main,
-                claim_main.add(Q64Ext::ONE),
-                &aux_v,
-                &decoded,
-                &ext_seed,
-                &cfg,
-            )
-            .is_err());
+            assert!(
+                verify_fused_with_seed_ext(
+                    &main_params,
+                    Some(&overflow_next),
+                    &main_state.commitment,
+                    &r_main,
+                    claim_main.add(Q64Ext::ONE),
+                    &aux_v,
+                    &decoded,
+                    &ext_seed,
+                    &cfg,
+                )
+                .is_err()
+            );
 
             // Forgery 2: tampered aux claim
             let mut bad_aux = aux_v;
             bad_aux[1].claim = claim_aux2.add(Q64Ext::ONE);
-            assert!(verify_fused_with_seed_ext(
-                &main_params,
-                Some(&overflow_next),
-                &main_state.commitment,
-                &r_main,
-                claim_main,
-                &bad_aux,
-                &decoded,
-                &ext_seed,
-                &cfg,
-            )
-            .is_err());
+            assert!(
+                verify_fused_with_seed_ext(
+                    &main_params,
+                    Some(&overflow_next),
+                    &main_state.commitment,
+                    &r_main,
+                    claim_main,
+                    &bad_aux,
+                    &decoded,
+                    &ext_seed,
+                    &cfg,
+                )
+                .is_err()
+            );
         }
     }
 }

@@ -8,11 +8,11 @@ use super::wire::*;
 use talon_math::config::{par_for_chunks_mut, par_join};
 use talon_math::field::q64::Q64Ext;
 use talon_math::projections::kane_nelson::{
-    absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y_q36, Kn32x32, KN_COMPLETENESS_FACTOR, KN_OUT,
+    KN_COMPLETENESS_FACTOR, KN_OUT, Kn32x32, absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y_q36,
 };
 use talon_math::ring::r64_q36::{
-    build_eq_table_q36_lsb, challenge_q36_ext4, challenge_q36_ext4_vec, prove_deg2_q36_small,
-    q36_sub, verify_deg2_q36, Challenge64, Q36Ext4, Q36_P, R64_D, R64_LOG_D,
+    Challenge64, Q36_P, Q36Ext4, R64_D, R64_LOG_D, build_eq_table_q36_lsb, challenge_q36_ext4,
+    challenge_q36_ext4_vec, prove_deg2_q36_small, q36_sub, verify_deg2_q36,
 };
 use talon_math::transcript::Transcript;
 
@@ -113,14 +113,23 @@ pub fn verify_precommit_compact_tail(
         tr.absorb_bytes(b"ct_u_init_hash", &h);
     }
     if proof.y_0.len() != KN_OUT {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: y_0 length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: y_0 length mismatch",
+        ));
     }
     let kn_0 = Kn32x32::sample(tr, b"ct_kn0", params.n_scalars);
     absorb_kn_y(b"ct_y0", &proof.y_0, tr);
-    let max_l2 = KN_COMPLETENESS_FACTOR
-        .checked_mul(params.beta_0)
-        .ok_or(VerifyError::NormBoundExceeded("compact_tail: beta_0 overflow"))?;
-    check_l2_bound(&proof.y_0, max_l2, "compact_tail: y_0 KN norm bound exceeded")?;
+    let max_l2 =
+        KN_COMPLETENESS_FACTOR
+            .checked_mul(params.beta_0)
+            .ok_or(VerifyError::NormBoundExceeded(
+                "compact_tail: beta_0 overflow",
+            ))?;
+    check_l2_bound(
+        &proof.y_0,
+        max_l2,
+        "compact_tail: y_0 KN norm bound exceeded",
+    )?;
     Ok(kn_0)
 }
 
@@ -212,18 +221,8 @@ pub fn prove_compact_tail(
         let gamma = challenge_q36_ext4(tr, b"ct_gam");
 
         let l_vec = build_compact_bridge_linear_vec(
-            st,
-            &cs,
-            &cur_r,
-            &alpha_b,
-            &alpha_bz,
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            &kn_w,
-            &eta_w,
-            gamma,
+            st, &cs, &cur_r, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &kn_next, &eta_next, &kn_w,
+            &eta_w, gamma,
         );
         let (bridge_sc, r_next) = prove_deg2_q36_small(&s_next, l_vec, tr, b"ct_sc");
 
@@ -293,24 +292,34 @@ pub fn verify_compact_tail(
     tr: &mut Transcript,
 ) -> Result<(), VerifyError> {
     if proof.stages.len() != params.stages.len() {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: stage count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: stage count mismatch",
+        ));
     }
     if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
         || proof.leaf_chunk_zs.len() != params.leaf_arity.saturating_sub(1)
     {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf chunk count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: leaf chunk count mismatch",
+        ));
     }
     if proof.leaf.len() != params.leaf_polys * R64_D {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: leaf length mismatch",
+        ));
     }
 
     for &s in &proof.limb_dots {
         if (s.unsigned_abs() as u128) > params.max_limb_dot {
-            return Err(VerifyError::NormBoundExceeded("compact_tail: limb dot exceeds no-wrap bound"));
+            return Err(VerifyError::NormBoundExceeded(
+                "compact_tail: limb dot exceeds no-wrap bound",
+            ));
         }
     }
     if !verify_limb_recombination_q64(&proof.limb_dots, claim_q64) {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: limb recombination mod q64 failed"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: limb recombination mod q64 failed",
+        ));
     }
     absorb_kn_y(b"ct_limbs", &proof.limb_dots, tr);
     let rhos = challenge_q36_ext4_vec(tr, b"ct_rhos", 16);
@@ -330,7 +339,9 @@ pub fn verify_compact_tail(
     let exp_b0 = eval_limb_linear_at(r_q64, &rhos, &cur_r)
         .add(gamma_0.mul(kn_0.eval_transpose_at_q36(&eta_0, &cur_r)));
     if final_b0 != exp_b0 {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: limb sumcheck final_b mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: limb sumcheck final_b mismatch",
+        ));
     }
 
     let mut cur_u = proof.u_init.clone();
@@ -345,7 +356,9 @@ pub fn verify_compact_tail(
         }
         if is_last {
             if st_proof.u_next_hash.is_none() || st_proof.u_next.kappa() != 0 {
-                return Err(VerifyError::CommitmentMismatch("compact_tail: missing flat leaf hash"));
+                return Err(VerifyError::CommitmentMismatch(
+                    "compact_tail: missing flat leaf hash",
+                ));
             }
         } else {
             let next_kappa = params.stages[idx + 1].k2;
@@ -359,7 +372,9 @@ pub fn verify_compact_tail(
             }
         }
         if st_proof.y_next.len() != KN_OUT || st_proof.y_w.len() != KN_OUT {
-            return Err(VerifyError::CommitmentMismatch("compact_tail: y length mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "compact_tail: y length mismatch",
+            ));
         }
         // CRIT-1: Absorb pre-challenge `u_z` strictly BEFORE sampling `fold_c`!
         st_proof.u_z.absorb_into(b"ct_uz", tr);
@@ -374,17 +389,28 @@ pub fn verify_compact_tail(
 
         let kn_next = Kn32x32::sample(tr, b"ct_kn_next", st.active_polys * R64_D);
         absorb_kn_y(b"ct_y_next", &st_proof.y_next, tr);
-        let max_l2 = KN_COMPLETENESS_FACTOR
-            .checked_mul(st.beta_next)
-            .ok_or(VerifyError::NormBoundExceeded("compact_tail: beta_next overflow"))?;
-        check_l2_bound(&st_proof.y_next, max_l2, "compact_tail: stage KN norm bound exceeded")?;
+        let max_l2 = KN_COMPLETENESS_FACTOR.checked_mul(st.beta_next).ok_or(
+            VerifyError::NormBoundExceeded("compact_tail: beta_next overflow"),
+        )?;
+        check_l2_bound(
+            &st_proof.y_next,
+            max_l2,
+            "compact_tail: stage KN norm bound exceeded",
+        )?;
 
         let kn_w = Kn32x32::sample(tr, b"ct_kn_w", st.n_i * R64_D);
         absorb_kn_y(b"ct_y_w", &st_proof.y_w, tr);
-        let max_l2_w = KN_COMPLETENESS_FACTOR
-            .checked_mul(st.beta_w)
-            .ok_or(VerifyError::NormBoundExceeded("compact_tail: beta_w overflow"))?;
-        check_l2_bound(&st_proof.y_w, max_l2_w, "compact_tail: stage y_w KN norm bound exceeded")?;
+        let max_l2_w =
+            KN_COMPLETENESS_FACTOR
+                .checked_mul(st.beta_w)
+                .ok_or(VerifyError::NormBoundExceeded(
+                    "compact_tail: beta_w overflow",
+                ))?;
+        check_l2_bound(
+            &st_proof.y_w,
+            max_l2_w,
+            "compact_tail: stage y_w KN norm bound exceeded",
+        )?;
 
         let eta_next = challenge_q36_ext4_vec(tr, b"ct_eta_n", KN_OUT);
         let eta_w = challenge_q36_ext4_vec(tr, b"ct_eta_w", KN_OUT);
@@ -411,22 +437,13 @@ pub fn verify_compact_tail(
             verify_deg2_q36(rhs, mu_next, &st_proof.bridge_sc, tr, b"ct_sc")
                 .map_err(VerifyError::SumcheckFailed)?;
         let exp_b = eval_compact_bridge_linear_at(
-            st,
-            &cs,
-            &cur_r,
-            &r_next,
-            &alpha_b,
-            &alpha_bz,
-            &alpha_a,
-            &alpha_z,
-            &kn_next,
-            &eta_next,
-            &kn_w,
-            &eta_w,
-            gamma,
+            st, &cs, &cur_r, &r_next, &alpha_b, &alpha_bz, &alpha_a, &alpha_z, &kn_next, &eta_next,
+            &kn_w, &eta_w, gamma,
         );
         if final_b != exp_b {
-            return Err(VerifyError::CommitmentMismatch("compact_tail: bridge sumcheck final_b mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "compact_tail: bridge sumcheck final_b mismatch",
+            ));
         }
 
         cur_u = st_proof.u_next.clone();
@@ -444,13 +461,21 @@ pub fn verify_compact_tail(
             ));
         }
     }
-    check_z_polys_canonical(&proof.leaf_chunk_zs, "compact_tail: non-canonical leaf_chunk_zs")?;
-    let exp_hash =
-        leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("compact_tail: missing leaf hash"))?;
+    check_z_polys_canonical(
+        &proof.leaf_chunk_zs,
+        "compact_tail: non-canonical leaf_chunk_zs",
+    )?;
+    let exp_hash = leaf_root_hash.ok_or(VerifyError::CommitmentMismatch(
+        "compact_tail: missing leaf hash",
+    ))?;
     tr.absorb_bytes(b"ct_lz_hash", &proof.leaf_z_hash);
 
     let cs_leaf = Challenge64::sample_vec(tr, b"ct_lc", ar.saturating_sub(1));
-    check_l2_bound(&proof.leaf, params.leaf_beta, "compact_tail: leaf norm exceeded")?;
+    check_l2_bound(
+        &proof.leaf,
+        params.leaf_beta,
+        "compact_tail: leaf norm exceeded",
+    )?;
 
     let log_sub = sub_polys.trailing_zeros() as usize;
     let log_ar = ar.trailing_zeros() as usize;
@@ -480,7 +505,9 @@ pub fn verify_compact_tail(
     full_nodes.push(u0);
     full_nodes.extend_from_slice(&proof.leaf_chunk_nodes);
     if hash_q36_nodes(b"ct_leaf_root", &full_nodes) != exp_hash {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Ajtai opening / hash mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: leaf Ajtai opening / hash mismatch",
+        ));
     }
 
     // Reconstruct z_0 = z_folded - sum_{j=1}^{ar-1} c_j z_j, verify pre-challenge digest & scalar claim
@@ -496,7 +523,9 @@ pub fn verify_compact_tail(
     full_zs.push(z0);
     full_zs.extend_from_slice(&proof.leaf_chunk_zs);
     if hash_z_polys_q36(b"ct_leaf_z", &full_zs) != proof.leaf_z_hash {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Z_j hash / opening mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: leaf Z_j hash / opening mismatch",
+        ));
     }
 
     let eq_coef = build_eq_table_q36_lsb(&cur_r[..R64_LOG_D]);
@@ -510,7 +539,9 @@ pub fn verify_compact_tail(
         z_claim = z_claim.add(eq_row[j].mul(z_at_coef));
     }
     if z_claim != cur_claim {
-        return Err(VerifyError::CommitmentMismatch("compact_tail: leaf Z_j evaluation mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "compact_tail: leaf Z_j evaluation mismatch",
+        ));
     }
 
     Ok(())

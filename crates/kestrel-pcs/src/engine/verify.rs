@@ -2,15 +2,13 @@
 
 use talon_math::config::par_join;
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb,
-    verify_deg2_q64, Challenge128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
+    Challenge128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb, challenge_q64_ext,
+    challenge_q64_ext_vec, eval_eq_q64_lsb, verify_deg2_q64,
 };
 use talon_math::projections::bin1::{
-    Bin1Proj256, Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT,
+    BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256,
 };
-use talon_math::projections::kane_nelson::{
-    absorb_kn_y, dot_eta_y, Kn32x32, KnProjection, KN_OUT,
-};
+use talon_math::projections::kane_nelson::{KN_OUT, Kn32x32, KnProjection, absorb_kn_y, dot_eta_y};
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{
@@ -18,9 +16,7 @@ use crate::bridge::{
     eval_bridge_linear_at_core, fold_tail_nodes, fold_tail_zs, hash_q64_nodes, hash_z_polys_q64,
 };
 use crate::error::VerifyError;
-use crate::gadget::{
-    check_bin1_norm, check_l2_and_linf_bound, is_canon_q64_ext, linf_norm_i64,
-};
+use crate::gadget::{check_bin1_norm, check_l2_and_linf_bound, is_canon_q64_ext, linf_norm_i64};
 use crate::params::{KestrelCommitment, KestrelParams, KestrelProof, TailMode};
 use crate::tail::compact32::{verify_compact32_tail, verify_precommit_compact32_tail};
 use crate::tail::compact36::{verify_compact_tail, verify_precommit_compact_tail};
@@ -61,7 +57,15 @@ pub fn verify_split_with_seed_inner(
     let comm = KestrelCommitment {
         root: u_left.clone(),
     };
-    verify_inner_impl(params, &comm, Some(u_right), r_query, claim, proof, extra_seed)
+    verify_inner_impl(
+        params,
+        &comm,
+        Some(u_right),
+        r_query,
+        claim,
+        proof,
+        extra_seed,
+    )
 }
 
 /// Verify a Multi-Stage KN-Reset Kestrel opening proof.
@@ -178,7 +182,9 @@ fn verify_inner_impl(
         let y1 = proof
             .stage1_y
             .as_ref()
-            .ok_or(VerifyError::InvalidDimension("missing stage1 KN projection"))?;
+            .ok_or(VerifyError::InvalidDimension(
+                "missing stage1 KN projection",
+            ))?;
         let sc1 = proof
             .stage1_sc
             .as_ref()
@@ -264,11 +270,16 @@ fn verify_inner_impl(
                     .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
                 stage0_ct_kn0 = Some(verify_precommit_compact_tail(ct_p, ct_proof, &mut tr)?);
             } else if let Some(ct32_p) = &params.compact32_tail {
-                let ct32_proof = proof
-                    .compact32_tail
-                    .as_ref()
-                    .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
-                stage0_ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
+                let ct32_proof =
+                    proof
+                        .compact32_tail
+                        .as_ref()
+                        .ok_or(VerifyError::InvalidDimension(
+                            "missing compact32 tail proof",
+                        ))?;
+                stage0_ct32_b0 = Some(verify_precommit_compact32_tail(
+                    ct32_p, ct32_proof, &mut tr,
+                )?);
             } else if let Some(ul_p) = &params.ultra_tail {
                 let ul_proof = proof
                     .ultra_tail
@@ -278,12 +289,13 @@ fn verify_inner_impl(
             }
             NextProj::None
         } else {
-            let is_flat_hash_last =
-                params.stages.len() == 1 && !params.tail.arities.is_empty();
+            let is_flat_hash_last = params.stages.len() == 1 && !params.tail.arities.is_empty();
             if is_flat_hash_last {
-                let h = st0_proof.u_next_hash.ok_or(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: missing flat tail hash",
-                ))?;
+                let h = st0_proof
+                    .u_next_hash
+                    .ok_or(VerifyError::CommitmentMismatch(
+                        "kestrel_reset: missing flat tail hash",
+                    ))?;
                 if st0_proof.u_next.kappa() != 0 {
                     return Err(VerifyError::CommitmentMismatch(
                         "kestrel_reset: unexpected u_next node with flat tail hash",
@@ -354,11 +366,11 @@ fn verify_inner_impl(
                     lay.active_polys * R128_D,
                     params.kn2_threshold,
                 );
-                let max_l2 = cfac
-                    .checked_mul(lay.beta_next)
-                    .ok_or(VerifyError::NormBoundExceeded(
-                        "kestrel_reset: stage KN norm bound overflow",
-                    ))?;
+                let max_l2 =
+                    cfac.checked_mul(lay.beta_next)
+                        .ok_or(VerifyError::NormBoundExceeded(
+                            "kestrel_reset: stage KN norm bound overflow",
+                        ))?;
                 check_l2_and_linf_bound(
                     &st0_proof.y_next,
                     max_l2,
@@ -377,14 +389,11 @@ fn verify_inner_impl(
                 ));
             }
             let seed_w = tr.challenge_seed(b"bin1_w_pi");
-            let bw = Bin1Proj256::try_from_seed_and_nonce(
-                seed_w,
-                st0_proof.y_w_nonce,
-                lay.r_i * R128_D,
-            )
-            .ok_or(VerifyError::NormBoundExceeded(
-                "kestrel_reset: stage0 y_w nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+            let bw =
+                Bin1Proj256::try_from_seed_and_nonce(seed_w, st0_proof.y_w_nonce, lay.r_i * R128_D)
+                    .ok_or(VerifyError::NormBoundExceeded(
+                        "kestrel_reset: stage0 y_w nonce exceeds BIN1_MAX_NONCE",
+                    ))?;
             tr.absorb_bytes(b"bin1_w_nonce", &st0_proof.y_w_nonce.to_le_bytes());
             absorb_kn_y(b"bin1_w_y", &st0_proof.y_w, &mut tr);
             check_bin1_norm(
@@ -407,7 +416,11 @@ fn verify_inner_impl(
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            Some(challenge_q64_ext_vec(
+                &mut tr,
+                b"alpha_b_r",
+                lay.kappa * R128_D,
+            ))
         } else {
             None
         };
@@ -513,7 +526,6 @@ fn verify_inner_impl(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_remaining_stages_and_tail(
     params: &KestrelParams,
     start_stage: usize,
@@ -577,11 +589,16 @@ pub(crate) fn verify_remaining_stages_and_tail(
                     .ok_or(VerifyError::InvalidDimension("missing compact tail proof"))?;
                 ct_kn0 = Some(verify_precommit_compact_tail(ct_p, ct_proof, &mut tr)?);
             } else if let Some(ct32_p) = &params.compact32_tail {
-                let ct32_proof = proof
-                    .compact32_tail
-                    .as_ref()
-                    .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
-                ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
+                let ct32_proof =
+                    proof
+                        .compact32_tail
+                        .as_ref()
+                        .ok_or(VerifyError::InvalidDimension(
+                            "missing compact32 tail proof",
+                        ))?;
+                ct32_b0 = Some(verify_precommit_compact32_tail(
+                    ct32_p, ct32_proof, &mut tr,
+                )?);
             } else if let Some(ul_p) = &params.ultra_tail {
                 let ul_proof = proof
                     .ultra_tail
@@ -667,11 +684,11 @@ pub(crate) fn verify_remaining_stages_and_tail(
                     lay.active_polys * R128_D,
                     params.kn2_threshold,
                 );
-                let max_l2 = cfac
-                    .checked_mul(lay.beta_next)
-                    .ok_or(VerifyError::NormBoundExceeded(
-                        "kestrel_reset: stage KN norm bound overflow",
-                    ))?;
+                let max_l2 =
+                    cfac.checked_mul(lay.beta_next)
+                        .ok_or(VerifyError::NormBoundExceeded(
+                            "kestrel_reset: stage KN norm bound overflow",
+                        ))?;
                 check_l2_and_linf_bound(
                     &st_proof.y_next,
                     max_l2,
@@ -690,14 +707,11 @@ pub(crate) fn verify_remaining_stages_and_tail(
                 ));
             }
             let seed_w = tr.challenge_seed(b"bin1_w_pi");
-            let bw = Bin1Proj256::try_from_seed_and_nonce(
-                seed_w,
-                st_proof.y_w_nonce,
-                lay.r_i * R128_D,
-            )
-            .ok_or(VerifyError::NormBoundExceeded(
-                "kestrel_reset: stage y_w nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+            let bw =
+                Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, lay.r_i * R128_D)
+                    .ok_or(VerifyError::NormBoundExceeded(
+                        "kestrel_reset: stage y_w nonce exceeds BIN1_MAX_NONCE",
+                    ))?;
             tr.absorb_bytes(b"bin1_w_nonce", &st_proof.y_w_nonce.to_le_bytes());
             absorb_kn_y(b"bin1_w_y", &st_proof.y_w, &mut tr);
             check_bin1_norm(
@@ -816,8 +830,12 @@ pub(crate) fn verify_remaining_stages_and_tail(
         let ct32_proof = proof
             .compact32_tail
             .as_ref()
-            .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
-        let b0 = ct32_b0.ok_or(VerifyError::InvalidDimension("missing compact32 tail bin1_0"))?;
+            .ok_or(VerifyError::InvalidDimension(
+                "missing compact32 tail proof",
+            ))?;
+        let b0 = ct32_b0.ok_or(VerifyError::InvalidDimension(
+            "missing compact32 tail bin1_0",
+        ))?;
         return verify_compact32_tail(ct32_p, &b0, &cur_r, cur_claim, ct32_proof, &mut tr);
     }
 
@@ -851,9 +869,12 @@ pub(crate) fn verify_remaining_stages_and_tail(
         let h0 = proof.flat_init_hash.ok_or(VerifyError::InvalidDimension(
             "missing flat_init_hash for zero-stage Fanned tail",
         ))?;
-        let sc0 = proof.flat_init_sc.as_ref().ok_or(VerifyError::InvalidDimension(
-            "missing flat_init_sc for zero-stage Fanned tail",
-        ))?;
+        let sc0 = proof
+            .flat_init_sc
+            .as_ref()
+            .ok_or(VerifyError::InvalidDimension(
+                "missing flat_init_sc for zero-stage Fanned tail",
+            ))?;
         tr.absorb_bytes(b"flat_init_hash", &h0);
         let alpha_u = challenge_q64_ext_vec(&mut tr, b"flat_init_alpha", kappa * R128_D);
         let gamma_0 = challenge_q64_ext(&mut tr, b"flat_init_gamma");
@@ -1026,11 +1047,9 @@ pub(crate) fn verify_remaining_stages_and_tail(
         let kn_t = Kn32x32::sample(&mut tr, b"tail_kn_pi", chunk_scalars);
         absorb_kn_y(b"tail_kn_y", &kn.y, &mut tr);
 
-        let max_l2 = 11u128
-            .checked_mul(params.tail.round_betas[rd_idx])
-            .ok_or(VerifyError::NormBoundExceeded(
-                "kestrel_reset: tail KN norm bound overflow",
-            ))?;
+        let max_l2 = 11u128.checked_mul(params.tail.round_betas[rd_idx]).ok_or(
+            VerifyError::NormBoundExceeded("kestrel_reset: tail KN norm bound overflow"),
+        )?;
         check_l2_and_linf_bound(&kn.y, max_l2, "kestrel_reset: tail KN norm bound exceeded")?;
 
         let eta_t = challenge_q64_ext_vec(&mut tr, b"tail_kn_eta", KN_OUT);
@@ -1048,9 +1067,8 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .add(gamma_t.mul(dot_eta_y(&eta_t, &kn.y)))
             .add(g2.mul(cur_u.dot_q64_ext(&alpha_u)));
         let mu_sub = chunk_scalars.trailing_zeros() as usize;
-        let (r_new, final_a, final_b) =
-            verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
-                .map_err(VerifyError::SumcheckFailed)?;
+        let (r_new, final_a, final_b) = verify_deg2_q64(rhs, mu_sub, &kn.sc, &mut tr, b"tail_sc")
+            .map_err(VerifyError::SumcheckFailed)?;
 
         // Expected `final_b = eq(r_poly_rest, r_new_poly) * <eq(r_new_coeff), alpha_z> + gamma_t * (Pi_t^T eta_t)~(r_new) + gamma_t^2 * (A_rd^T alpha_u)~(r_new)`
         let r_poly_rest = &cur_r[R128_LOG_D..R128_LOG_D + log_sub];
@@ -1063,9 +1081,7 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .mul(az_new.finalize())
             .add(gamma_t.mul(kn_t.eval_transpose_at_q64(&eta_t, &r_new)))
             .add(
-                g2.mul(
-                    params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new),
-                ),
+                g2.mul(params.tail.flat_round_mats[rd_idx].eval_transpose_at_q64(&alpha_u, &r_new)),
             );
         if final_b != expected_b {
             return Err(VerifyError::CommitmentMismatch(

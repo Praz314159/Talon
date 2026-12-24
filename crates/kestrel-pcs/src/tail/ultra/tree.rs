@@ -4,11 +4,13 @@
 use std::sync::Arc;
 
 use talon_math::config::{num_threads, par_map_range};
-use talon_math::ring::r64_q32::{q32_from_i64, PartialNtt64Q32, Q32Ext8, SlotAcc64Q32, Q32_P};
+use talon_math::ring::r64_q32::{PartialNtt64Q32, Q32_P, Q32Ext8, SlotAcc64Q32, q32_from_i64};
 use talon_math::ring::r64_q36::{R64_D, R64_SLOTS};
 use talon_math::transcript::Shake256;
 
 use crate::tail::Q32SisNode;
+
+type Q32AjtaiRow = (Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>);
 
 /// Arbitrary-width flat unstructured Module-SIS commitment matrix over
 /// $R_{64} = \Z_{q_{32}}[X]/(X^{64} + 1)$ (pure flat $\mathsf{MSIS}$, zero Tree-vSIS levels).
@@ -108,7 +110,7 @@ impl Q32TruncatedTreeAjtai {
         k_start: usize,
         count: usize,
         n_polys: usize,
-    ) -> Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> {
+    ) -> Vec<Q32AjtaiRow> {
         debug_assert!((1..=8).contains(&count));
         const PREFIX: &[u8; 25] = b"KESTREL_Q32_TRUNC_ROW_V1:";
         let dom_le = domain_id.to_le_bytes();
@@ -230,7 +232,7 @@ impl Q32TruncatedTreeAjtai {
             } else {
                 (0..tasks.len()).map(run_task).collect()
             };
-            let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
+            let mut mats: Vec<Q32AjtaiRow> = specs
                 .iter()
                 .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
                 .collect();
@@ -269,7 +271,7 @@ impl Q32TruncatedTreeAjtai {
         } else {
             (0..tasks.len()).map(run_row).collect()
         };
-        let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
+        let mut mats: Vec<Q32AjtaiRow> = specs
             .iter()
             .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
             .collect();
@@ -385,7 +387,8 @@ impl Q32TruncatedTreeAjtai {
             if let Some(avx) =
                 talon_math::arch::avx512::Avx512Q64Token::try_new().filter(|_| len <= 4_000_000)
             {
-                let dots = avx.q32ext8_eval_row_slots(&weights[..len], &self.a_k0[base..base + len]);
+                let dots =
+                    avx.q32ext8_eval_row_slots(&weights[..len], &self.a_k0[base..base + len]);
                 let mut row_tot = Q32Ext8::ZERO;
                 for s in 0..R64_SLOTS {
                     row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dots[s]));
@@ -453,7 +456,10 @@ mod tests {
     fn test_setup_batch_bit_exact_vs_scalar() {
         let ntt = Arc::new(PartialNtt64Q32::new());
         let seed = [0x5Cu8; 32];
-        let specs = [(0xC28A_0000u64, 10usize, 17usize), (0xC28A_0001u64, 1usize, 9usize)];
+        let specs = [
+            (0xC28A_0000u64, 10usize, 17usize),
+            (0xC28A_0001u64, 1usize, 9usize),
+        ];
         let batch = Q32TruncatedTreeAjtai::setup_batch(&ntt, &seed, &specs);
         for (mat, &(dom, kappa, np)) in batch.iter().zip(&specs) {
             assert_eq!(mat.kappa, kappa);

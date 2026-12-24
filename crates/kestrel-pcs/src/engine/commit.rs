@@ -1,7 +1,7 @@
 //! Kestrel PCS commitment routines (`commit_inner`, `commit_half_inner`, `commit_one_hot_inner`).
 
 use crate::bridge::{
-    commit_2tier_stage, commit_2tier_stage_half, commit_2tier_stage_one_hot, SparseOneHotWitness,
+    SparseOneHotWitness, commit_2tier_stage, commit_2tier_stage_half, commit_2tier_stage_one_hot,
 };
 use crate::params::{KestrelCommitState, KestrelCommitment, KestrelParams};
 use crate::tree_ajtai::Q64SisNode;
@@ -36,7 +36,10 @@ pub struct KestrelHalfState {
 
 /// Commit to the left half (`m_len / 2` scalars) of a Split-Root `KestrelResetPcs` witness.
 pub fn commit_half_inner(params: &KestrelParams, w_half: &[i64]) -> KestrelHalfState {
-    let st0 = params.stages.first().expect("split-root requires at least 1 2-tier stage");
+    let st0 = params
+        .stages
+        .first()
+        .expect("split-root requires at least 1 2-tier stage");
     let (root, stage0_t_hat_a, stage0_t_hat_b) = commit_2tier_stage_half(st0, w_half);
     KestrelHalfState {
         root,
@@ -52,7 +55,10 @@ pub fn combine_half_states_inner(
     left: KestrelHalfState,
     right: KestrelHalfState,
 ) -> KestrelCommitState {
-    let st0 = params.stages.first().expect("combine_half_states requires at least 1 2-tier stage");
+    let st0 = params
+        .stages
+        .first()
+        .expect("combine_half_states requires at least 1 2-tier stage");
     let mut stage0_t_hat_a = left.stage0_t_hat_a;
     stage0_t_hat_a.extend_from_slice(&right.stage0_t_hat_a);
     let mut stage0_t_hat_b = left.stage0_t_hat_b;
@@ -85,4 +91,3 @@ pub fn commit_one_hot_inner(
         commit_inner(params, &w)
     }
 }
-

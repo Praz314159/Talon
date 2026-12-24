@@ -139,7 +139,9 @@ pub struct ExtAcc {
 }
 
 impl ExtAcc {
-    pub const ZERO: Self = Self { c: [0; MAX_EXT_DEG] };
+    pub const ZERO: Self = Self {
+        c: [0; MAX_EXT_DEG],
+    };
 
     #[inline(always)]
     pub fn add_assign(&mut self, rhs: ExtElem, _deg: usize) {
@@ -173,10 +175,22 @@ impl ExtAcc {
             let ap = self.c.as_mut_ptr();
             let bp = rhs.c.as_ptr();
             vst1q_u64(ap, vaddq_u64(vld1q_u64(ap), vld1q_u64(bp)));
-            vst1q_u64(ap.add(2), vaddq_u64(vld1q_u64(ap.add(2)), vld1q_u64(bp.add(2))));
-            vst1q_u64(ap.add(4), vaddq_u64(vld1q_u64(ap.add(4)), vld1q_u64(bp.add(4))));
-            vst1q_u64(ap.add(6), vaddq_u64(vld1q_u64(ap.add(6)), vld1q_u64(bp.add(6))));
-            vst1q_u64(ap.add(8), vaddq_u64(vld1q_u64(ap.add(8)), vld1q_u64(bp.add(8))));
+            vst1q_u64(
+                ap.add(2),
+                vaddq_u64(vld1q_u64(ap.add(2)), vld1q_u64(bp.add(2))),
+            );
+            vst1q_u64(
+                ap.add(4),
+                vaddq_u64(vld1q_u64(ap.add(4)), vld1q_u64(bp.add(4))),
+            );
+            vst1q_u64(
+                ap.add(6),
+                vaddq_u64(vld1q_u64(ap.add(6)), vld1q_u64(bp.add(6))),
+            );
+            vst1q_u64(
+                ap.add(8),
+                vaddq_u64(vld1q_u64(ap.add(8)), vld1q_u64(bp.add(8))),
+            );
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -201,9 +215,15 @@ impl ExtAcc {
             let b2 = vld1q_u32(bp.add(8));
             vst1q_u64(ap, vmlal_u32(vld1q_u64(ap), vget_low_u32(b0), vs2));
             vst1q_u64(ap.add(2), vmlal_high_u32(vld1q_u64(ap.add(2)), b0, vs4));
-            vst1q_u64(ap.add(4), vmlal_u32(vld1q_u64(ap.add(4)), vget_low_u32(b1), vs2));
+            vst1q_u64(
+                ap.add(4),
+                vmlal_u32(vld1q_u64(ap.add(4)), vget_low_u32(b1), vs2),
+            );
             vst1q_u64(ap.add(6), vmlal_high_u32(vld1q_u64(ap.add(6)), b1, vs4));
-            vst1q_u64(ap.add(8), vmlal_u32(vld1q_u64(ap.add(8)), vget_low_u32(b2), vs2));
+            vst1q_u64(
+                ap.add(8),
+                vmlal_u32(vld1q_u64(ap.add(8)), vget_low_u32(b2), vs2),
+            );
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -234,7 +254,9 @@ impl ExtAcc {
 }
 
 impl ExtElem {
-    pub const ZERO: Self = Self { c: [0; MAX_EXT_DEG] };
+    pub const ZERO: Self = Self {
+        c: [0; MAX_EXT_DEG],
+    };
 
     #[inline(always)]
     pub fn one() -> Self {
@@ -828,9 +850,18 @@ impl ExtElem {
 
             macro_rules! add_odd_x_odd {
                 ($base:expr, $a2:expr, $a4:expr) => {{
-                    vst1q_u64(ep.add($base), vmlal_u32(vld1q_u64(ep.add($base)), bo0_lo, $a2));
-                    vst1q_u64(ep.add($base + 2), vmlal_high_u32(vld1q_u64(ep.add($base + 2)), bo0, $a4));
-                    vst1q_u64(ep.add($base + 4), vmlal_u32(vld1q_u64(ep.add($base + 4)), bo1, $a2));
+                    vst1q_u64(
+                        ep.add($base),
+                        vmlal_u32(vld1q_u64(ep.add($base)), bo0_lo, $a2),
+                    );
+                    vst1q_u64(
+                        ep.add($base + 2),
+                        vmlal_high_u32(vld1q_u64(ep.add($base + 2)), bo0, $a4),
+                    );
+                    vst1q_u64(
+                        ep.add($base + 4),
+                        vmlal_u32(vld1q_u64(ep.add($base + 4)), bo1, $a2),
+                    );
                 }};
             }
             macro_rules! add_even_row {
@@ -838,11 +869,23 @@ impl ExtElem {
                     let a2 = vdup_n_u32(self.c[2 * $k]);
                     let a4 = vdupq_n_u32(self.c[2 * $k]);
                     vst1q_u64(ep.add($k), vmlal_u32(vld1q_u64(ep.add($k)), be0_lo, a2));
-                    vst1q_u64(ep.add($k + 2), vmlal_high_u32(vld1q_u64(ep.add($k + 2)), be0, a4));
-                    vst1q_u64(ep.add($k + 4), vmlal_u32(vld1q_u64(ep.add($k + 4)), be1, a2));
+                    vst1q_u64(
+                        ep.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(ep.add($k + 2)), be0, a4),
+                    );
+                    vst1q_u64(
+                        ep.add($k + 4),
+                        vmlal_u32(vld1q_u64(ep.add($k + 4)), be1, a2),
+                    );
                     vst1q_u64(op.add($k), vmlal_u32(vld1q_u64(op.add($k)), bo0_lo, a2));
-                    vst1q_u64(op.add($k + 2), vmlal_high_u32(vld1q_u64(op.add($k + 2)), bo0, a4));
-                    vst1q_u64(op.add($k + 4), vmlal_u32(vld1q_u64(op.add($k + 4)), bo1, a2));
+                    vst1q_u64(
+                        op.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(op.add($k + 2)), bo0, a4),
+                    );
+                    vst1q_u64(
+                        op.add($k + 4),
+                        vmlal_u32(vld1q_u64(op.add($k + 4)), bo1, a2),
+                    );
                 }};
             }
             macro_rules! add_odd_row {
@@ -850,8 +893,14 @@ impl ExtElem {
                     let a2 = vdup_n_u32(self.c[2 * $k + 1]);
                     let a4 = vdupq_n_u32(self.c[2 * $k + 1]);
                     vst1q_u64(op.add($k), vmlal_u32(vld1q_u64(op.add($k)), be0_lo, a2));
-                    vst1q_u64(op.add($k + 2), vmlal_high_u32(vld1q_u64(op.add($k + 2)), be0, a4));
-                    vst1q_u64(op.add($k + 4), vmlal_u32(vld1q_u64(op.add($k + 4)), be1, a2));
+                    vst1q_u64(
+                        op.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(op.add($k + 2)), be0, a4),
+                    );
+                    vst1q_u64(
+                        op.add($k + 4),
+                        vmlal_u32(vld1q_u64(op.add($k + 4)), be1, a2),
+                    );
                     add_odd_x_odd!($k + 1, a2, a4);
                 }};
             }
@@ -930,10 +979,16 @@ impl ExtElem {
                     let a2 = vdup_n_u32(ak);
                     let a4 = vdupq_n_u32(ak);
                     vst1q_u64(ep.add($k), vmlal_u32(vld1q_u64(ep.add($k)), be0_lo, a2));
-                    vst1q_u64(ep.add($k + 2), vmlal_high_u32(vld1q_u64(ep.add($k + 2)), be0, a4));
+                    vst1q_u64(
+                        ep.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(ep.add($k + 2)), be0, a4),
+                    );
                     e_arr[$k + 4] += (ak as u64) * b8;
                     vst1q_u64(op.add($k), vmlal_u32(vld1q_u64(op.add($k)), bo0_lo, a2));
-                    vst1q_u64(op.add($k + 2), vmlal_high_u32(vld1q_u64(op.add($k + 2)), bo0, a4));
+                    vst1q_u64(
+                        op.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(op.add($k + 2)), bo0, a4),
+                    );
                 }};
             }
             macro_rules! add_odd_row9 {
@@ -942,10 +997,19 @@ impl ExtElem {
                     let a2 = vdup_n_u32(ak);
                     let a4 = vdupq_n_u32(ak);
                     vst1q_u64(op.add($k), vmlal_u32(vld1q_u64(op.add($k)), be0_lo, a2));
-                    vst1q_u64(op.add($k + 2), vmlal_high_u32(vld1q_u64(op.add($k + 2)), be0, a4));
+                    vst1q_u64(
+                        op.add($k + 2),
+                        vmlal_high_u32(vld1q_u64(op.add($k + 2)), be0, a4),
+                    );
                     o_arr[$k + 4] += (ak as u64) * b8;
-                    vst1q_u64(ep.add($k + 1), vmlal_u32(vld1q_u64(ep.add($k + 1)), bo0_lo, a2));
-                    vst1q_u64(ep.add($k + 3), vmlal_high_u32(vld1q_u64(ep.add($k + 3)), bo0, a4));
+                    vst1q_u64(
+                        ep.add($k + 1),
+                        vmlal_u32(vld1q_u64(ep.add($k + 1)), bo0_lo, a2),
+                    );
+                    vst1q_u64(
+                        ep.add($k + 3),
+                        vmlal_high_u32(vld1q_u64(ep.add($k + 3)), bo0, a4),
+                    );
                 }};
             }
 
@@ -1084,7 +1148,14 @@ mod tests {
             ExtFieldParams::F_59393,
         ] {
             // Test 64-bit & 32-bit Barrett reductions on edge values
-            for &x in &[0u64, 1, fp.p as u64 - 1, fp.p as u64, 1_000_000_007, (1u64 << 47) - 13] {
+            for &x in &[
+                0u64,
+                1,
+                fp.p as u64 - 1,
+                fp.p as u64,
+                1_000_000_007,
+                (1u64 << 47) - 13,
+            ] {
                 assert_eq!(fp.reduce_u64(x), (x % fp.p as u64) as u32);
             }
             for &x in &[0u32, 1, fp.p - 1, fp.p, (fp.p - 1) * (fp.p - 1), u32::MAX] {

@@ -126,7 +126,11 @@ impl<'a> DeferredSknState<'a> {
             a2_acc.add_assign(av2.mul(wv2, fp), fp.deg);
             a3_acc.add_assign(av3.mul(wv3, fp), fp.deg);
         }
-        (a0_acc.finalize(fp), a2_acc.finalize(fp), a3_acc.finalize(fp))
+        (
+            a0_acc.finalize(fp),
+            a2_acc.finalize(fp),
+            a3_acc.finalize(fp),
+        )
     }
 
     /// Fold the current upper-stage round with challenge `r`, transitioning cleanly to Stage `t - 1`
@@ -139,10 +143,18 @@ impl<'a> DeferredSknState<'a> {
         for i in 0..half {
             let av0 = self.a_tbl[i];
             let av1 = self.a_tbl[i + half];
-            self.a_tbl[i] = if av0 == av1 { av0 } else { av0.add(r.mul(av1.sub(av0, fp), fp), fp) };
+            self.a_tbl[i] = if av0 == av1 {
+                av0
+            } else {
+                av0.add(r.mul(av1.sub(av0, fp), fp), fp)
+            };
             let wv0 = self.w_tbl[i];
             let wv1 = self.w_tbl[i + half];
-            self.w_tbl[i] = if wv0 == wv1 { wv0 } else { wv0.add(r.mul(wv1.sub(wv0, fp), fp), fp) };
+            self.w_tbl[i] = if wv0 == wv1 {
+                wv0
+            } else {
+                wv0.add(r.mul(wv1.sub(wv0, fp), fp), fp)
+            };
         }
         self.a_tbl.truncate(half);
         self.w_tbl.truncate(half);
@@ -182,9 +194,7 @@ impl<'a> DeferredSknState<'a> {
 
                 let mut next_a = vec![ExtElem::ZERO; row_len];
                 if raw_tbl.len() >= 65536 {
-                    let nt = crate::config::num_threads()
-                        .min(row_len / 256)
-                        .max(1);
+                    let nt = crate::config::num_threads().min(row_len / 256).max(1);
                     let ch = row_len.div_ceil(nt);
                     let eq_ref = &eq_outer;
                     crate::config::par_scope(|s| {
@@ -203,7 +213,8 @@ impl<'a> DeferredSknState<'a> {
                                     let c0 = col_start + off;
                                     for o in 0..m_outer {
                                         let eq_o = eq_ref[o];
-                                        let src_row = &raw_tbl[o * row_len + c0..o * row_len + c0 + tlen];
+                                        let src_row =
+                                            &raw_tbl[o * row_len + c0..o * row_len + c0 + tlen];
                                         for loc in 0..tlen {
                                             let val = src_row[loc];
                                             if val != 0 {
@@ -257,4 +268,3 @@ impl<'a> DeferredSknState<'a> {
         w0
     }
 }
-

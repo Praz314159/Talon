@@ -238,27 +238,30 @@ pub fn prove_deg2_q64_small(
     let mut nb_buf: Vec<Q64Ext> = Vec::new();
     for _rd in 1..mu {
         let half = a.len() / 2;
-        let eval_rk = |start: usize, end: usize, a_ref: &[Q64Ext], b_ref: &[Q64Ext]| -> (Q64Ext, Q64Ext) {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx {
-                return unsafe {
-                    crate::arch::avx512::x86::sumcheck_roundk_eval_avx512(a_ref, b_ref, start, end)
-                };
-            }
-            let mut g0_acc = Q64ExtAcc::ZERO;
-            let mut g2_acc = Q64ExtAcc::ZERO;
-            for i in start..end {
-                let a0 = a_ref[2 * i];
-                let a1 = a_ref[2 * i + 1];
-                let b0 = b_ref[2 * i];
-                let b1 = b_ref[2 * i + 1];
-                g0_acc.add_mul(a0, b0);
-                let a2 = a1.add(a1).sub(a0);
-                let b2 = b1.add(b1).sub(b0);
-                g2_acc.add_mul(a2, b2);
-            }
-            (g0_acc.finalize(), g2_acc.finalize())
-        };
+        let eval_rk =
+            |start: usize, end: usize, a_ref: &[Q64Ext], b_ref: &[Q64Ext]| -> (Q64Ext, Q64Ext) {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx {
+                    return unsafe {
+                        crate::arch::avx512::x86::sumcheck_roundk_eval_avx512(
+                            a_ref, b_ref, start, end,
+                        )
+                    };
+                }
+                let mut g0_acc = Q64ExtAcc::ZERO;
+                let mut g2_acc = Q64ExtAcc::ZERO;
+                for i in start..end {
+                    let a0 = a_ref[2 * i];
+                    let a1 = a_ref[2 * i + 1];
+                    let b0 = b_ref[2 * i];
+                    let b1 = b_ref[2 * i + 1];
+                    g0_acc.add_mul(a0, b0);
+                    let a2 = a1.add(a1).sub(a0);
+                    let b2 = b1.add(b1).sub(b0);
+                    g2_acc.add_mul(a2, b2);
+                }
+                (g0_acc.finalize(), g2_acc.finalize())
+            };
         let (g0, g2) = if nt > 1 && half >= 4096 {
             let n_chunks = (nt * 2).min(half / 1024).max(1);
             let chunk = half.div_ceil(n_chunks);
@@ -288,7 +291,11 @@ pub fn prove_deg2_q64_small(
         rounds.push(SumcheckRoundDeg2Q64 { g0, g2 });
         chs.push(r);
 
-        let fold_rk = |base: usize, a_ch: &mut [Q64Ext], b_ch: &mut [Q64Ext], a_ref: &[Q64Ext], b_ref: &[Q64Ext]| {
+        let fold_rk = |base: usize,
+                       a_ch: &mut [Q64Ext],
+                       b_ch: &mut [Q64Ext],
+                       a_ref: &[Q64Ext],
+                       b_ref: &[Q64Ext]| {
             #[cfg(target_arch = "x86_64")]
             if use_avx {
                 unsafe {
@@ -400,4 +407,3 @@ pub fn verify_deg2_q64(
     proof.final_a.absorb_into(label, tr);
     Ok((chs, proof.final_a, proof.final_b))
 }
-

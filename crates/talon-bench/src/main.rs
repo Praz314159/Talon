@@ -13,20 +13,20 @@
 use std::time::Instant;
 
 use kestrel_bin::{
-    commit_with_profile as bin_commit_prof, open_with_profile as bin_open_prof,
-    verify as bin_verify, BinaryWitness, KestrelBinParams,
+    BinaryWitness, KestrelBinParams, commit_with_profile as bin_commit_prof,
+    open_with_profile as bin_open_prof, verify as bin_verify,
 };
 use kestrel_pcs::{
-    commit as pcs_commit, decompose_i32_poly_b16, gadget_b16_point_i32, open as pcs_open,
-    verify as pcs_verify, KestrelParams, KestrelProfile, TailMode,
+    KestrelParams, KestrelProfile, TailMode, commit as pcs_commit, decompose_i32_poly_b16,
+    gadget_b16_point_i32, open as pcs_open, verify as pcs_verify,
 };
 use peregrine::{
-    EpochProof, FalconSignature, Peregrine, StreamingProof, StreamingTargets, FALCON_N, FALCON_Q,
+    EpochProof, FALCON_N, FALCON_Q, FalconSignature, Peregrine, StreamingProof, StreamingTargets,
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
-use talon_math::field::f2_162::{eval_mle_f2_162_lsb, F2_162};
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
+use talon_math::field::f2_162::{F2_162, eval_mle_f2_162_lsb};
+use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
 use talon_math::ring::s648::{has_avx512bw, pack_witness_f2_to_s648};
 use talon_math::transcript::FastPrng;
 
@@ -71,7 +71,9 @@ fn parse_cli() -> Cli {
                     "compact32" => TailMode::Compact32,
                     "tucked" | "ultra" => TailMode::Tucked,
                     other => {
-                        eprintln!("Unknown --tail '{other}' (expected fanned|tucked|compact36|compact32)");
+                        eprintln!(
+                            "Unknown --tail '{other}' (expected fanned|tucked|compact36|compact32)"
+                        );
                         std::process::exit(2);
                     }
                 };
@@ -253,9 +255,8 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
                 TailMode::Tucked => "Tucked   ",
             };
             let t_su = Instant::now();
-            let params = KestrelParams::setup_with_tail_mode(
-                &seed, m_len, profile, ell_w, None, mode,
-            );
+            let params =
+                KestrelParams::setup_with_tail_mode(&seed, m_len, profile, ell_w, None, mode);
             let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
@@ -283,7 +284,12 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
                 pq_bits,
                 (bytes.len() as f64) / 1024.0,
                 (bd.stage_nodes_bytes + bd.stage_kn_bytes + bd.stage_sc_bytes) as f64 / 1024.0,
-                (bd.tail_nodes_bytes + bd.tail_z_bytes + bd.tail_kn_bytes + bd.tail_sc_bytes + bd.leaf_bytes) as f64 / 1024.0,
+                (bd.tail_nodes_bytes
+                    + bd.tail_z_bytes
+                    + bd.tail_kn_bytes
+                    + bd.tail_sc_bytes
+                    + bd.leaf_bytes) as f64
+                    / 1024.0,
                 su_ms,
                 cm_ms,
                 op_ms,
@@ -453,19 +459,43 @@ fn bench_bin_v2(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool, tai
     );
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<2, 3>("V2-3p-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
+            run_bin_case::<2, 3>(
+                "V2-3p-P160",
+                mu,
+                KestrelProfile::Profile160,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<2, 2>("V2-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
+            run_bin_case::<2, 2>(
+                "V2-P160",
+                mu,
+                KestrelProfile::Profile160,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<2, 2>("V2-P128", mu, KestrelProfile::Profile128, tail, cfg, packed, prof);
+            run_bin_case::<2, 2>(
+                "V2-P128",
+                mu,
+                KestrelProfile::Profile128,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
 }
@@ -478,19 +508,43 @@ fn bench_bin_r1(cfg: &ProverConfig, max_mu: usize, packed: bool, prof: bool, tai
     );
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 3>("R1-3p-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
+            run_bin_case::<1, 3>(
+                "R1-3p-P160",
+                mu,
+                KestrelProfile::Profile160,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 2>("R1-2p-P160", mu, KestrelProfile::Profile160, tail, cfg, packed, prof);
+            run_bin_case::<1, 2>(
+                "R1-2p-P160",
+                mu,
+                KestrelProfile::Profile160,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
     println!("---");
     for &mu in &[20usize, 22, 23, 24] {
         if mu <= max_mu {
-            run_bin_case::<1, 2>("R1-2p-P128", mu, KestrelProfile::Profile128, tail, cfg, packed, prof);
+            run_bin_case::<1, 2>(
+                "R1-2p-P128",
+                mu,
+                KestrelProfile::Profile128,
+                tail,
+                cfg,
+                packed,
+                prof,
+            );
         }
     }
 }
@@ -749,7 +803,9 @@ fn main() {
             bench_peregrine(&cfg, cli.max_mu, cli.profile, Some(cli.tail));
         }
         other => {
-            eprintln!("Unknown --suite '{other}' (expected pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all)");
+            eprintln!(
+                "Unknown --suite '{other}' (expected pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all)"
+            );
             std::process::exit(2);
         }
     }

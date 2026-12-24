@@ -431,7 +431,6 @@ impl GlNttPlan {
     }
 }
 
-
 // =============================================================================
 // 3. Fast Branchless 2048-Point Goldilocks NTT for Exact `Q64Ext x i16` Adjoint
 // =============================================================================
@@ -503,7 +502,12 @@ impl GlNtt2048 {
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             unsafe {
-                crate::arch::avx512::x86::gl_ntt2048_avx512(a, &self.bit_rev, &self.fwd_roots, None);
+                crate::arch::avx512::x86::gl_ntt2048_avx512(
+                    a,
+                    &self.bit_rev,
+                    &self.fwd_roots,
+                    None,
+                );
             }
             return;
         }
@@ -590,7 +594,10 @@ impl GlNtt2048 {
         buf
     }
 
-    pub fn finish_q64_ext(&self, acc: &mut [[u64; GL_N2048]; 4]) -> [crate::field::q64::Q64Ext; crate::ring::s648::S648_D] {
+    pub fn finish_q64_ext(
+        &self,
+        acc: &mut [[u64; GL_N2048]; 4],
+    ) -> [crate::field::q64::Q64Ext; crate::ring::s648::S648_D] {
         for k in 0..4 {
             self.inverse(&mut acc[k]);
         }
@@ -598,7 +605,11 @@ impl GlNtt2048 {
         let p_gl = GOLDILOCKS_P as i128;
         #[inline(always)]
         fn gl_centered(v: u64, half_gl: u64, p_gl: i128) -> i128 {
-            if v > half_gl { (v as i128) - p_gl } else { v as i128 }
+            if v > half_gl {
+                (v as i128) - p_gl
+            } else {
+                v as i128
+            }
         }
         #[inline(always)]
         fn q_from_i128(v: i128) -> u64 {
@@ -606,7 +617,11 @@ impl GlNtt2048 {
                 crate::field::q64::q_reduce128(v as u128)
             } else {
                 let r = crate::field::q64::q_reduce128(v.unsigned_abs());
-                if r == 0 { 0 } else { crate::field::q64::Q64_P - r }
+                if r == 0 {
+                    0
+                } else {
+                    crate::field::q64::Q64_P - r
+                }
             }
         }
         let mut out = [crate::field::q64::Q64Ext::ZERO; crate::ring::s648::S648_D];
@@ -630,4 +645,3 @@ impl Default for GlNtt2048 {
         Self::new()
     }
 }
-

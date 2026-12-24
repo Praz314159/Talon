@@ -4,8 +4,8 @@ use super::params::*;
 use super::tree::Q36SisNode;
 
 use talon_math::projections::kane_nelson::KN_OUT;
-use talon_math::ring::r64_q36::{Q36Ext4, SumcheckProofDeg2Q36, R64_D};
-use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
+use talon_math::ring::r64_q36::{Q36Ext4, R64_D, SumcheckProofDeg2Q36};
+use talon_math::wire::{ByteReader, ByteWriter, golomb_rice_i64_bytes};
 
 use crate::error::VerifyError;
 

@@ -27,12 +27,12 @@ mod tests;
 pub mod wire;
 
 use kestrel_pcs::{
-    linf_norm_i64, KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile,
-    KestrelProof, Q64SisNode, TailMode,
+    KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode,
+    TailMode, linf_norm_i64,
 };
 use talon_math::config::{num_threads, par_scope};
 use talon_math::field::goldilocks::GlNttPlan;
-use talon_math::field::q64::{Q64Ext, SumcheckRoundDeg2Q64, Q64_P};
+use talon_math::field::q64::{Q64_P, Q64Ext, SumcheckRoundDeg2Q64};
 use talon_math::projections::bin1::BIN1_2L_NORM_SQ_NUM;
 use talon_math::projections::kane_nelson::checked_l2_norm_sq_i64;
 use talon_math::ring::ntt::NttPlan;
@@ -185,7 +185,6 @@ pub(crate) fn check_bin1_2l_norm(y: &[i64], beta: u128) -> Result<(), VerifyErro
     Ok(())
 }
 
-
 /// 9-round degree-2 offload batching proof aligning `W_sig(r_sig, ·)` and `H(r_sig, ·)`
 /// at a single shared 9-bit point `r_b` (`288 + 32 = 320` wire bytes).
 #[derive(Clone, Debug)]
@@ -290,7 +289,7 @@ impl Peregrine {
         tail_mode: TailMode,
     ) -> Self {
         assert!(
-            n_sigs.is_power_of_two() && n_sigs >= 4 && n_sigs <= (1usize << 25),
+            n_sigs.is_power_of_two() && (4..=(1usize << 25)).contains(&n_sigs),
             "Peregrine requires power-of-two n_sigs in 4..=2^25 (zero mod-Q64 wraparound)"
         );
         let log_n = n_sigs.trailing_zeros() as usize;
@@ -359,7 +358,6 @@ impl Peregrine {
         sh.squeeze(&mut out);
         out
     }
-
 
     /// Build witness `[S1 | S2 | K | E]` (`4 * n_sigs * 512` ints) in parallel.
     fn build_witness_vec(
@@ -459,10 +457,10 @@ impl Peregrine {
                 scope.spawn(move || {
                     for loc in 0..cnt {
                         let i = start + loc;
-                        let dst: &mut [Q64Ext; FALCON_N] =
-                            (&mut dst_ch[loc * FALCON_N..(loc + 1) * FALCON_N])
-                                .try_into()
-                                .unwrap();
+                        let dst: &mut [Q64Ext; FALCON_N] = (&mut dst_ch
+                            [loc * FALCON_N..(loc + 1) * FALCON_N])
+                            .try_into()
+                            .unwrap();
                         compute_h_tilde_from_hat(ntt, &h_ntt_gl[i], &eq_hat, dst);
                     }
                 });
@@ -470,5 +468,4 @@ impl Peregrine {
         });
         h_tilde
     }
-
 }

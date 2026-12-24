@@ -3,29 +3,27 @@
 use super::commit::KestrelHalfState;
 use talon_math::config::par_for_chunks_mut;
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small,
-    Challenge128, Q64Ext, SumcheckProofDeg2Q64, R128_D, R128_LOG_D,
+    Challenge128, Q64Ext, R128_D, R128_LOG_D, SumcheckProofDeg2Q64, build_eq_table_q64_lsb,
+    challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small,
 };
-use talon_math::projections::bin1::{Bin1Proj256, Bin1Proj2Level, BIN1_OUT};
-use talon_math::projections::kane_nelson::{absorb_kn_y, Kn32x32, KnProjection, KN_OUT};
+use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj2Level, Bin1Proj256};
+use talon_math::projections::kane_nelson::{KN_OUT, Kn32x32, KnProjection, absorb_kn_y};
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{
-    absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
+    SparseOneHotWitness, absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
     build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
     decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
-    hash_z_polys_q64, SparseOneHotWitness,
+    hash_z_polys_q64,
 };
 use crate::gadget::reconstruct_w_folded_b8;
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
     KestrelTailKnReset, KestrelTailRoundProof,
 };
-use crate::tail::compact32::{
-    precommit_compact32_tail, prove_compact32_tail, Compact32PreCommit,
-};
-use crate::tail::compact36::{precommit_compact_tail, prove_compact_tail, CompactPreCommit};
-use crate::tail::ultra::{precommit_ultra_tail, prove_ultra_tail, UltraPreCommit};
+use crate::tail::compact32::{Compact32PreCommit, precommit_compact32_tail, prove_compact32_tail};
+use crate::tail::compact36::{CompactPreCommit, precommit_compact_tail, prove_compact_tail};
+use crate::tail::ultra::{UltraPreCommit, precommit_ultra_tail, prove_ultra_tail};
 use crate::tree_ajtai::Q64SisNode;
 
 /// Open a `SparseOneHotWitness` at `r_query` with optional external Fiat-Shamir bridge seed,
@@ -120,7 +118,15 @@ pub fn open_inner(
     r_query: &[Q64Ext],
     claim: Q64Ext,
 ) -> KestrelProof {
-    open_inner_impl(params, state, None, Stage0Source::Dense(w), r_query, claim, None)
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::Dense(w),
+        r_query,
+        claim,
+        None,
+    )
 }
 
 /// Open `w~(r_query) = claim` with an external 32-byte Fiat-Shamir bridge seed absorbed into the transcript.
@@ -272,8 +278,11 @@ fn open_inner_impl(
                 } else if let Some(ct32_p) = &params.compact32_tail {
                     stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
                 } else if let Some(ul_p) = &params.ultra_tail {
-                    stage0_ul_pre =
-                        Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
+                    stage0_ul_pre = Some(precommit_ultra_tail(
+                        ul_p,
+                        &w_next[..ul_p.n_scalars],
+                        &mut tr,
+                    ));
                 }
                 (
                     Q64SisNode::zero(0),
@@ -373,7 +382,11 @@ fn open_inner_impl(
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_b_right = if split_right_root.is_some() {
-            Some(challenge_q64_ext_vec(&mut tr, b"alpha_b_r", lay.kappa * R128_D))
+            Some(challenge_q64_ext_vec(
+                &mut tr,
+                b"alpha_b_r",
+                lay.kappa * R128_D,
+            ))
         } else {
             None
         };
@@ -472,7 +485,6 @@ fn open_inner_impl(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_remaining_stages_and_tail(
     params: &KestrelParams,
     start_stage: usize,
@@ -543,7 +555,11 @@ pub(crate) fn open_remaining_stages_and_tail(
                 } else if let Some(ct32_p) = &params.compact32_tail {
                     ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
                 } else if let Some(ul_p) = &params.ultra_tail {
-                    ul_pre = Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
+                    ul_pre = Some(precommit_ultra_tail(
+                        ul_p,
+                        &w_next[..ul_p.n_scalars],
+                        &mut tr,
+                    ));
                 }
                 (
                     Q64SisNode::zero(0),
@@ -783,31 +799,31 @@ pub(crate) fn open_remaining_stages_and_tail(
 
     // When `stages.is_empty()` with non-empty tail rounds (`M <= 2^{17}`),
     // bind `comm.root = tail.tree * w` to Round 0's `k_0` flat chunks via one linking sumcheck.
-    let (flat_init_hash, flat_init_sc) = if stage_proofs.is_empty() && !params.tail.arities.is_empty()
-    {
-        let k0 = params.tail.arities[0];
-        let mat0 = &params.tail.flat_round_mats[0];
-        let chunk_sc = mat0.n_polys * R128_D;
-        let nodes: Vec<Q64SisNode> = (0..k0)
-            .map(|j| mat0.commit_i64(&tail_w[j * chunk_sc..(j + 1) * chunk_sc]))
-            .collect();
-        let h0 = hash_q64_nodes(b"flat_tail_u", &nodes);
-        tr.absorb_bytes(b"flat_init_hash", &h0);
-        let alpha_u = challenge_q64_ext_vec(&mut tr, b"flat_init_alpha", kappa * R128_D);
-        let gamma_0 = challenge_q64_ext(&mut tr, b"flat_init_gamma");
-        let mut b_vec = params.tail.tree.expand_transpose_q64(&alpha_u);
-        let eq_cur = build_eq_table_q64_lsb(&cur_r);
-        for i in 0..b_vec.len() {
-            b_vec[i] = b_vec[i].add(gamma_0.mul(eq_cur[i]));
-        }
-        let (sc0, r_new) = prove_deg2_q64_small(&tail_w, b_vec, &mut tr, b"flat_init_sc");
-        cur_r = r_new;
-        cur_claim = sc0.final_a;
-        pending_tail_nodes = Some(nodes);
-        (Some(h0), Some(sc0))
-    } else {
-        (None, None)
-    };
+    let (flat_init_hash, flat_init_sc) =
+        if stage_proofs.is_empty() && !params.tail.arities.is_empty() {
+            let k0 = params.tail.arities[0];
+            let mat0 = &params.tail.flat_round_mats[0];
+            let chunk_sc = mat0.n_polys * R128_D;
+            let nodes: Vec<Q64SisNode> = (0..k0)
+                .map(|j| mat0.commit_i64(&tail_w[j * chunk_sc..(j + 1) * chunk_sc]))
+                .collect();
+            let h0 = hash_q64_nodes(b"flat_tail_u", &nodes);
+            tr.absorb_bytes(b"flat_init_hash", &h0);
+            let alpha_u = challenge_q64_ext_vec(&mut tr, b"flat_init_alpha", kappa * R128_D);
+            let gamma_0 = challenge_q64_ext(&mut tr, b"flat_init_gamma");
+            let mut b_vec = params.tail.tree.expand_transpose_q64(&alpha_u);
+            let eq_cur = build_eq_table_q64_lsb(&cur_r);
+            for i in 0..b_vec.len() {
+                b_vec[i] = b_vec[i].add(gamma_0.mul(eq_cur[i]));
+            }
+            let (sc0, r_new) = prove_deg2_q64_small(&tail_w, b_vec, &mut tr, b"flat_init_sc");
+            cur_r = r_new;
+            cur_claim = sc0.final_a;
+            pending_tail_nodes = Some(nodes);
+            (Some(h0), Some(sc0))
+        } else {
+            (None, None)
+        };
 
     let mut tail_rounds = Vec::with_capacity(params.tail.arities.len());
 

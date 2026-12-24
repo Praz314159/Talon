@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use talon_math::projections::kane_nelson::KN_SOUNDNESS_FACTOR;
 use talon_math::ring::r64_q36::{
-    Challenge64, PartialNtt64Q36, CHALLENGE64_OP_BOUND, Q36_BITS, Q36_P, R64_D,
+    CHALLENGE64_OP_BOUND, Challenge64, PartialNtt64Q36, Q36_BITS, Q36_P, R64_D,
 };
 
 use crate::params::KestrelProfile;
@@ -129,7 +129,9 @@ impl CompactTailParams {
         let beta_0 = ((n_scalars as f64).sqrt() * init_rms * 1.35).ceil() as u128;
         let max_limb_dot = (128.0 * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
         assert!(
-            max_limb_dot.checked_mul(KN_SOUNDNESS_FACTOR).is_some_and(|v| v < (Q36_P as u128) / 2),
+            max_limb_dot
+                .checked_mul(KN_SOUNDNESS_FACTOR)
+                .is_some_and(|v| v < (Q36_P as u128) / 2),
             "compact36 limb bridge would wrap mod Q36_P!"
         );
 
@@ -301,13 +303,8 @@ impl CompactTailParams {
         let ext_leaf = 8.0 * (CHALLENGE64_OP_BOUND as f64) * (leaf_beta as f64);
         let leaf_kappa = min_kappa_q36(ext_leaf.log2(), min_cl, min_pq)
             .expect("compact36: infeasible leaf_kappa for profile Core-SVP");
-        let leaf_mat = Q36TreeAjtai::setup(
-            Arc::clone(&ntt),
-            seed,
-            0xC36F_0000,
-            leaf_kappa,
-            leaf_polys,
-        );
+        let leaf_mat =
+            Q36TreeAjtai::setup(Arc::clone(&ntt), seed, 0xC36F_0000, leaf_kappa, leaf_polys);
 
         Self {
             ntt,

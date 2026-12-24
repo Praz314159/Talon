@@ -18,7 +18,6 @@
 //!    Lands at **`~46–47 KiB` at $M = 2^{26}$ (`141b cl / 128b PQ`)** and **`~50–51 KiB` at P192
 //!    (`160b cl / 145b PQ`)** with zero LaBRADOR and zero CLT heuristics.
 
-
 pub mod params;
 pub mod protocol;
 mod stage;
@@ -44,21 +43,21 @@ pub(crate) const ULTRA_LIFT_HI_LEN: usize = R64_SLOT_DEG - 1;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::stage::*;
+    use super::*;
     use crate::params::KestrelProfile;
-    
-    use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
-    use talon_math::projections::bin1::{Bin1Proj256, BIN1_OUT};
+
+    use std::time::Instant;
+    use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
+    use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj256};
     use talon_math::projections::kane_nelson::absorb_kn_y;
     use talon_math::ring::r64_q32::{
-        build_eq_table_q32_ext8_lsb, challenge_q32_ext8, challenge_q32_ext8_vec,
-        q32_add, verify_deg2_k0, Q32Ext8,
+        Q32Ext8, build_eq_table_q32_ext8_lsb, challenge_q32_ext8, challenge_q32_ext8_vec, q32_add,
+        verify_deg2_k0,
     };
     use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_SLOTS};
     use talon_math::transcript::{FastPrng, Transcript};
     use talon_math::wire::{ByteReader, ByteWriter};
-    use std::time::Instant;
 
     #[test]
     fn test_ultra_tail_full_e2e_wire_and_tamper() {
@@ -137,14 +136,24 @@ mod tests {
         let bin1_0_v = verify_precommit_ultra_tail(&params, &dec, &mut tr_v).unwrap();
         let t_v = Instant::now();
         verify_ultra_tail(&params, &bin1_0_v, &r_q64, claim_q64, &dec, &mut tr_v).unwrap();
-        eprintln!("Ultra tail verify: {:.2} ms", t_v.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "Ultra tail verify: {:.2} ms",
+            t_v.elapsed().as_secs_f64() * 1e3
+        );
 
         // Tamper claim -> must reject
         let mut tr_bad = Transcript::new(b"test_ultra_e2e");
         let bin1_bad = verify_precommit_ultra_tail(&params, &dec, &mut tr_bad).unwrap();
         assert!(
-            verify_ultra_tail(&params, &bin1_bad, &r_q64, claim_q64.add(Q64Ext::ONE), &dec, &mut tr_bad)
-                .is_err()
+            verify_ultra_tail(
+                &params,
+                &bin1_bad,
+                &r_q64,
+                claim_q64.add(Q64Ext::ONE),
+                &dec,
+                &mut tr_bad
+            )
+            .is_err()
         );
 
         // Tamper leaf -> must reject
@@ -152,21 +161,51 @@ mod tests {
         bad_proof.leaf[0] ^= 1;
         let mut tr_bad2 = Transcript::new(b"test_ultra_e2e");
         let bin1_bad2 = verify_precommit_ultra_tail(&params, &bad_proof, &mut tr_bad2).unwrap();
-        assert!(verify_ultra_tail(&params, &bin1_bad2, &r_q64, claim_q64, &bad_proof, &mut tr_bad2).is_err());
+        assert!(
+            verify_ultra_tail(
+                &params,
+                &bin1_bad2,
+                &r_q64,
+                claim_q64,
+                &bad_proof,
+                &mut tr_bad2
+            )
+            .is_err()
+        );
 
         // Tamper leaf_z_hash -> must reject
         let mut bad_zh = dec.clone();
         bad_zh.leaf_z_hash[0] ^= 1;
         let mut tr_bad3 = Transcript::new(b"test_ultra_e2e");
         let bin1_bad3 = verify_precommit_ultra_tail(&params, &bad_zh, &mut tr_bad3).unwrap();
-        assert!(verify_ultra_tail(&params, &bin1_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3).is_err());
+        assert!(
+            verify_ultra_tail(
+                &params,
+                &bin1_bad3,
+                &r_q64,
+                claim_q64,
+                &bad_zh,
+                &mut tr_bad3
+            )
+            .is_err()
+        );
 
         // Tamper leaf_chunk_zs[0] -> must reject
         let mut bad_lz = dec.clone();
         bad_lz.leaf_chunk_zs[0][0] = q32_add(bad_lz.leaf_chunk_zs[0][0], 1);
         let mut tr_bad4 = Transcript::new(b"test_ultra_e2e");
         let bin1_bad4 = verify_precommit_ultra_tail(&params, &bad_lz, &mut tr_bad4).unwrap();
-        assert!(verify_ultra_tail(&params, &bin1_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4).is_err());
+        assert!(
+            verify_ultra_tail(
+                &params,
+                &bin1_bad4,
+                &r_q64,
+                claim_q64,
+                &bad_lz,
+                &mut tr_bad4
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -237,7 +276,8 @@ mod tests {
         let t_eq0 = Instant::now();
         let eq_slot0_v = build_eq_table_q32_ext8_lsb(&cur_r[..3]);
         let eq_slot0: [Q32Ext8; R64_SLOTS] = std::array::from_fn(|s| eq_slot0_v[s]);
-        let eq_act0 = build_eq_active_k0(&cur_r[3..], st0.n_i, st0.in_n_stride, params.in_polys_r64);
+        let eq_act0 =
+            build_eq_active_k0(&cur_r[3..], st0.n_i, st0.in_n_stride, params.in_polys_r64);
         let eq0_ms = t_eq0.elapsed().as_secs_f64() * 1e3;
 
         let t_fused = Instant::now();
@@ -283,7 +323,8 @@ mod tests {
             tr.absorb_bytes(b"u32_nn", &st_proof.y_nonce.to_le_bytes());
             absorb_kn_y(b"u32_yn", &st_proof.y_next, &mut tr);
             let seed_w = tr.challenge_seed(b"u32_bw");
-            let _bin1_w = Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
+            let _bin1_w =
+                Bin1Proj256::from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D);
             tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
             absorb_kn_y(b"u32_yw", &st_proof.y_w, &mut tr);
             let eta4_v = challenge_base_u32_matrix(&mut tr, b"u32_eta4_n", BIN1_OUT);
@@ -331,7 +372,8 @@ mod tests {
 
             let eq_slot_v = build_eq_table_q32_ext8_lsb(&r_next[..3]);
             let eq_slot: [Q32Ext8; R64_SLOTS] = std::array::from_fn(|s| eq_slot_v[s]);
-            let eq_active = build_eq_active_k0(&r_next[3..], st.next_n, st.next_n_stride, st.active_next);
+            let eq_active =
+                build_eq_active_k0(&r_next[3..], st.next_n, st.next_n_stride, st.active_next);
 
             let tb = Instant::now();
             let _ = st.b_mat.eval_transpose_weights_k0(
@@ -345,11 +387,19 @@ mod tests {
             let w_eq: Vec<Q32Ext8> = (0..st.n_i)
                 .map(|j| eq_active[2 * j].add(eq_active[2 * j + 1].scale(st.b_w as u32)))
                 .collect();
-            let _ = st.a_mat.eval_transpose_weights_k0(&alpha_a, &eq_slot, &w_eq);
+            let _ = st
+                .a_mat
+                .eval_transpose_weights_k0(&alpha_a, &eq_slot, &w_eq);
             let a_ms = ta.elapsed().as_secs_f64() * 1e3;
 
             let tbn = Instant::now();
-            let _ = bin1_next.eval_4base_lifts_at_k0(&eta4_next, &betas_next, &eq_slot, &eq_active, ntt);
+            let _ = bin1_next.eval_4base_lifts_at_k0(
+                &eta4_next,
+                &betas_next,
+                &eq_slot,
+                &eq_active,
+                ntt,
+            );
             let bn_ms = tbn.elapsed().as_secs_f64() * 1e3;
 
             eprintln!(

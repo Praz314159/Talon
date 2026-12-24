@@ -7,8 +7,8 @@ use talon_math::arch::avx512::Avx512BwToken;
 use talon_math::config::{num_threads, par_map_range};
 use talon_math::field::f2_162::F2_162;
 use talon_math::ring::s648::{
-    pack_4_f2_162_to_s648_bytes, Challenge162Signed, I16x8, I32x8, S648RnsNtt, S648_D, S648_N81,
-    S648_PRIMES,
+    Challenge162Signed, I16x8, I32x8, S648_D, S648_N81, S648_PRIMES, S648RnsNtt,
+    pack_4_f2_162_to_s648_bytes,
 };
 use talon_math::transcript::Shake256;
 
@@ -346,56 +346,54 @@ pub fn fold_w1_streaming_2prime_exact(
     let n_workers = num_threads().min(m_s / 8).max(1);
     let cols_per_worker = (m_s.div_ceil(n_workers) + 7) & !7;
     let actual_workers = m_s.div_ceil(cols_per_worker);
-    let partial_ntts: Vec<_> =
-        par_map_range(actual_workers, |wi| {
-            let j_begin = wi * cols_per_worker;
-            let j_end = (j_begin + cols_per_worker).min(m_s);
-            let mut acc0 = vec![[I16x8::default(); S648_N81]; r_s];
-            let mut acc1 = vec![[I16x8::default(); S648_N81]; r_s];
-            for j_blk in (j_begin..j_end).step_by(8) {
-                let n_c = (j_end - j_blk).min(8);
-                for rho_blk in (0..r_s).step_by(8) {
-                    let mut tmp0 = [[I32x8::zero(); S648_N81]; 8];
-                    let mut tmp1 = [[I32x8::zero(); S648_N81]; 8];
-                    for o in 0..n_c {
-                        let j = j_blk + o;
-                        let cn0 = &c_ntt0[j];
-                        let cn1 = &c_ntt1[j];
-                        for r in 0..8 {
-                            let bytes = match witness {
-                                BinaryWitness::F2Slice(w1) => {
-                                    let base = j * (r_s * 4) + (rho_blk + r) * 4;
-                                    let quad =
-                                        [w1[base], w1[base + 1], w1[base + 2], w1[base + 3]];
-                                    pack_4_f2_162_to_s648_bytes(&quad)
-                                }
-                                BinaryWitness::PackedS648(pk) => pk[j * r_s + rho_blk + r],
-                            };
-                            let w_n0 = ntt0.forward_bin_bytes(&bytes);
-                            let w_n1 = ntt1.forward_bin_bytes(&bytes);
-                            for i in 0..S648_N81 {
-                                tmp0[r][i].mac_s16(cn0[i], w_n0[i]);
-                                tmp1[r][i].mac_s16(cn1[i], w_n1[i]);
-                            }
-                        }
-                    }
+    let partial_ntts: Vec<_> = par_map_range(actual_workers, |wi| {
+        let j_begin = wi * cols_per_worker;
+        let j_end = (j_begin + cols_per_worker).min(m_s);
+        let mut acc0 = vec![[I16x8::default(); S648_N81]; r_s];
+        let mut acc1 = vec![[I16x8::default(); S648_N81]; r_s];
+        for j_blk in (j_begin..j_end).step_by(8) {
+            let n_c = (j_end - j_blk).min(8);
+            for rho_blk in (0..r_s).step_by(8) {
+                let mut tmp0 = [[I32x8::zero(); S648_N81]; 8];
+                let mut tmp1 = [[I32x8::zero(); S648_N81]; 8];
+                for o in 0..n_c {
+                    let j = j_blk + o;
+                    let cn0 = &c_ntt0[j];
+                    let cn1 = &c_ntt1[j];
                     for r in 0..8 {
-                        let rho = rho_blk + r;
+                        let bytes = match witness {
+                            BinaryWitness::F2Slice(w1) => {
+                                let base = j * (r_s * 4) + (rho_blk + r) * 4;
+                                let quad = [w1[base], w1[base + 1], w1[base + 2], w1[base + 3]];
+                                pack_4_f2_162_to_s648_bytes(&quad)
+                            }
+                            BinaryWitness::PackedS648(pk) => pk[j * r_s + rho_blk + r],
+                        };
+                        let w_n0 = ntt0.forward_bin_bytes(&bytes);
+                        let w_n1 = ntt1.forward_bin_bytes(&bytes);
                         for i in 0..S648_N81 {
-                            let r0 = tmp0[r][i]
-                                .mont_reduce_to_i16(ntt0.p_vec, ntt0.pinv_vec)
-                                .barrett(ntt0.p_vec, ntt0.vbar_vec);
-                            let r1 = tmp1[r][i]
-                                .mont_reduce_to_i16(ntt1.p_vec, ntt1.pinv_vec)
-                                .barrett(ntt1.p_vec, ntt1.vbar_vec);
-                            acc0[rho][i] = acc0[rho][i].add(r0).barrett(ntt0.p_vec, ntt0.vbar_vec);
-                            acc1[rho][i] = acc1[rho][i].add(r1).barrett(ntt1.p_vec, ntt1.vbar_vec);
+                            tmp0[r][i].mac_s16(cn0[i], w_n0[i]);
+                            tmp1[r][i].mac_s16(cn1[i], w_n1[i]);
                         }
                     }
                 }
+                for r in 0..8 {
+                    let rho = rho_blk + r;
+                    for i in 0..S648_N81 {
+                        let r0 = tmp0[r][i]
+                            .mont_reduce_to_i16(ntt0.p_vec, ntt0.pinv_vec)
+                            .barrett(ntt0.p_vec, ntt0.vbar_vec);
+                        let r1 = tmp1[r][i]
+                            .mont_reduce_to_i16(ntt1.p_vec, ntt1.pinv_vec)
+                            .barrett(ntt1.p_vec, ntt1.vbar_vec);
+                        acc0[rho][i] = acc0[rho][i].add(r0).barrett(ntt0.p_vec, ntt0.vbar_vec);
+                        acc1[rho][i] = acc1[rho][i].add(r1).barrett(ntt1.p_vec, ntt1.vbar_vec);
+                    }
+                }
             }
-            (acc0, acc1)
-        });
+        }
+        (acc0, acc1)
+    });
 
     par_map_range(r_s, |rho| {
         let mut tot0 = [I16x8::default(); S648_N81];

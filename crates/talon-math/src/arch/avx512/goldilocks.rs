@@ -3,12 +3,11 @@
 use std::arch::x86_64::*;
 
 use super::q64::{load8_pairs_q64ext_soa, store8_q64ext_soa};
-use crate::field::goldilocks::{gl_add_nc, gl_mul_nc, gl_sub_nc, GOLDILOCKS_P};
-use crate::field::q64::{p2_add_nc, p2_mul_nc, p2_sub_nc, Q64Ext, P2, R128_D};
+use crate::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_mul_nc, gl_sub_nc};
+use crate::field::q64::{P2, Q64Ext, R128_D, p2_add_nc, p2_mul_nc, p2_sub_nc};
 
 const GL_EPS: u64 = 0xFFFF_FFFF;
 const P2_EPS: u64 = 0x0000_0003_FFFF_FFFF;
-
 
 // =========================================================================
 // 1. Exact 8-wide 64x64 -> 128-bit multiply using `vpmuludq`
@@ -27,8 +26,7 @@ pub unsafe fn mul64x64_to_128_x8(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
         let hl = _mm512_mul_epu32(a_hi, b);
         let hh = _mm512_mul_epu32(a_hi, b_hi);
 
-        let mid_lo =
-            _mm512_add_epi64(_mm512_and_si512(lh, mask32), _mm512_and_si512(hl, mask32));
+        let mid_lo = _mm512_add_epi64(_mm512_and_si512(lh, mask32), _mm512_and_si512(hl, mask32));
         let mid_hi = _mm512_add_epi64(_mm512_srli_epi64(lh, 32), _mm512_srli_epi64(hl, 32));
         let lo = _mm512_add_epi64(ll, _mm512_slli_epi64(mid_lo, 32));
         let c0 = _mm512_cmplt_epu64_mask(lo, ll);
@@ -131,7 +129,6 @@ pub unsafe fn gl_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
 
 /// 8-wide AVX-512 4-way pointwise Goldilocks product `out_r[i] = gl_mul_nc(h[i], eq[r][i])`
 /// (shared load of `h[i]` across all 4 limbs for Peregrine `compute_h_tilde_from_hat`).
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn gl_mul4_slice_avx512(
     h: &[u64],
@@ -176,7 +173,10 @@ pub unsafe fn gl_ntt128_fwd_avx512(
             let off = blk * 8;
             let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
             let vp = _mm512_loadu_si512(psi_pow.as_ptr().add(off) as *const __m512i);
-            _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, gl_mul_nc_x8(va, vp));
+            _mm512_storeu_si512(
+                a.as_mut_ptr().add(off) as *mut __m512i,
+                gl_mul_nc_x8(va, vp),
+            );
         }
         // 2. Bit-reverse
         bit_reverse_128(a);
@@ -221,7 +221,10 @@ pub unsafe fn gl_ntt128_fwd_avx512(
                     let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
                     let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
                     let v = gl_mul_nc_x8(w, t);
-                    _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(base + j) as *mut __m512i,
+                        gl_add_nc_x8(u, v),
+                    );
                     _mm512_storeu_si512(
                         a.as_mut_ptr().add(base + j + half) as *mut __m512i,
                         gl_sub_nc_x8(u, v),
@@ -282,7 +285,10 @@ pub unsafe fn gl_ntt128_inv_avx512(
                     let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
                     let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
                     let v = gl_mul_nc_x8(w, t);
-                    _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(base + j) as *mut __m512i,
+                        gl_add_nc_x8(u, v),
+                    );
                     _mm512_storeu_si512(
                         a.as_mut_ptr().add(base + j + half) as *mut __m512i,
                         gl_sub_nc_x8(u, v),
@@ -357,7 +363,10 @@ pub unsafe fn gl_ntt2048_avx512(
                     let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
                     let t = _mm512_loadu_si512(r_ptr.add(j) as *const __m512i);
                     let v = gl_mul_nc_x8(w, t);
-                    _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, gl_add_nc_x8(u, v));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(base + j) as *mut __m512i,
+                        gl_add_nc_x8(u, v),
+                    );
                     _mm512_storeu_si512(
                         a.as_mut_ptr().add(base + j + half) as *mut __m512i,
                         gl_sub_nc_x8(u, v),
@@ -494,7 +503,10 @@ pub unsafe fn p2_ntt128_fwd_avx512(
             let off = blk * 8;
             let va = _mm512_loadu_si512(a.as_ptr().add(off) as *const __m512i);
             let vp = _mm512_loadu_si512(psi_pow.as_ptr().add(off) as *const __m512i);
-            _mm512_storeu_si512(a.as_mut_ptr().add(off) as *mut __m512i, p2_mul_nc_x8(va, vp));
+            _mm512_storeu_si512(
+                a.as_mut_ptr().add(off) as *mut __m512i,
+                p2_mul_nc_x8(va, vp),
+            );
         }
         bit_reverse_128(a);
         let mut base = 0usize;
@@ -536,7 +548,10 @@ pub unsafe fn p2_ntt128_fwd_avx512(
                     let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
                     let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
                     let v = p2_mul_nc_x8(w, t);
-                    _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, p2_add_nc_x8(u, v));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(base + j) as *mut __m512i,
+                        p2_add_nc_x8(u, v),
+                    );
                     _mm512_storeu_si512(
                         a.as_mut_ptr().add(base + j + half) as *mut __m512i,
                         p2_sub_nc_x8(u, v),
@@ -597,7 +612,10 @@ pub unsafe fn p2_ntt128_inv_avx512(
                     let w = _mm512_loadu_si512(a.as_ptr().add(base + j + half) as *const __m512i);
                     let t = _mm512_loadu_si512(tw_ptr.add(j) as *const __m512i);
                     let v = p2_mul_nc_x8(w, t);
-                    _mm512_storeu_si512(a.as_mut_ptr().add(base + j) as *mut __m512i, p2_add_nc_x8(u, v));
+                    _mm512_storeu_si512(
+                        a.as_mut_ptr().add(base + j) as *mut __m512i,
+                        p2_add_nc_x8(u, v),
+                    );
                     _mm512_storeu_si512(
                         a.as_mut_ptr().add(base + j + half) as *mut __m512i,
                         p2_sub_nc_x8(u, v),
@@ -620,14 +638,12 @@ pub unsafe fn p2_ntt128_inv_avx512(
 #[inline(always)]
 fn bit_reverse_128(a: &mut [u64; R128_D]) {
     const BITREV128: [u8; 128] = [
-        0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120,
-        4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124,
-        2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122,
-        6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126,
-        1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121,
-        5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125,
-        3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123,
-        7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127,
+        0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20, 84,
+        52, 116, 12, 76, 44, 108, 28, 92, 60, 124, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106,
+        26, 90, 58, 122, 6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 1, 65,
+        33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117,
+        13, 77, 45, 109, 29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91,
+        59, 123, 7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127,
     ];
     for i in 0..R128_D {
         let j = BITREV128[i] as usize;
@@ -636,7 +652,6 @@ fn bit_reverse_128(a: &mut [u64; R128_D]) {
         }
     }
 }
-
 
 // =========================================================================
 // 7. Generic Power-of-2 Goldilocks Harvey NTT (`GlNttPlan`, n >= 16)
@@ -648,12 +663,7 @@ fn bit_reverse_128(a: &mut [u64; R128_D]) {
 /// Works for any power-of-2 `n >= 16`, supporting both full (`start_len = n/2, start_step = 1`)
 /// and zero-half (`start_len = n/4, start_step = 2`) entry points!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn gl_ntt_ct_fwd_avx512(
-    a: &mut [u64],
-    tw: &[u64],
-    mut len: usize,
-    mut step: usize,
-) {
+pub unsafe fn gl_ntt_ct_fwd_avx512(a: &mut [u64], tw: &[u64], mut len: usize, mut step: usize) {
     unsafe {
         let ptr = a.as_mut_ptr();
         let twp = tw.as_ptr();
@@ -799,12 +809,7 @@ pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn gl2_mul_nc_x8(
-    a0: __m512i,
-    a1: __m512i,
-    b0: __m512i,
-    b1: __m512i,
-) -> (__m512i, __m512i) {
+unsafe fn gl2_mul_nc_x8(a0: __m512i, a1: __m512i, b0: __m512i, b1: __m512i) -> (__m512i, __m512i) {
     unsafe {
         // Karatsuba in F_p[u]/(u^2 - 7): 3 base muls!
         let v7 = _mm512_set1_epi64(7);
@@ -826,7 +831,7 @@ pub unsafe fn gl2_sc_roundk_eval_avx512(
     start: usize,
     end: usize,
 ) -> (crate::field::goldilocks::Gl2, crate::field::goldilocks::Gl2) {
-    use crate::field::goldilocks::{gl_add, gl_canon, Gl2};
+    use crate::field::goldilocks::{Gl2, gl_add, gl_canon};
     unsafe {
         let mut g0_c0 = _mm512_setzero_si512();
         let mut g0_c1 = _mm512_setzero_si512();
@@ -864,8 +869,14 @@ pub unsafe fn gl2_sc_roundk_eval_avx512(
             }
             s
         };
-        let mut g0 = Gl2 { c0: hsum_gl(g0_c0), c1: hsum_gl(g0_c1) };
-        let mut g2 = Gl2 { c0: hsum_gl(g2_c0), c1: hsum_gl(g2_c1) };
+        let mut g0 = Gl2 {
+            c0: hsum_gl(g0_c0),
+            c1: hsum_gl(g0_c1),
+        };
+        let mut g2 = Gl2 {
+            c0: hsum_gl(g2_c0),
+            c1: hsum_gl(g2_c1),
+        };
         while i < end {
             let a0 = a[2 * i];
             let a1 = a[2 * i + 1];
@@ -878,8 +889,14 @@ pub unsafe fn gl2_sc_roundk_eval_avx512(
             i += 1;
         }
         (
-            Gl2 { c0: gl_canon(g0.c0), c1: gl_canon(g0.c1) },
-            Gl2 { c0: gl_canon(g2.c0), c1: gl_canon(g2.c1) },
+            Gl2 {
+                c0: gl_canon(g0.c0),
+                c1: gl_canon(g0.c1),
+            },
+            Gl2 {
+                c0: gl_canon(g2.c0),
+                c1: gl_canon(g2.c1),
+            },
         )
     }
 }
@@ -919,4 +936,3 @@ pub unsafe fn gl2_sc_fold_slice_avx512(
         }
     }
 }
-

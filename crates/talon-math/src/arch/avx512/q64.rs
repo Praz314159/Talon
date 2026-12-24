@@ -3,7 +3,7 @@
 use std::arch::x86_64::*;
 
 use super::goldilocks::mul64x64_to_128_x8;
-use crate::field::q64::{Q64Ext, Q64_P, R128_D};
+use crate::field::q64::{Q64_P, Q64Ext, R128_D};
 use crate::ring::s648::S648_D;
 
 const Q64_C: u64 = 59;
@@ -459,13 +459,18 @@ pub unsafe fn adj_t_8cols_avx512(
             _mm512_storeu_si512(sc1.as_mut_ptr() as *mut __m512i, s1);
             for dc in 0..8 {
                 let base = dc * slot_stride + j;
-                out_chunk[base] = Q64Ext { c0: val0[dc], c1: val1[dc] };
-                out_chunk[base + ms] = Q64Ext { c0: sc0[dc], c1: sc1[dc] };
+                out_chunk[base] = Q64Ext {
+                    c0: val0[dc],
+                    c1: val1[dc],
+                };
+                out_chunk[base + ms] = Q64Ext {
+                    c0: sc0[dc],
+                    c1: sc1[dc],
+                };
             }
         }
     }
 }
-
 
 // =========================================================================
 // 6. 8-wide AVX-512 `KN(32, 32)` Transpose & Verifier MLE Kernel
@@ -493,7 +498,11 @@ unsafe fn kn_col8_dot_eta_x8(
     #[inline(always)]
     fn col_words(k0: u64, d1: u64, d2: u64, x: u64) -> (u64, u64, u64) {
         let base = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-        (mix(base), mix(base.wrapping_add(d1)), mix(base.wrapping_add(d2)))
+        (
+            mix(base),
+            mix(base.wrapping_add(d1)),
+            mix(base.wrapping_add(d2)),
+        )
     }
     unsafe {
         let d1 = k1 | 1;
@@ -603,7 +612,10 @@ pub unsafe fn kn_add_scaled_transpose_avx512(
             _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
             let rem = n - off;
             for r in 0..rem {
-                dst[off + r] = dst[off + r].add(Q64Ext { c0: t0[r], c1: t1[r] });
+                dst[off + r] = dst[off + r].add(Q64Ext {
+                    c0: t0[r],
+                    c1: t1[r],
+                });
             }
         }
     }
@@ -645,7 +657,13 @@ pub unsafe fn kn_eval_transpose_block_avx512(
             _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
             _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
             for r in 0..(len - off) {
-                out = out.add(Q64Ext { c0: t0[r], c1: t1[r] }.mul(eq_lo[off + r]));
+                out = out.add(
+                    Q64Ext {
+                        c0: t0[r],
+                        c1: t1[r],
+                    }
+                    .mul(eq_lo[off + r]),
+                );
             }
         }
         out
@@ -704,19 +722,31 @@ pub unsafe fn q64_leaf_comb_avx512(
             let off0 = R128_D + blk_pair * 16;
             let off1 = off0 + 8;
 
-            let mut ll0a = zero; let mut cll0a = zero;
-            let mut md0a = zero; let mut cmd0a = zero;
-            let mut hh0a = zero; let mut chh0a = zero;
-            let mut ll1a = zero; let mut cll1a = zero;
-            let mut md1a = zero; let mut cmd1a = zero;
-            let mut hh1a = zero; let mut chh1a = zero;
+            let mut ll0a = zero;
+            let mut cll0a = zero;
+            let mut md0a = zero;
+            let mut cmd0a = zero;
+            let mut hh0a = zero;
+            let mut chh0a = zero;
+            let mut ll1a = zero;
+            let mut cll1a = zero;
+            let mut md1a = zero;
+            let mut cmd1a = zero;
+            let mut hh1a = zero;
+            let mut chh1a = zero;
 
-            let mut ll0b = zero; let mut cll0b = zero;
-            let mut md0b = zero; let mut cmd0b = zero;
-            let mut hh0b = zero; let mut chh0b = zero;
-            let mut ll1b = zero; let mut cll1b = zero;
-            let mut md1b = zero; let mut cmd1b = zero;
-            let mut hh1b = zero; let mut chh1b = zero;
+            let mut ll0b = zero;
+            let mut cll0b = zero;
+            let mut md0b = zero;
+            let mut cmd0b = zero;
+            let mut hh0b = zero;
+            let mut chh0b = zero;
+            let mut ll1b = zero;
+            let mut cll1b = zero;
+            let mut md1b = zero;
+            let mut cmd1b = zero;
+            let mut hh1b = zero;
+            let mut chh1b = zero;
 
             for (j, &ej) in eq_leaf.iter().enumerate() {
                 if ej.c0 == 0 && ej.c1 == 0 {
@@ -783,41 +813,77 @@ pub unsafe fn c128_op_norm_le_12_avx512(
 ) -> bool {
     unsafe {
         let z = _mm512_setzero_pd();
-        let mut re0 = z; let mut re1 = z; let mut re2 = z; let mut re3 = z;
-        let mut re4 = z; let mut re5 = z; let mut re6 = z; let mut re7 = z;
-        let mut im0 = z; let mut im1 = z; let mut im2 = z; let mut im3 = z;
-        let mut im4 = z; let mut im5 = z; let mut im6 = z; let mut im7 = z;
+        let mut re0 = z;
+        let mut re1 = z;
+        let mut re2 = z;
+        let mut re3 = z;
+        let mut re4 = z;
+        let mut re5 = z;
+        let mut re6 = z;
+        let mut re7 = z;
+        let mut im0 = z;
+        let mut im1 = z;
+        let mut im2 = z;
+        let mut im3 = z;
+        let mut im4 = z;
+        let mut im5 = z;
+        let mut im6 = z;
+        let mut im7 = z;
 
         for t in 0..32 {
             let idx = *nz_idx.get_unchecked(t) as usize;
             let cp = cos_t.get_unchecked(idx).as_ptr();
             let sp = sin_t.get_unchecked(idx).as_ptr();
-            let c0 = _mm512_loadu_pd(cp.add(0));  let s0 = _mm512_loadu_pd(sp.add(0));
-            let c1 = _mm512_loadu_pd(cp.add(8));  let s1 = _mm512_loadu_pd(sp.add(8));
-            let c2 = _mm512_loadu_pd(cp.add(16)); let s2 = _mm512_loadu_pd(sp.add(16));
-            let c3 = _mm512_loadu_pd(cp.add(24)); let s3 = _mm512_loadu_pd(sp.add(24));
-            let c4 = _mm512_loadu_pd(cp.add(32)); let s4 = _mm512_loadu_pd(sp.add(32));
-            let c5 = _mm512_loadu_pd(cp.add(40)); let s5 = _mm512_loadu_pd(sp.add(40));
-            let c6 = _mm512_loadu_pd(cp.add(48)); let s6 = _mm512_loadu_pd(sp.add(48));
-            let c7 = _mm512_loadu_pd(cp.add(56)); let s7 = _mm512_loadu_pd(sp.add(56));
+            let c0 = _mm512_loadu_pd(cp.add(0));
+            let s0 = _mm512_loadu_pd(sp.add(0));
+            let c1 = _mm512_loadu_pd(cp.add(8));
+            let s1 = _mm512_loadu_pd(sp.add(8));
+            let c2 = _mm512_loadu_pd(cp.add(16));
+            let s2 = _mm512_loadu_pd(sp.add(16));
+            let c3 = _mm512_loadu_pd(cp.add(24));
+            let s3 = _mm512_loadu_pd(sp.add(24));
+            let c4 = _mm512_loadu_pd(cp.add(32));
+            let s4 = _mm512_loadu_pd(sp.add(32));
+            let c5 = _mm512_loadu_pd(cp.add(40));
+            let s5 = _mm512_loadu_pd(sp.add(40));
+            let c6 = _mm512_loadu_pd(cp.add(48));
+            let s6 = _mm512_loadu_pd(sp.add(48));
+            let c7 = _mm512_loadu_pd(cp.add(56));
+            let s7 = _mm512_loadu_pd(sp.add(56));
             if *nz_sgn.get_unchecked(t) > 0 {
-                re0 = _mm512_add_pd(re0, c0); im0 = _mm512_add_pd(im0, s0);
-                re1 = _mm512_add_pd(re1, c1); im1 = _mm512_add_pd(im1, s1);
-                re2 = _mm512_add_pd(re2, c2); im2 = _mm512_add_pd(im2, s2);
-                re3 = _mm512_add_pd(re3, c3); im3 = _mm512_add_pd(im3, s3);
-                re4 = _mm512_add_pd(re4, c4); im4 = _mm512_add_pd(im4, s4);
-                re5 = _mm512_add_pd(re5, c5); im5 = _mm512_add_pd(im5, s5);
-                re6 = _mm512_add_pd(re6, c6); im6 = _mm512_add_pd(im6, s6);
-                re7 = _mm512_add_pd(re7, c7); im7 = _mm512_add_pd(im7, s7);
+                re0 = _mm512_add_pd(re0, c0);
+                im0 = _mm512_add_pd(im0, s0);
+                re1 = _mm512_add_pd(re1, c1);
+                im1 = _mm512_add_pd(im1, s1);
+                re2 = _mm512_add_pd(re2, c2);
+                im2 = _mm512_add_pd(im2, s2);
+                re3 = _mm512_add_pd(re3, c3);
+                im3 = _mm512_add_pd(im3, s3);
+                re4 = _mm512_add_pd(re4, c4);
+                im4 = _mm512_add_pd(im4, s4);
+                re5 = _mm512_add_pd(re5, c5);
+                im5 = _mm512_add_pd(im5, s5);
+                re6 = _mm512_add_pd(re6, c6);
+                im6 = _mm512_add_pd(im6, s6);
+                re7 = _mm512_add_pd(re7, c7);
+                im7 = _mm512_add_pd(im7, s7);
             } else {
-                re0 = _mm512_sub_pd(re0, c0); im0 = _mm512_sub_pd(im0, s0);
-                re1 = _mm512_sub_pd(re1, c1); im1 = _mm512_sub_pd(im1, s1);
-                re2 = _mm512_sub_pd(re2, c2); im2 = _mm512_sub_pd(im2, s2);
-                re3 = _mm512_sub_pd(re3, c3); im3 = _mm512_sub_pd(im3, s3);
-                re4 = _mm512_sub_pd(re4, c4); im4 = _mm512_sub_pd(im4, s4);
-                re5 = _mm512_sub_pd(re5, c5); im5 = _mm512_sub_pd(im5, s5);
-                re6 = _mm512_sub_pd(re6, c6); im6 = _mm512_sub_pd(im6, s6);
-                re7 = _mm512_sub_pd(re7, c7); im7 = _mm512_sub_pd(im7, s7);
+                re0 = _mm512_sub_pd(re0, c0);
+                im0 = _mm512_sub_pd(im0, s0);
+                re1 = _mm512_sub_pd(re1, c1);
+                im1 = _mm512_sub_pd(im1, s1);
+                re2 = _mm512_sub_pd(re2, c2);
+                im2 = _mm512_sub_pd(im2, s2);
+                re3 = _mm512_sub_pd(re3, c3);
+                im3 = _mm512_sub_pd(im3, s3);
+                re4 = _mm512_sub_pd(re4, c4);
+                im4 = _mm512_sub_pd(im4, s4);
+                re5 = _mm512_sub_pd(re5, c5);
+                im5 = _mm512_sub_pd(im5, s5);
+                re6 = _mm512_sub_pd(re6, c6);
+                im6 = _mm512_sub_pd(im6, s6);
+                re7 = _mm512_sub_pd(re7, c7);
+                im7 = _mm512_sub_pd(im7, s7);
             }
         }
 
@@ -880,7 +946,10 @@ pub unsafe fn add_alpha_e_row_weights_avx512(
             _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, r1);
             for k in 0..8 {
                 let c = c_blk + k;
-                let v = Q64Ext { c0: t0[k], c1: t1[k] };
+                let v = Q64Ext {
+                    c0: t0[k],
+                    c1: t1[k],
+                };
                 let sv = if (c & 1) == 0 { v } else { v.neg() };
                 row_w[(c << 2) + u] = row_w[(c << 2) + u].add(sv);
             }
@@ -902,7 +971,7 @@ pub unsafe fn add_alpha_e_row_weights_avx512(
 }
 
 /// Zero-NTT, zero-multiply L1-tiled AVX-512 sparse one-hot Ajtai leaf accumulator
-/// over $R_q = \Z_q[Y]/(Y^{128} + 1)$ ($q = 2^{64} - 59$).
+/// over `R_q = Z_q[Y]/(Y^128 + 1)` (`q = 2^64 - 59`).
 ///
 /// Processes `ops` in L1d-resident tiles of 128 ops (~16 polynomials = 32 KiB) so each
 /// `table[poly_idx]` is fetched once and stays hot in L1d across both 64-lane halves.
@@ -1003,7 +1072,7 @@ pub unsafe fn q64ext_negacyclic_conv_dot_avx512(
     b_ext_c1: &[u64; 2 * R128_D],
     target: &[Q64Ext; R128_D],
 ) -> Q64Ext {
-    use crate::field::q64::{q_add, Q64ExtAcc};
+    use crate::field::q64::{Q64ExtAcc, q_add};
     unsafe {
         let mut conv_c0 = [0u64; R128_D];
         let mut conv_c1 = [0u64; R128_D];
@@ -1107,7 +1176,6 @@ pub unsafe fn fold_one_hot_i32_avx512(
         }
     }
 }
-
 
 /// 8-wide AVX-512 SplitMix64 -> canonical `F_{q64}` generator (`r < Q64_P`),
 /// matching `FlatStreamKey::gen_poly` bit-for-bit (with exact scalar rejection fallback).
@@ -1267,8 +1335,14 @@ pub unsafe fn q64_flat_gen_poly_ifma_avx512(
             let is_neg = _mm512_cmpgt_epu64_mask(v, vhalf_q);
             let mag = _mm512_mask_sub_epi64(v, is_neg, vq64, v);
             let off = blk * 8;
-            _mm512_storeu_si512(p0.add(off) as *mut __m512i, map_centered!(mag, is_neg, vp0, vc0));
-            _mm512_storeu_si512(p1.add(off) as *mut __m512i, map_centered!(mag, is_neg, vp1, vc1));
+            _mm512_storeu_si512(
+                p0.add(off) as *mut __m512i,
+                map_centered!(mag, is_neg, vp0, vc0),
+            );
+            _mm512_storeu_si512(
+                p1.add(off) as *mut __m512i,
+                map_centered!(mag, is_neg, vp1, vc1),
+            );
             if n_primes == 3 {
                 _mm512_storeu_si512(
                     p2.add(off) as *mut __m512i,
@@ -1363,10 +1437,18 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
                 let mut st_b = _mm512_loadu_si512(st_b_arr.as_ptr() as *const __m512i);
 
                 // Only 12 accumulator ZMMs total (zero stack spills!)
-                let mut a0_s0 = zero; let mut a0_s1 = zero; let mut a0_s2 = zero;
-                let mut a1_s0 = zero; let mut a1_s1 = zero; let mut a1_s2 = zero;
-                let mut b0_s0 = zero; let mut b0_s1 = zero; let mut b0_s2 = zero;
-                let mut b1_s0 = zero; let mut b1_s1 = zero; let mut b1_s2 = zero;
+                let mut a0_s0 = zero;
+                let mut a0_s1 = zero;
+                let mut a0_s2 = zero;
+                let mut a1_s0 = zero;
+                let mut a1_s1 = zero;
+                let mut a1_s2 = zero;
+                let mut b0_s0 = zero;
+                let mut b0_s1 = zero;
+                let mut b0_s2 = zero;
+                let mut b1_s0 = zero;
+                let mut b1_s1 = zero;
+                let mut b1_s2 = zero;
 
                 for &ej in ch_eq {
                     if ej.c0 != 0 || ej.c1 != 0 {
@@ -1497,16 +1579,23 @@ pub unsafe fn q64_flat_stream_comb_avx512(
             let i0 = (blk * 8) as u64;
             let mut st_arr = [0u64; 8];
             for lane in 0..8u64 {
-                st_arr[lane as usize] = k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
+                st_arr[lane as usize] =
+                    k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
             }
             let mut st = _mm512_loadu_si512(st_arr.as_ptr() as *const __m512i);
 
-            let mut ll0 = zero; let mut cll0 = zero;
-            let mut md0 = zero; let mut cmd0 = zero;
-            let mut hh0 = zero; let mut chh0 = zero;
-            let mut ll1 = zero; let mut cll1 = zero;
-            let mut md1 = zero; let mut cmd1 = zero;
-            let mut hh1 = zero; let mut chh1 = zero;
+            let mut ll0 = zero;
+            let mut cll0 = zero;
+            let mut md0 = zero;
+            let mut cmd0 = zero;
+            let mut hh0 = zero;
+            let mut chh0 = zero;
+            let mut ll1 = zero;
+            let mut cll1 = zero;
+            let mut md1 = zero;
+            let mut cmd1 = zero;
+            let mut hh1 = zero;
+            let mut chh1 = zero;
 
             for &ej in eq_slice {
                 if ej.c0 != 0 || ej.c1 != 0 {
@@ -1633,7 +1722,6 @@ pub unsafe fn q64ext_msb_fold_i64_avx512(lo: &[i64], hi: &[i64], dst: &mut [Q64E
 /// 8-wide AVX-512 Peregrine PIOP Round-0 signature-pair inner loop over 512 coefficients (`i64` witnesses):
 /// returns `(n0, n2, n3, r0, r2, r3)` where `n_t = sum_j (s1_t^2 + s2_t^2)` and
 /// `r_t = sum_j (eq_rcoef[j]*(s1_t - q*k_t) + ht_t[j]*s2_t)`.
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn peregrine_round0_sig_eval_avx512(
     s1_0: &[i64],
@@ -1710,12 +1798,30 @@ pub unsafe fn peregrine_round0_sig_eval_avx512(
             let h3_0 = q64_add_x8(h2_0, dh0);
             let h3_1 = q64_add_x8(h2_1, dh1);
 
-            r0_c0 = q64_add_x8(r0_c0, q64_add_x8(q64_mul_x8(ec0, lin0), q64_mul_x8(h0_0, v0q)));
-            r0_c1 = q64_add_x8(r0_c1, q64_add_x8(q64_mul_x8(ec1, lin0), q64_mul_x8(h0_1, v0q)));
-            r2_c0 = q64_add_x8(r2_c0, q64_add_x8(q64_mul_x8(ec0, lin2), q64_mul_x8(h2_0, v2q)));
-            r2_c1 = q64_add_x8(r2_c1, q64_add_x8(q64_mul_x8(ec1, lin2), q64_mul_x8(h2_1, v2q)));
-            r3_c0 = q64_add_x8(r3_c0, q64_add_x8(q64_mul_x8(ec0, lin3), q64_mul_x8(h3_0, v3q)));
-            r3_c1 = q64_add_x8(r3_c1, q64_add_x8(q64_mul_x8(ec1, lin3), q64_mul_x8(h3_1, v3q)));
+            r0_c0 = q64_add_x8(
+                r0_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin0), q64_mul_x8(h0_0, v0q)),
+            );
+            r0_c1 = q64_add_x8(
+                r0_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin0), q64_mul_x8(h0_1, v0q)),
+            );
+            r2_c0 = q64_add_x8(
+                r2_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin2), q64_mul_x8(h2_0, v2q)),
+            );
+            r2_c1 = q64_add_x8(
+                r2_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin2), q64_mul_x8(h2_1, v2q)),
+            );
+            r3_c0 = q64_add_x8(
+                r3_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin3), q64_mul_x8(h3_0, v3q)),
+            );
+            r3_c1 = q64_add_x8(
+                r3_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin3), q64_mul_x8(h3_1, v3q)),
+            );
             j += 8;
         }
 
@@ -1746,7 +1852,6 @@ pub unsafe fn peregrine_round0_sig_eval_avx512(
 
 /// 8-wide AVX-512 Peregrine PIOP Round-k (`k >= 1`) signature-pair inner loop over 512 `Q64Ext`s:
 /// returns `(n0, n2, n3, r0, r2, r3)` bit-identical to the scalar loop.
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn peregrine_roundk_sig_eval_avx512(
     s1_0: &[Q64Ext],
@@ -1864,12 +1969,30 @@ pub unsafe fn peregrine_roundk_sig_eval_avx512(
         }
 
         (
-            Q64Ext { c0: hsum_q64_x8(n0_0), c1: hsum_q64_x8(n0_1) },
-            Q64Ext { c0: hsum_q64_x8(n2_0), c1: hsum_q64_x8(n2_1) },
-            Q64Ext { c0: hsum_q64_x8(n3_0), c1: hsum_q64_x8(n3_1) },
-            Q64Ext { c0: hsum_q64_x8(r0_0), c1: hsum_q64_x8(r0_1) },
-            Q64Ext { c0: hsum_q64_x8(r2_0), c1: hsum_q64_x8(r2_1) },
-            Q64Ext { c0: hsum_q64_x8(r3_0), c1: hsum_q64_x8(r3_1) },
+            Q64Ext {
+                c0: hsum_q64_x8(n0_0),
+                c1: hsum_q64_x8(n0_1),
+            },
+            Q64Ext {
+                c0: hsum_q64_x8(n2_0),
+                c1: hsum_q64_x8(n2_1),
+            },
+            Q64Ext {
+                c0: hsum_q64_x8(n3_0),
+                c1: hsum_q64_x8(n3_1),
+            },
+            Q64Ext {
+                c0: hsum_q64_x8(r0_0),
+                c1: hsum_q64_x8(r0_1),
+            },
+            Q64Ext {
+                c0: hsum_q64_x8(r2_0),
+                c1: hsum_q64_x8(r2_1),
+            },
+            Q64Ext {
+                c0: hsum_q64_x8(r3_0),
+                c1: hsum_q64_x8(r3_1),
+            },
         )
     }
 }

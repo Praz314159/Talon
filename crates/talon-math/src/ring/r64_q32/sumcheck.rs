@@ -94,7 +94,7 @@ pub fn prove_deg2_q32_small(
             Q32Ext4 {
                 c: std::array::from_fn(|l| {
                     let v = arr[l];
-                    
+
                     v.rem_euclid(Q32_P64 as i128) as u32
                 }),
             }
@@ -270,4 +270,3 @@ pub fn verify_deg2_q32(
     proof.final_a.absorb_into(label, tr);
     Ok((rs, proof.final_a, proof.final_b))
 }
-

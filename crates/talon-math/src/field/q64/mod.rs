@@ -27,8 +27,14 @@ mod tests {
         for _ in 0..5000 {
             let a = prng.next_u64() % Q64_P;
             let b = prng.next_u64() % Q64_P;
-            assert_eq!(q_add(a, b), (((a as u128) + (b as u128)) % (Q64_P as u128)) as u64);
-            assert_eq!(q_mul(a, b), (((a as u128) * (b as u128)) % (Q64_P as u128)) as u64);
+            assert_eq!(
+                q_add(a, b),
+                (((a as u128) + (b as u128)) % (Q64_P as u128)) as u64
+            );
+            assert_eq!(
+                q_mul(a, b),
+                (((a as u128) * (b as u128)) % (Q64_P as u128)) as u64
+            );
             if a != 0 {
                 assert_eq!(q_mul(a, q_inv(a)), 1);
             }

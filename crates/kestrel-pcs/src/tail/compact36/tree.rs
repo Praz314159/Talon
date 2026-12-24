@@ -6,9 +6,8 @@ use std::sync::Arc;
 use talon_math::config::{num_threads, par_map_range};
 use talon_math::error::WireError;
 use talon_math::ring::r64_q36::{
-    build_eq_table_q36_lsb, negacyclic_adjoint_poly_q36, q36_add, q36_from_i64, q36_mul,
-    q36_reduce128, q36_sub, PartialNtt64Q36, Q36Ext4, SlotAcc64, Q36_BITS, Q36_P, R64_D,
-    R64_LOG_D,
+    PartialNtt64Q36, Q36_BITS, Q36_P, Q36Ext4, R64_D, R64_LOG_D, SlotAcc64, build_eq_table_q36_lsb,
+    negacyclic_adjoint_poly_q36, q36_add, q36_from_i64, q36_mul, q36_reduce128, q36_sub,
 };
 use talon_math::transcript::{Shake256, Transcript};
 use talon_math::wire::{ByteReader, ByteWriter};
@@ -429,11 +428,12 @@ impl Q36TreeAjtai {
             })
         };
 
-        let row_polys: Vec<[Q36Ext4; R64_D]> = if k >= 4 && active_cols.len() >= 64 && num_threads() > 1 {
-            par_map_range(k, eval_row)
-        } else {
-            (0..k).map(eval_row).collect()
-        };
+        let row_polys: Vec<[Q36Ext4; R64_D]> =
+            if k >= 4 && active_cols.len() >= 64 && num_threads() > 1 {
+                par_map_range(k, eval_row)
+            } else {
+                (0..k).map(eval_row).collect()
+            };
 
         let mut tot = Q36Ext4::ZERO;
         for poly in &row_polys {

@@ -1,12 +1,12 @@
 //! Epoch-registry mode (zero raw public keys on verifier, Split-Root Kestrel PCS opening).
 
 use kestrel_pcs::{commit_half, open_split_with_seed, verify_split_with_seed};
-use talon_math::config::{num_threads, par_map_range, par_scope, ProverConfig};
+use talon_math::config::{ProverConfig, num_threads, par_map_range, par_scope};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb, Q64Ext,
-    Q64ExtAcc, SumcheckRoundDeg2Q64,
+    Q64Ext, Q64ExtAcc, SumcheckRoundDeg2Q64, build_eq_table_q64_lsb, challenge_q64_ext,
+    challenge_q64_ext_vec, eval_eq_q64_lsb,
 };
-use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_OUT};
+use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj2Level};
 use talon_math::projections::kane_nelson::absorb_kn_y;
 use talon_math::transcript::Transcript;
 
@@ -17,9 +17,9 @@ use crate::piop::{
 };
 use crate::statement::{absorb_epoch_statement, absorb_quad_finals, compute_unified_final_rhs};
 use crate::{
-    check_bin1_2l_norm, check_unified_sc_canonical, is_canon_q64_ext, EpochProof, EpochRegistry,
-    EpochVerifierKey, FalconSignature, OffloadBatchProofQ64, Peregrine, FALCON_BETA_SQ, FALCON_N,
-    FALCON_Q,
+    EpochProof, EpochRegistry, EpochVerifierKey, FALCON_BETA_SQ, FALCON_N, FALCON_Q,
+    FalconSignature, OffloadBatchProofQ64, Peregrine, check_bin1_2l_norm,
+    check_unified_sc_canonical, is_canon_q64_ext,
 };
 
 impl Peregrine {
@@ -74,7 +74,6 @@ impl Peregrine {
         }
     }
 
-
     // =========================================================================
     // B. Epoch-Registry Mode (0 raw public keys on verifier, Split-Root Kestrel PCS)
     // =========================================================================
@@ -105,7 +104,13 @@ impl Peregrine {
 
             let mut tr = Transcript::new(b"peregrine_v5_epoch");
             tr.absorb_bytes(b"p5_params_digest", &self.params_digest(true));
-            absorb_epoch_statement(&mut tr, &reg.epoch_pk_digest, &reg.right_state.root, &tc_centered, bitmask);
+            absorb_epoch_statement(
+                &mut tr,
+                &reg.epoch_pk_digest,
+                &reg.right_state.root,
+                &tc_centered,
+                bitmask,
+            );
             left_state.root.absorb_into(b"u_w", &mut tr);
 
             let m_w = w_left.len();
@@ -168,8 +173,7 @@ impl Peregrine {
 
             let r_coef = &piop.r_lsb[..9];
             let r_sig = &piop.r_lsb[9..];
-            let eq_r_coef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
             let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
 
             // Fold `w_at_r_sig` across the 4 quadrants into one 512-element vector `w_quad_512`
@@ -336,16 +340,11 @@ impl Peregrine {
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
-                seed1,
-                seed2,
-                proof.bin1_nonce,
-                m_w,
-                m_w,
-            )
-            .ok_or(VerifyError::VerificationFailed(
-                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+            let proj =
+                Bin1Proj2Level::try_from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w)
+                    .ok_or(VerifyError::VerificationFailed(
+                    "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+                ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
             check_bin1_2l_norm(&proof.y0, self.beta_0)?;
@@ -392,12 +391,8 @@ impl Peregrine {
                 .add(gamma_ring.mul(ring_rhs))
                 .add(gamma_bin1.mul(bin1_rhs.finalize()));
 
-            let (ch_msb, final_claim) = verify_deg3_rounds_q64(
-                &proof.sc_unified.rounds,
-                init_claim,
-                &mut tr,
-                b"p5_sc",
-            );
+            let (ch_msb, final_claim) =
+                verify_deg3_rounds_q64(&proof.sc_unified.rounds, init_claim, &mut tr, b"p5_sc");
             let mut r_lsb = ch_msb;
             r_lsb.reverse();
             let r_coef = &r_lsb[..9];
@@ -441,14 +436,9 @@ impl Peregrine {
                 .add(eq_q[3].mul(sc.final_e));
             let offload_init = v_w.add(batch_h.mul(proof.v_htilde));
 
-            let (r_b_lsb, offload_final) = verify_offload_batch_9(
-                &proof.sc_offload.rounds,
-                offload_init,
-                &mut tr,
-                b"p5_off",
-            );
-            let eq_r_coef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let (r_b_lsb, offload_final) =
+                verify_offload_batch_9(&proof.sc_offload.rounds, offload_init, &mut tr, b"p5_off");
+            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
             let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
             let eq_rb = build_eq_table_q64_lsb(&r_b_lsb);
             let mut u_at_rb = Q64ExtAcc::ZERO;
@@ -456,9 +446,11 @@ impl Peregrine {
                 u_at_rb.add_mul(eq_rb[b], u_ring[b]);
             }
             let eq_rcoef_at_rb = eval_eq_q64_lsb(r_coef, &r_b_lsb);
-            let expected_offload = eq_rcoef_at_rb
-                .mul(proof.sc_offload.final_w)
-                .add(batch_h.mul(u_at_rb.finalize()).mul(proof.sc_offload.final_h));
+            let expected_offload = eq_rcoef_at_rb.mul(proof.sc_offload.final_w).add(
+                batch_h
+                    .mul(u_at_rb.finalize())
+                    .mul(proof.sc_offload.final_h),
+            );
             if expected_offload != offload_final {
                 return Err(VerifyError::VerificationFailed(
                     "peregrine: offload batch sumcheck final mismatch",
@@ -500,9 +492,7 @@ impl Peregrine {
                 &bridge_seed,
                 cfg,
             )
-            .map_err(|_| {
-                VerifyError::VerificationFailed("peregrine: Kestrel split verify failed")
-            })
+            .map_err(|_| VerifyError::VerificationFailed("peregrine: Kestrel split verify failed"))
         })
     }
 }
@@ -591,4 +581,3 @@ fn verify_offload_batch_9(
     }
     (ch, claim)
 }
-

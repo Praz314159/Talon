@@ -66,10 +66,10 @@ pub mod x86 {
 mod tests {
     use super::has_avx512_q64;
     use super::x86::*;
-    use crate::field::goldilocks::{gl_add_nc, gl_canon, gl_mul_nc, gl_sub_nc, GOLDILOCKS_P};
+    use crate::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_canon, gl_mul_nc, gl_sub_nc};
     use crate::field::q64::{
-        p2_add_nc, p2_canon, p2_mul_nc, p2_sub_nc, q_add, q_mul, q_sub, DualNegacyclicNtt128,
-        Q64Ext, P2, Q64_P, R128_D,
+        DualNegacyclicNtt128, P2, Q64_P, Q64Ext, R128_D, p2_add_nc, p2_canon, p2_mul_nc, p2_sub_nc,
+        q_add, q_mul, q_sub,
     };
     use crate::transcript::FastPrng;
     use std::arch::x86_64::*;
@@ -82,9 +82,36 @@ mod tests {
         let mut prng = FastPrng::from_seed(&[0x5Au8; 32], 123);
         unsafe {
             // 1. Goldilocks, P2, Q64, Q64Ext arithmetic including extreme edge values!
-            let edges_gl = [0u64, 1, 2, GOLDILOCKS_P - 1, GOLDILOCKS_P, u64::MAX - 1, u64::MAX, 0x1234_5678_9abc_def0];
-            let edges_p2 = [0u64, 1, 2, P2 - 1, P2, u64::MAX - 1, u64::MAX, 0xdead_beef_cafe_babe];
-            let edges_q = [0u64, 1, 2, Q64_P - 1, Q64_P - 2, 1u64 << 63, 0x8000_0000_0000_0001, 0x1234_5678_9abc_def0];
+            let edges_gl = [
+                0u64,
+                1,
+                2,
+                GOLDILOCKS_P - 1,
+                GOLDILOCKS_P,
+                u64::MAX - 1,
+                u64::MAX,
+                0x1234_5678_9abc_def0,
+            ];
+            let edges_p2 = [
+                0u64,
+                1,
+                2,
+                P2 - 1,
+                P2,
+                u64::MAX - 1,
+                u64::MAX,
+                0xdead_beef_cafe_babe,
+            ];
+            let edges_q = [
+                0u64,
+                1,
+                2,
+                Q64_P - 1,
+                Q64_P - 2,
+                1u64 << 63,
+                0x8000_0000_0000_0001,
+                0x1234_5678_9abc_def0,
+            ];
 
             for round in 0..200 {
                 let mut a = [0u64; 8];
@@ -105,15 +132,24 @@ mod tests {
                 let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
                 let mut out = [0u64; 8];
 
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_mul_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    gl_canon_x8(gl_mul_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], gl_canon(gl_mul_nc(a[i], b[i])), "gl_mul mismatch");
                 }
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_add_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    gl_canon_x8(gl_add_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], gl_canon(gl_add_nc(a[i], b[i])), "gl_add mismatch");
                 }
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, gl_canon_x8(gl_sub_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    gl_canon_x8(gl_sub_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], gl_canon(gl_sub_nc(a[i], b[i])), "gl_sub mismatch");
                 }
@@ -123,7 +159,9 @@ mod tests {
                     use crate::field::goldilocks::{Gl2, GlNttPlan};
                     for &n in &[32usize, 64, 128, 256] {
                         let plan = GlNttPlan::new(n);
-                        let orig: Vec<u64> = (0..n).map(|k| (prng.next_u64() + k as u64) % GOLDILOCKS_P).collect();
+                        let orig: Vec<u64> = (0..n)
+                            .map(|k| (prng.next_u64() + k as u64) % GOLDILOCKS_P)
+                            .collect();
                         let mut a_ref = orig.clone();
                         let mut a_avx = orig.clone();
                         plan.forward(&mut a_ref);
@@ -136,8 +174,18 @@ mod tests {
                         assert_eq!(a_avx, orig, "gl_ntt_gs_inv roundtrip mismatch n={n}");
                     }
                     let m = 64usize;
-                    let a_v: Vec<Gl2> = (0..m).map(|_| Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P }).collect();
-                    let b_v: Vec<Gl2> = (0..m).map(|_| Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P }).collect();
+                    let a_v: Vec<Gl2> = (0..m)
+                        .map(|_| Gl2 {
+                            c0: prng.next_u64() % GOLDILOCKS_P,
+                            c1: prng.next_u64() % GOLDILOCKS_P,
+                        })
+                        .collect();
+                    let b_v: Vec<Gl2> = (0..m)
+                        .map(|_| Gl2 {
+                            c0: prng.next_u64() % GOLDILOCKS_P,
+                            c1: prng.next_u64() % GOLDILOCKS_P,
+                        })
+                        .collect();
                     let (g0_a, g2_a) = gl2_sc_roundk_eval_avx512(&a_v, &b_v, 0, m / 2);
                     let mut g0_s = Gl2::ZERO;
                     let mut g2_s = Gl2::ZERO;
@@ -148,33 +196,51 @@ mod tests {
                         g2_s = g2_s.add(a2.mul(b2));
                     }
                     assert_eq!((g0_a, g2_a), (g0_s, g2_s), "gl2_sc_roundk mismatch");
-                    let r = Gl2 { c0: prng.next_u64() % GOLDILOCKS_P, c1: prng.next_u64() % GOLDILOCKS_P };
+                    let r = Gl2 {
+                        c0: prng.next_u64() % GOLDILOCKS_P,
+                        c1: prng.next_u64() % GOLDILOCKS_P,
+                    };
                     let mut dst_a = vec![Gl2::ZERO; m / 2];
                     gl2_sc_fold_slice_avx512(&a_v, &mut dst_a, 0, r);
                     for i in 0..(m / 2) {
-                        assert_eq!(dst_a[i], a_v[2 * i].add(r.mul(a_v[2 * i + 1].sub(a_v[2 * i]))), "gl2_sc_fold mismatch");
+                        assert_eq!(
+                            dst_a[i],
+                            a_v[2 * i].add(r.mul(a_v[2 * i + 1].sub(a_v[2 * i]))),
+                            "gl2_sc_fold mismatch"
+                        );
                     }
                 }
 
                 // P2
                 if round == 0 {
                     a = edges_p2;
-                    for i in 0..8 { b[i] = edges_p2[7 - i]; }
+                    for i in 0..8 {
+                        b[i] = edges_p2[7 - i];
+                    }
                 } else if round == 1 {
                     a = edges_p2;
                     b = edges_p2;
                 }
                 let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
                 let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_mul_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    p2_canon_x8(p2_mul_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], p2_canon(p2_mul_nc(a[i], b[i])), "p2_mul mismatch");
                 }
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_add_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    p2_canon_x8(p2_add_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], p2_canon(p2_add_nc(a[i], b[i])), "p2_add mismatch");
                 }
-                _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, p2_canon_x8(p2_sub_nc_x8(va, vb)));
+                _mm512_storeu_si512(
+                    out.as_mut_ptr() as *mut __m512i,
+                    p2_canon_x8(p2_sub_nc_x8(va, vb)),
+                );
                 for i in 0..8 {
                     assert_eq!(out[i], p2_canon(p2_sub_nc(a[i], b[i])), "p2_sub mismatch");
                 }
@@ -228,7 +294,9 @@ mod tests {
 
             // 3. Sumcheck round 0 & round k bit-exactness vs scalar!
             let n = 64usize;
-            let a_i: Vec<i64> = (0..n).map(|_| (prng.next_u64() % 2001) as i64 - 1000).collect();
+            let a_i: Vec<i64> = (0..n)
+                .map(|_| (prng.next_u64() % 2001) as i64 - 1000)
+                .collect();
             let b_e: Vec<Q64Ext> = (0..n)
                 .map(|_| Q64Ext {
                     c0: prng.next_u64() % Q64_P,
@@ -246,12 +314,16 @@ mod tests {
             assert_eq!(vg0, sg0, "round0 g0 mismatch");
             assert_eq!(vg2, sg2, "round0 g2 mismatch");
 
-            let r0 = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+            let r0 = Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            };
             let mut va_next = vec![Q64Ext::ZERO; n / 2];
             let mut vb_next = vec![Q64Ext::ZERO; n / 2];
             sumcheck_round0_fold_avx512(&a_i, &b_e, &mut va_next, &mut vb_next, 0, r0);
             for i in 0..(n / 2) {
-                let ea = Q64Ext::from_i64(a_i[2 * i]).add(r0.scale_i64(a_i[2 * i + 1] - a_i[2 * i]));
+                let ea =
+                    Q64Ext::from_i64(a_i[2 * i]).add(r0.scale_i64(a_i[2 * i + 1] - a_i[2 * i]));
                 let eb = b_e[2 * i].add(r0.mul(b_e[2 * i + 1].sub(b_e[2 * i])));
                 assert_eq!(va_next[i], ea, "round0 fold a mismatch");
                 assert_eq!(vb_next[i], eb, "round0 fold b mismatch");
@@ -261,8 +333,12 @@ mod tests {
             let (mut skg0, mut skg2) = (Q64Ext::ZERO, Q64Ext::ZERO);
             for i in 0..(n / 4) {
                 skg0 = skg0.add(va_next[2 * i].mul(vb_next[2 * i]));
-                let a2 = va_next[2 * i + 1].add(va_next[2 * i + 1]).sub(va_next[2 * i]);
-                let b2 = vb_next[2 * i + 1].add(vb_next[2 * i + 1]).sub(vb_next[2 * i]);
+                let a2 = va_next[2 * i + 1]
+                    .add(va_next[2 * i + 1])
+                    .sub(va_next[2 * i]);
+                let b2 = vb_next[2 * i + 1]
+                    .add(vb_next[2 * i + 1])
+                    .sub(vb_next[2 * i]);
                 skg2 = skg2.add(a2.mul(b2));
             }
             assert_eq!(vkg0, skg0, "roundk g0 mismatch");
@@ -298,7 +374,12 @@ mod tests {
                 }
             }
             for i in 0..R128_D {
-                assert_eq!(got[i], crate::field::q64::q_reduce128(acc[i]), "sparse_leaf_acc mismatch at {}", i);
+                assert_eq!(
+                    got[i],
+                    crate::field::q64::q_reduce128(acc[i]),
+                    "sparse_leaf_acc mismatch at {}",
+                    i
+                );
             }
 
             // 5. Q64Ext negacyclic conv-dot AVX-512 bit-exactness vs scalar!
@@ -308,9 +389,18 @@ mod tests {
             let mut b_ext_c0 = [0u64; 2 * R128_D];
             let mut b_ext_c1 = [0u64; 2 * R128_D];
             for i in 0..R128_D {
-                pa[i] = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
-                pb[i] = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
-                pt[i] = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+                pa[i] = Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                };
+                pb[i] = Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                };
+                pt[i] = Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                };
                 let nb = pb[i].neg();
                 b_ext_c0[i] = nb.c0;
                 b_ext_c1[i] = nb.c1;
@@ -333,13 +423,15 @@ mod tests {
             for i in 0..R128_D {
                 exp_dot.add_mul(conv[i].finalize(), pt[i]);
             }
-            assert_eq!(got_dot, exp_dot.finalize(), "q64ext_negacyclic_conv_dot mismatch");
+            assert_eq!(
+                got_dot,
+                exp_dot.finalize(),
+                "q64ext_negacyclic_conv_dot mismatch"
+            );
 
             // 6. AVX-512IFMA 50-bit NTT, deferred MAC, and biased-32b `zs` accumulator bit-exactness!
             if super::has_avx512_ifma() {
-                use crate::ring::ifma_ntt::{
-                    i64_small_to_ifma_p, reduce_ifma_acc, IfmaCrtNtt128,
-                };
+                use crate::ring::ifma_ntt::{IfmaCrtNtt128, i64_small_to_ifma_p, reduce_ifma_acc};
                 let ifma = IfmaCrtNtt128::new();
                 for plan in &ifma.plans {
                     let mut a = [0u64; R128_D];
@@ -365,8 +457,16 @@ mod tests {
                     let mut inv_sca = fwd_sca;
                     ifma_ntt128_inv_avx512(&mut inv_avx, plan);
                     plan.inverse_scalar(&mut inv_sca);
-                    assert_eq!(inv_avx, a, "ifma_ntt_inv roundtrip mismatch for p={}", plan.p);
-                    assert_eq!(inv_avx, inv_sca, "ifma_ntt_inv vs scalar mismatch for p={}", plan.p);
+                    assert_eq!(
+                        inv_avx, a,
+                        "ifma_ntt_inv roundtrip mismatch for p={}",
+                        plan.p
+                    );
+                    assert_eq!(
+                        inv_avx, inv_sca,
+                        "ifma_ntt_inv vs scalar mismatch for p={}",
+                        plan.p
+                    );
 
                     let mut acc_lo = [0u64; R128_D];
                     let mut acc_hi = [0u64; R128_D];
@@ -378,8 +478,8 @@ mod tests {
                     for _ in 0..16 {
                         ifma_deferred_mac_128_avx512(&mut acc_lo, &mut acc_hi, &ah, &bh);
                         for i in 0..R128_D {
-                            ref_acc[i] = (ref_acc[i] + (ah[i] as u128) * (bh[i] as u128))
-                                % (plan.p as u128);
+                            ref_acc[i] =
+                                (ref_acc[i] + (ah[i] as u128) * (bh[i] as u128)) % (plan.p as u128);
                         }
                     }
                     for i in 0..R128_D {
@@ -425,7 +525,12 @@ mod tests {
                     })
                     .collect();
                 let mut got_zs = [Q64Ext::ZERO; R128_D];
-                assert!(ifma_stage_zs_col_32b_avx512(&col, &eq_poly, r_i, &mut got_zs));
+                assert!(ifma_stage_zs_col_32b_avx512(
+                    &col,
+                    &eq_poly,
+                    r_i,
+                    &mut got_zs
+                ));
                 let mut exp_acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
                 for rho in 0..r_i {
                     let e = eq_poly[rho];
@@ -434,7 +539,12 @@ mod tests {
                     }
                 }
                 for k in 0..R128_D {
-                    assert_eq!(got_zs[k], exp_acc[k].finalize(), "ifma_stage_zs mismatch at {}", k);
+                    assert_eq!(
+                        got_zs[k],
+                        exp_acc[k].finalize(),
+                        "ifma_stage_zs mismatch at {}",
+                        k
+                    );
                 }
             }
 
@@ -443,13 +553,22 @@ mod tests {
             let mut ax_ref = vec![Q64Ext::ZERO; 64];
             let mut ax_x = vec![Q64Ext::ZERO; 64];
             for i in 0..64 {
-                let a = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
-                let x = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+                let a = Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                };
+                let x = Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                };
                 ax_acc[i] = a;
                 ax_ref[i] = a;
                 ax_x[i] = x;
             }
-            let s = Q64Ext { c0: prng.next_u64() % Q64_P, c1: prng.next_u64() % Q64_P };
+            let s = Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            };
             q64ext_axpy_slice_avx512(&mut ax_acc, s, &ax_x);
             for i in 0..64 {
                 ax_ref[i] = ax_ref[i].add(s.mul(ax_x[i]));
@@ -474,7 +593,10 @@ mod tests {
                     if j == 7 {
                         Q64Ext::ZERO
                     } else if j == 0 || j == 1023 || j == 1024 {
-                        Q64Ext { c0: Q64_P - 1, c1: Q64_P - 1 }
+                        Q64Ext {
+                            c0: Q64_P - 1,
+                            c1: Q64_P - 1,
+                        }
                     } else {
                         Q64Ext {
                             c0: prng.next_u64() % Q64_P,
@@ -488,7 +610,8 @@ mod tests {
             let j_start = 17usize;
             let base_idx = ((row_k as u64) << 40) | ((j_start as u64) << 7);
             // Force lane 0 of j_start to hit `u64::MAX >= Q64_P` so rejection fallback is tested!
-            let k0_reject = inv_sm64(u64::MAX).wrapping_sub(base_idx.wrapping_mul(0x9e3779b97f4a7c15));
+            let k0_reject =
+                inv_sm64(u64::MAX).wrapping_sub(base_idx.wrapping_mul(0x9e3779b97f4a7c15));
             let ifma_test = crate::ring::ifma_ntt::IfmaCrtNtt128::new();
             for &k0_s in &[prng.next_u64(), k0_reject] {
                 let mut got_poly = [0u64; R128_D];
@@ -500,16 +623,37 @@ mod tests {
                 q64_flat_stream_comb_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_comb);
                 let mut got_ifma_comb = [Q64Ext::ZERO; R128_D];
                 if super::has_avx512_ifma() {
-                    q64_flat_stream_comb_ifma_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_ifma_comb);
+                    q64_flat_stream_comb_ifma_avx512(
+                        k0_s,
+                        k1_s,
+                        row_k,
+                        j_start,
+                        &eq_stream,
+                        &mut got_ifma_comb,
+                    );
                     let mut got_ifma_ntt = [[0u64; R128_D]; 3];
-                    q64_flat_gen_poly_ifma_avx512(k0_s, k1_s, row_k, j_start, &ifma_test.plans, 3, &mut got_ifma_ntt);
+                    q64_flat_gen_poly_ifma_avx512(
+                        k0_s,
+                        k1_s,
+                        row_k,
+                        j_start,
+                        &ifma_test.plans,
+                        3,
+                        &mut got_ifma_ntt,
+                    );
                     for r in 0..3 {
                         let mut exp_p = [0u64; R128_D];
                         for i in 0..R128_D {
-                            exp_p[i] = crate::ring::ifma_ntt::centered_q64_to_ifma_p(got_poly[i], ifma_test.plans[r].p);
+                            exp_p[i] = crate::ring::ifma_ntt::centered_q64_to_ifma_p(
+                                got_poly[i],
+                                ifma_test.plans[r].p,
+                            );
                         }
                         ifma_ntt128_fwd_avx512(&mut exp_p, &ifma_test.plans[r]);
-                        assert_eq!(got_ifma_ntt[r], exp_p, "q64_flat_gen_poly_ifma mismatch r={r}");
+                        assert_eq!(
+                            got_ifma_ntt[r], exp_p,
+                            "q64_flat_gen_poly_ifma mismatch r={r}"
+                        );
                     }
                 }
 
@@ -531,8 +675,16 @@ mod tests {
                         };
                         if dj == 0 {
                             assert_eq!(got_poly[i], r, "q64_flat_gen_poly mismatch at {i}");
-                            assert_eq!(got_ext[R128_D + i], r, "q64_flat_gen_poly_ext + mismatch at {i}");
-                            assert_eq!(got_ext[i], if r == 0 { 0 } else { Q64_P - r }, "q64_flat_gen_poly_ext - mismatch at {i}");
+                            assert_eq!(
+                                got_ext[R128_D + i],
+                                r,
+                                "q64_flat_gen_poly_ext + mismatch at {i}"
+                            );
+                            assert_eq!(
+                                got_ext[i],
+                                if r == 0 { 0 } else { Q64_P - r },
+                                "q64_flat_gen_poly_ext - mismatch at {i}"
+                            );
                         }
                         ref_acc[i].add_scaled_u64(ej, r);
                     }
@@ -541,7 +693,10 @@ mod tests {
                     let exp = ref_acc[i].finalize();
                     assert_eq!(got_comb[i], exp, "q64_flat_stream_comb mismatch at {i}");
                     if super::has_avx512_ifma() {
-                        assert_eq!(got_ifma_comb[i], exp, "q64_flat_stream_comb_ifma mismatch at {i}");
+                        assert_eq!(
+                            got_ifma_comb[i], exp,
+                            "q64_flat_stream_comb_ifma mismatch at {i}"
+                        );
                     }
                 }
             }
@@ -556,7 +711,9 @@ mod tests {
         let mut prng = FastPrng::from_seed(&[0xB7u8; 32], 99);
         // 1. Shake256 x8 vs scalar Shake256 across non-multiple-of-rate length (400 B)
         let bufs: [Vec<u8>; 8] = std::array::from_fn(|k| {
-            (0..400).map(|i| ((prng.next_u64() as usize + k + i) & 0xFF) as u8).collect()
+            (0..400)
+                .map(|i| ((prng.next_u64() as usize + k + i) & 0xFF) as u8)
+                .collect()
         });
         let refs: [&[u8]; 8] = std::array::from_fn(|k| bufs[k].as_slice());
         let d8 = unsafe { shake256_x8_32(refs) };
@@ -601,7 +758,8 @@ mod tests {
                 c0: prng.next_u64() % Q64_P,
                 c1: prng.next_u64() % Q64_P,
             });
-            let row: [i16; 512] = std::array::from_fn(|_| ((prng.next_u64() % 12289) as i16) - 6144);
+            let row: [i16; 512] =
+                std::array::from_fn(|_| ((prng.next_u64() % 12289) as i16) - 6144);
             let plan = Avx512FalconDotPlan::new(&u);
             let got = unsafe { plan.dot_i16_avx512_ifma(&row) };
             let mut acc = crate::field::q64::Q64ExtAcc::ZERO;
@@ -617,9 +775,15 @@ mod tests {
         let step = k1 | 1;
         let len = 600usize; // spans >2 TILE=255 chunks!
         let start = 37usize;
-        let b_small: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 257) as i64) - 128).collect();
-        let b_med: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 1_000_001) as i64) - 500_000).collect();
-        let b_big: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 1_000_000_000_000) as i64) - 500_000_000_000).collect();
+        let b_small: Vec<i64> = (0..len)
+            .map(|_| ((prng.next_u64() % 257) as i64) - 128)
+            .collect();
+        let b_med: Vec<i64> = (0..len)
+            .map(|_| ((prng.next_u64() % 1_000_001) as i64) - 500_000)
+            .collect();
+        let b_big: Vec<i64> = (0..len)
+            .map(|_| ((prng.next_u64() % 1_000_000_000_000) as i64) - 500_000_000_000)
+            .collect();
         let blocks = [b_small.as_slice(), b_med.as_slice(), b_big.as_slice()];
         let mut got_b = [[0i64; 256]; 3];
         unsafe { avx512_bin1_apply_blocks(k0, k1, start, &blocks, &mut got_b) };
@@ -641,17 +805,24 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(got_b[bi], exp, "avx512_bin1_apply_blocks mismatch on block {bi}");
+            assert_eq!(
+                got_b[bi], exp,
+                "avx512_bin1_apply_blocks mismatch on block {bi}"
+            );
         }
 
         // 4. avx512_q32ext8_sc_eval, avx512_q32ext8_sc_fold_slice, and avx512_q32ext8_eval_row_slots
-        use crate::ring::r64_q32::{Q32Ext8, Q32_P};
+        use crate::ring::r64_q32::{Q32_P, Q32Ext8};
         let n_k0 = 64usize;
         let ak0: Vec<Q32Ext8> = (0..n_k0)
-            .map(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) })
+            .map(|_| Q32Ext8 {
+                c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P),
+            })
             .collect();
         let bk0: Vec<Q32Ext8> = (0..n_k0)
-            .map(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) })
+            .map(|_| Q32Ext8 {
+                c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P),
+            })
             .collect();
         let (vg0, vg2) = unsafe { avx512_q32ext8_sc_eval(&ak0, &bk0, 0, n_k0 / 2) };
         let (mut sg0, mut sg2) = (Q32Ext8::ZERO, Q32Ext8::ZERO);
@@ -665,15 +836,25 @@ mod tests {
         }
         assert_eq!((vg0, vg2), (sg0, sg2), "avx512_q32ext8_sc_eval mismatch");
 
-        let rk0 = Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) };
+        let rk0 = Q32Ext8 {
+            c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P),
+        };
         let mut fk0 = vec![Q32Ext8::ZERO; n_k0 / 2];
         unsafe { avx512_q32ext8_sc_fold_slice(&ak0, &mut fk0, 0, rk0) };
         for j in 0..(n_k0 / 2) {
-            assert_eq!(fk0[j], ak0[2 * j].add(rk0.mul(ak0[2 * j + 1].sub(ak0[2 * j]))), "avx512_q32ext8_sc_fold_slice mismatch at {j}");
+            assert_eq!(
+                fk0[j],
+                ak0[2 * j].add(rk0.mul(ak0[2 * j + 1].sub(ak0[2 * j]))),
+                "avx512_q32ext8_sc_fold_slice mismatch at {j}"
+            );
         }
 
         let a_row: Vec<[Q32Ext8; 8]> = (0..n_k0)
-            .map(|_| std::array::from_fn(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) }))
+            .map(|_| {
+                std::array::from_fn(|_| Q32Ext8 {
+                    c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P),
+                })
+            })
             .collect();
         let got_slots = unsafe { avx512_q32ext8_eval_row_slots(&ak0, &a_row) };
         for s in 0..8 {
@@ -681,22 +862,42 @@ mod tests {
             for j in 0..n_k0 {
                 exp = exp.add(ak0[j].mul(a_row[j][s]));
             }
-            assert_eq!(got_slots[s], exp, "avx512_q32ext8_eval_row_slots mismatch at slot {s}");
+            assert_eq!(
+                got_slots[s], exp,
+                "avx512_q32ext8_eval_row_slots mismatch at slot {s}"
+            );
         }
 
         // 5. Peregrine AVX-512 MSB-fold + Round-0/Round-k eval bit-exactness!
-        let rand_q = |p: &mut FastPrng| Q64Ext { c0: p.next_u64() % Q64_P, c1: p.next_u64() % Q64_P };
-        let s1_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
-        let s1_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
-        let s2_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
-        let s2_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
-        let k_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 2001) as i64) - 1000).collect();
-        let k_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 2001) as i64) - 1000).collect();
+        let rand_q = |p: &mut FastPrng| Q64Ext {
+            c0: p.next_u64() % Q64_P,
+            c1: p.next_u64() % Q64_P,
+        };
+        let s1_0i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+            .collect();
+        let s1_1i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+            .collect();
+        let s2_0i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+            .collect();
+        let s2_1i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+            .collect();
+        let k_0i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 2001) as i64) - 1000)
+            .collect();
+        let k_1i: Vec<i64> = (0..512)
+            .map(|_| ((prng.next_u64() % 2001) as i64) - 1000)
+            .collect();
         let ht0: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
         let ht1: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
         let eqc: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
         let (gn0, gn2, gn3, gr0, gr2, gr3) = unsafe {
-            peregrine_round0_sig_eval_avx512(&s1_0i, &s1_1i, &s2_0i, &s2_1i, &k_0i, &k_1i, &ht0, &ht1, &eqc, 12289)
+            peregrine_round0_sig_eval_avx512(
+                &s1_0i, &s1_1i, &s2_0i, &s2_1i, &k_0i, &k_1i, &ht0, &ht1, &eqc, 12289,
+            )
         };
         let (mut en0, mut en2, mut en3) = (0i128, 0i128, 0i128);
         let (mut er0, mut er2, mut er3) = (
@@ -724,8 +925,16 @@ mod tests {
             er2.add_scaled_i64(h2, v2);
             er3.add_scaled_i64(h3, v3);
         }
-        assert_eq!((gn0, gn2, gn3), (en0, en2, en3), "peregrine_round0_sig_eval norm mismatch");
-        assert_eq!((gr0, gr2, gr3), (er0.finalize(), er2.finalize(), er3.finalize()), "peregrine_round0_sig_eval ring mismatch");
+        assert_eq!(
+            (gn0, gn2, gn3),
+            (en0, en2, en3),
+            "peregrine_round0_sig_eval norm mismatch"
+        );
+        assert_eq!(
+            (gr0, gr2, gr3),
+            (er0.finalize(), er2.finalize(), er3.finalize()),
+            "peregrine_round0_sig_eval ring mismatch"
+        );
 
         let r_f = rand_q(&mut prng);
         let mut s1_f = vec![Q64Ext::ZERO; 512];
@@ -737,7 +946,11 @@ mod tests {
         let mut ht_f = ht0.clone();
         unsafe { q64ext_msb_fold_in_place_avx512(&mut ht_f, &ht1, r_f) };
         for j in 0..512 {
-            assert_eq!(ht_f[j], ht0[j].add(r_f.mul(ht1[j].sub(ht0[j]))), "q64ext_msb_fold_in_place mismatch at {j}");
+            assert_eq!(
+                ht_f[j],
+                ht0[j].add(r_f.mul(ht1[j].sub(ht0[j]))),
+                "q64ext_msb_fold_in_place mismatch at {j}"
+            );
         }
 
         let s1_0q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
@@ -747,7 +960,9 @@ mod tests {
         let k_0q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
         let k_1q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
         let got_k = unsafe {
-            peregrine_roundk_sig_eval_avx512(&s1_0q, &s1_1q, &s2_0q, &s2_1q, &k_0q, &k_1q, &ht0, &ht1, &eqc, 12289)
+            peregrine_roundk_sig_eval_avx512(
+                &s1_0q, &s1_1q, &s2_0q, &s2_1q, &k_0q, &k_1q, &ht0, &ht1, &eqc, 12289,
+            )
         };
         let (mut kn0, mut kn2, mut kn3, mut kr0, mut kr2, mut kr3) = (
             crate::field::q64::Q64ExtAcc::ZERO,
@@ -785,7 +1000,14 @@ mod tests {
         }
         assert_eq!(
             got_k,
-            (kn0.finalize(), kn2.finalize(), kn3.finalize(), kr0.finalize(), kr2.finalize(), kr3.finalize()),
+            (
+                kn0.finalize(),
+                kn2.finalize(),
+                kn3.finalize(),
+                kr0.finalize(),
+                kr2.finalize(),
+                kr3.finalize()
+            ),
             "peregrine_roundk_sig_eval mismatch"
         );
     }

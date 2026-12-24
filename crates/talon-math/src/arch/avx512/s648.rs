@@ -5,7 +5,6 @@ use std::arch::x86_64::*;
 use super::dispatch::{S648MontParamsRef, S648NttPair, S648NttU64};
 use crate::ring::s648::{Challenge162Signed, S648_D, S648_N81};
 
-
 // =========================================================================
 // 5. 8-wide AVX-512 31-bit Montgomery `S648` NTT (`ExactS648Mul64` `quot`)
 // =========================================================================
@@ -120,9 +119,7 @@ pub unsafe fn ntt648_fwd_i16_avx512(
             let s = a + b;
             if s >= p { s - p } else { s }
         };
-        let sub_p = |a: u64, b: u64| -> u64 {
-            if a >= b { a - b } else { a + p - b }
-        };
+        let sub_p = |a: u64, b: u64| -> u64 { if a >= b { a - b } else { a + p - b } };
         let mut row = [0u64; 8];
         for i in 0..S648_N81 {
             let mut v = [0u64; 8];
@@ -192,9 +189,7 @@ pub unsafe fn ntt648_fwd_i64_avx512(
             let s = a + b;
             if s >= p { s - p } else { s }
         };
-        let sub_p = |a: u64, b: u64| -> u64 {
-            if a >= b { a - b } else { a + p - b }
-        };
+        let sub_p = |a: u64, b: u64| -> u64 { if a >= b { a - b } else { a + p - b } };
         let mut row = [0u64; 8];
         for i in 0..S648_N81 {
             let mut v = [0u64; 8];
@@ -486,4 +481,3 @@ pub unsafe fn s648_mont_dot_t_chunk_avx512<const NC: usize>(
         (out0, out1)
     }
 }
-

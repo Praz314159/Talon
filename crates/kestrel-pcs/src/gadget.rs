@@ -2,13 +2,12 @@
 
 use talon_math::config::{num_threads, par_scope};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, q_inv, q_mul, q_neg, q_to_centered_i64, Q64Ext, Q64ExtAcc, Q64_P,
-    R128_D,
+    Q64_P, Q64Ext, Q64ExtAcc, R128_D, build_eq_table_q64_lsb, q_inv, q_mul, q_neg,
+    q_to_centered_i64,
 };
 use talon_math::projections::kane_nelson::checked_l2_norm_sq_i64;
 
 use crate::error::VerifyError;
-
 
 /// Balanced base-2^8 gadget decomposition parameters (`ell_g = 8` digits cover all centered mod-`q` values).
 pub const KR_GADGET_BITS: u32 = 8;
@@ -85,8 +84,14 @@ pub const fn gadget_b8_point_q64() -> ([Q64Ext; 3], Q64Ext) {
 /// `l = 8..16` for `c1`): `w~(r_poly || [r_0, r_1, r_2, r_3]) == C_ext * f~(r_poly)`.
 pub const fn gadget_b8_point_ext2() -> ([Q64Ext; 4], Q64Ext) {
     let ([r0, r1, r2], c_base) = gadget_b8_point_q64();
-    let r3 = Q64Ext { c0: 2, c1: q_neg(1) };
-    let u_minus_1 = Q64Ext { c0: q_neg(1), c1: 1 };
+    let r3 = Q64Ext {
+        c0: 2,
+        c1: q_neg(1),
+    };
+    let u_minus_1 = Q64Ext {
+        c0: q_neg(1),
+        c1: 1,
+    };
     let c_ext = c_base.mul(u_minus_1);
     ([r0, r1, r2, r3], c_ext)
 }
@@ -269,7 +274,11 @@ pub fn decompose_i32_poly_b16(vals: &[i32]) -> Vec<i64> {
         let nt = num_threads();
         let ch = len.div_ceil(nt);
         par_scope(|s| {
-            for ((c0, c1), v_ch) in w0.chunks_mut(ch).zip(w1.chunks_mut(ch)).zip(vals.chunks(ch)) {
+            for ((c0, c1), v_ch) in w0
+                .chunks_mut(ch)
+                .zip(w1.chunks_mut(ch))
+                .zip(vals.chunks(ch))
+            {
                 s.spawn(move || {
                     for i in 0..v_ch.len() {
                         let rem = v_ch[i] as i64;
@@ -361,7 +370,7 @@ pub fn decompose_i32_poly_b8(vals: &[i32]) -> Vec<i64> {
 /// from limb-major `w_hat` using exact `i128` accumulation.
 pub(crate) fn reconstruct_w_folded_b8(w_hat: &[i64], r_i: usize, ell_w: usize) -> Vec<i64> {
     let r_scalars = r_i * R128_D;
-    debug_assert!(ell_w >= 1 && ell_w <= KR_ELL_G && w_hat.len() >= ell_w * r_scalars);
+    debug_assert!((1..=KR_ELL_G).contains(&ell_w) && w_hat.len() >= ell_w * r_scalars);
     if ell_w == 1 {
         return w_hat[..r_scalars].to_vec();
     }
@@ -371,7 +380,8 @@ pub(crate) fn reconstruct_w_folded_b8(w_hat: &[i64], r_i: usize, ell_w: usize) -
         for l in 0..ell_w {
             acc += (w_hat[l * r_scalars + idx] as i128) * (B8_POWS_U64[l] as i128);
         }
-        out[idx] = i64::try_from(acc).expect("reconstruct_w_folded_b8: folded scalar overflowed i64");
+        out[idx] =
+            i64::try_from(acc).expect("reconstruct_w_folded_b8: folded scalar overflowed i64");
     }
     out
 }
@@ -437,4 +447,3 @@ pub(crate) fn check_bin1_norm(
     }
     Ok(())
 }
-

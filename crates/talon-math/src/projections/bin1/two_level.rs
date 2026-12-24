@@ -1,8 +1,8 @@
 //! 2-level composed $\mathrm{Bin}_1^{(2)} = J_2 (I_m \otimes J_1)$ projection (`Bin1Proj2Level`).
 
 use crate::config::{par_for_chunks_mut, par_map_range};
-use crate::field::q64::{build_eq_table_q64_lsb, Q64Ext};
-use crate::projections::bin1::{Bin1Proj256, BIN1_2L_NORM_SQ_NUM, BIN1_MAX_NONCE, BIN1_OUT};
+use crate::field::q64::{Q64Ext, build_eq_table_q64_lsb};
+use crate::projections::bin1::{BIN1_2L_NORM_SQ_NUM, BIN1_MAX_NONCE, BIN1_OUT, Bin1Proj256};
 use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
 use crate::transcript::Transcript;
 
@@ -251,7 +251,8 @@ impl Bin1Proj2Level {
             dst.len()
         );
         let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * BIN1_OUT];
-        self.p2.add_scaled_transpose_into_q64(&mut alpha_all, eta, gamma);
+        self.p2
+            .add_scaled_transpose_into_q64(&mut alpha_all, eta, gamma);
         par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {
             let alpha_j = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
             self.p1
@@ -263,7 +264,9 @@ impl Bin1Proj2Level {
         let r_in = &r[..self.log_n_in];
         let r_blk = &r[self.log_n_in..];
         let eq_blk = build_eq_table_q64_lsb(r_blk);
-        let alpha_folded = self.p2.fold_blocks_transpose_q64(eta, &eq_blk[..self.m_blks]);
+        let alpha_folded = self
+            .p2
+            .fold_blocks_transpose_q64(eta, &eq_blk[..self.m_blks]);
         self.p1.eval_transpose_at_q64(&alpha_folded, r_in)
     }
 
@@ -298,11 +301,18 @@ impl Bin1Proj2Level {
         for q in 0..4 {
             let mut r_full = Vec::with_capacity(r_lsb.len() + 2);
             r_full.extend_from_slice(r_lsb);
-            r_full.push(if (q & 1) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
-            r_full.push(if (q & 2) != 0 { Q64Ext::ONE } else { Q64Ext::ZERO });
+            r_full.push(if (q & 1) != 0 {
+                Q64Ext::ONE
+            } else {
+                Q64Ext::ZERO
+            });
+            r_full.push(if (q & 2) != 0 {
+                Q64Ext::ONE
+            } else {
+                Q64Ext::ZERO
+            });
             tot = tot.add(weights[q].mul(self.eval_transpose_at_q64(eta, &r_full)));
         }
         tot
     }
 }
-

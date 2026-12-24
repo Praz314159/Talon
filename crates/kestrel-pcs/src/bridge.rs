@@ -2,23 +2,23 @@
 
 use talon_math::arch::avx512::{Avx512IfmaToken, Avx512Q64Token};
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range};
-use talon_math::field::goldilocks::{gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc, GOLDILOCKS_P};
+use talon_math::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, eval_eq_q64_lsb, q_add, q_reduce128, Challenge128,
-    DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
+    Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
+    build_eq_table_q64_lsb, eval_eq_q64_lsb, q_add, q_reduce128,
 };
-use talon_math::projections::bin1::{Bin1Proj256, Bin1Proj2Level};
+use talon_math::projections::bin1::{Bin1Proj2Level, Bin1Proj256};
 use talon_math::projections::kane_nelson::KnProjection;
 use talon_math::transcript::{Shake256, Transcript};
 
 use crate::gadget::{
-    build_doubled_q64ext, decompose_i64_b8, eval_eq_bits_q64, eval_gadget_weight_q64,
-    gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext, B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G,
+    B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, decompose_i64_b8, eval_eq_bits_q64,
+    eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
 };
 use crate::params::KestrelStageParams;
+use crate::tree_ajtai::Q64SisNode;
 #[cfg(target_arch = "x86_64")]
 use crate::tree_ajtai::shared_ifma_ntt;
-use crate::tree_ajtai::Q64SisNode;
 #[cfg(target_arch = "x86_64")]
 use talon_math::ring::ifma_ntt::{ifma_p_to_centered_i64, reduce_ifma_acc};
 
@@ -92,9 +92,7 @@ impl SparseOneHotWitness {
             None
         });
         if let Some((c, t, hk)) = bad.into_iter().flatten().next() {
-            panic!(
-                "SparseOneHotWitness: hot_indices[{c}][{t}] = {hk} >= k_len ({k_len})"
-            );
+            panic!("SparseOneHotWitness: hot_indices[{c}][{t}] = {hk} >= k_len ({k_len})");
         }
     }
 
@@ -435,7 +433,10 @@ pub(crate) fn fold_and_decompose_w_one_hot(
 
 /// Commit a 2-tier stage matrix `W_i` (`m_i` contiguous columns of `r_i * 128` scalars)
 /// returning `(u_i, T_hat_a, T_hat_b)` where `u_i = B_a(T_hat_a) + B_b(T_hat_b) (mod q)`.
-pub(crate) fn commit_2tier_stage(st: &KestrelStageParams, w: &[i64]) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+pub(crate) fn commit_2tier_stage(
+    st: &KestrelStageParams,
+    w: &[i64],
+) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
@@ -485,7 +486,10 @@ pub(crate) fn commit_2tier_stage(st: &KestrelStageParams, w: &[i64]) -> (Q64SisN
 
 /// Commit half (`m_i / 2` columns) of a 2-tier stage matrix `W_i` (skipping all-zero columns!),
 /// returning `(u_half, t_hat_a_half, t_hat_b_half)` for Split-Root binding!
-pub(crate) fn commit_2tier_stage_half(st: &KestrelStageParams, w_half: &[i64]) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+pub(crate) fn commit_2tier_stage_half(
+    st: &KestrelStageParams,
+    w_half: &[i64],
+) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
     let half_m = lay.m_i / 2;
     let col_scalars = lay.r_i * R128_D;
@@ -536,7 +540,12 @@ pub(crate) fn commit_2tier_stage_half(st: &KestrelStageParams, w_half: &[i64]) -
 
 /// Compute per-column evaluation polynomials `Z_{i,j}(Y) = sum_rho eq(r_poly, rho) * W_{i,rho,j}(Y)`
 /// in parallel across columns `j = 0..m_i`.
-pub(crate) fn compute_stage_zs(w: &[i64], r_i: usize, m_i: usize, r_poly: &[Q64Ext]) -> Vec<[Q64Ext; R128_D]> {
+pub(crate) fn compute_stage_zs(
+    w: &[i64],
+    r_i: usize,
+    m_i: usize,
+    r_poly: &[Q64Ext],
+) -> Vec<[Q64Ext; R128_D]> {
     let eq_poly = build_eq_table_q64_lsb(r_poly);
     debug_assert_eq!(eq_poly.len(), r_i);
     let col_scalars = r_i * R128_D;
@@ -584,7 +593,11 @@ pub(crate) fn fold_and_decompose_w(
 ) -> Vec<i64> {
     let col_scalars = r_i * R128_D;
     let nt = num_threads().max(1);
-    let band_rows = (r_i / nt).clamp(16, 256).min(r_i).next_power_of_two().min(r_i);
+    let band_rows = (r_i / nt)
+        .clamp(16, 256)
+        .min(r_i)
+        .next_power_of_two()
+        .min(r_i);
     let n_bands = r_i.div_ceil(band_rows);
 
     let fold_band_scalar = |rho_start: usize, b_len: usize| -> Vec<[i64; R128_D]> {
@@ -602,8 +615,8 @@ pub(crate) fn fold_and_decompose_w(
 
     // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `m_i <= 2048`)
     #[cfg(target_arch = "x86_64")]
-    let bands: Vec<Vec<[i64; R128_D]>> = if let Some(ifma_tok) = Avx512IfmaToken::try_new()
-        .filter(|_| m_i <= 2048 && m_i >= 4)
+    let bands: Vec<Vec<[i64; R128_D]>> = if let Some(ifma_tok) =
+        Avx512IfmaToken::try_new().filter(|_| (4..=2048).contains(&m_i))
     {
         let ifma = shared_ifma_ntt();
         let plan0 = &ifma.plans[0];
@@ -685,7 +698,7 @@ pub(crate) fn fold_and_decompose_w(
         })
     } else {
         // Portable Fast Path: 64-bit Goldilocks 1-prime NTT fold (exact for `|w| < 2^44`, `m_i <= 4096`)
-        let use_gl = m_i >= 8 && m_i <= 4096;
+        let use_gl = (8..=4096).contains(&m_i);
         if use_gl {
             let c_hat: Vec<[u64; R128_D]> = (0..m_i)
                 .map(|j| {
@@ -882,7 +895,6 @@ pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
 /// Build the Stage `i` Bridge linear vector (Terms 0–5: `B`, `A`, `Z`, `claim`, `B_z` at `g4`,
 /// and optional direct `Bin1_w * G_w(w_hat)` at `g5`, excluding `W_{i+1}` Term 6 at `g6`)
 /// over `F_{q^2}^{out_polys * 128}`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bridge_linear_vec_core(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -955,19 +967,23 @@ pub(crate) fn build_bridge_linear_vec_core(
 
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let neg_g1 = g1.neg();
-    par_for_chunks_mut(&mut l_vec[t_off..t_off + t_scalars], col_ta_scalars, |j, col_dst| {
-        let cj = &cs[j];
-        for k in 0..lay.kappa_a {
-            let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
-            for l in 0..KR_ELL_G {
-                let sc = neg_g1.scale_base(B8_POWS_U64[l]);
-                let p_off = (k * KR_ELL_G + l) * R128_D;
-                for coeff in 0..R128_D {
-                    col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
+    par_for_chunks_mut(
+        &mut l_vec[t_off..t_off + t_scalars],
+        col_ta_scalars,
+        |j, col_dst| {
+            let cj = &cs[j];
+            for k in 0..lay.kappa_a {
+                let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
+                for l in 0..KR_ELL_G {
+                    let sc = neg_g1.scale_base(B8_POWS_U64[l]);
+                    let p_off = (k * KR_ELL_G + l) * R128_D;
+                    for coeff in 0..R128_D {
+                        col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     // ---- 2b. Optional `tb_block` (`k = kappa_a..kappa`) ----
     if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
@@ -980,20 +996,24 @@ pub(crate) fn build_bridge_linear_vec_core(
         l_vec[tb_off..tb_off + tb_scalars].copy_from_slice(&bb_t_alpha);
 
         let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
-        par_for_chunks_mut(&mut l_vec[tb_off..tb_off + tb_scalars], col_tb_scalars, |j, col_dst| {
-            let cj = &cs[j];
-            for kb in 0..lay.kappa_b {
-                let k = lay.kappa_a + kb;
-                let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
-                for l in 0..KR_ELL_G {
-                    let sc = neg_g1.scale_base(B8_POWS_U64[l]);
-                    let p_off = (kb * KR_ELL_G + l) * R128_D;
-                    for coeff in 0..R128_D {
-                        col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
+        par_for_chunks_mut(
+            &mut l_vec[tb_off..tb_off + tb_scalars],
+            col_tb_scalars,
+            |j, col_dst| {
+                let cj = &cs[j];
+                for kb in 0..lay.kappa_b {
+                    let k = lay.kappa_a + kb;
+                    let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
+                    for l in 0..KR_ELL_G {
+                        let sc = neg_g1.scale_base(B8_POWS_U64[l]);
+                        let p_off = (kb * KR_ELL_G + l) * R128_D;
+                        for coeff in 0..R128_D {
+                            col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + Term 4 (`g4 * B_z^T alpha_bz`) ----
@@ -1006,30 +1026,33 @@ pub(crate) fn build_bridge_linear_vec_core(
     let col_z_scalars = 2 * KR_ELL_G * R128_D;
     let neg_g2 = g2.neg();
     let u_ext = Q64Ext { c0: 0, c1: 1 };
-    par_for_chunks_mut(&mut l_vec[z_off..z_off + z_scalars], col_z_scalars, |j, col_dst| {
-        let adj_z = cs[j].mul_adjoint_q64_ext(alpha_z);
-        let e_col = eq_col[j].mul(g3);
-        for s in 0..2 {
-            let basis = if s == 0 { Q64Ext::ONE } else { u_ext };
-            for l in 0..KR_ELL_G {
-                let w_s_l = basis.scale_base(B8_POWS_U64[l]);
-                let sc3 = neg_g2.mul(w_s_l);
-                let sc4 = e_col.mul(w_s_l);
-                let p_off = (s * KR_ELL_G + l) * R128_D;
-                for coeff in 0..R128_D {
-                    col_dst[p_off + coeff] = col_dst[p_off + coeff]
-                        .add(adj_z[coeff].mul(sc3))
-                        .add(eq_coeff[coeff].mul(sc4));
+    par_for_chunks_mut(
+        &mut l_vec[z_off..z_off + z_scalars],
+        col_z_scalars,
+        |j, col_dst| {
+            let adj_z = cs[j].mul_adjoint_q64_ext(alpha_z);
+            let e_col = eq_col[j].mul(g3);
+            for s in 0..2 {
+                let basis = if s == 0 { Q64Ext::ONE } else { u_ext };
+                for l in 0..KR_ELL_G {
+                    let w_s_l = basis.scale_base(B8_POWS_U64[l]);
+                    let sc3 = neg_g2.mul(w_s_l);
+                    let sc4 = e_col.mul(w_s_l);
+                    let p_off = (s * KR_ELL_G + l) * R128_D;
+                    for coeff in 0..R128_D {
+                        col_dst[p_off + coeff] = col_dst[p_off + coeff]
+                            .add(adj_z[coeff].mul(sc3))
+                            .add(eq_coeff[coeff].mul(sc4));
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 
     l_vec
 }
 
 /// Build the full Bridge `i` linear vector `L_i in F_{q^2}^{out_polys * 128}` on the prover side!
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bridge_linear_vec(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -1064,7 +1087,6 @@ pub(crate) fn build_bridge_linear_vec(
     l_vec
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bridge_linear_vec_bin1_2l(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -1099,7 +1121,6 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
 }
 
 /// Verifier-side evaluation of Bridge `i` Terms 0–5 (excluding `W_{i+1}` projection Term 6 at `g6`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bridge_linear_at_core(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -1264,8 +1285,11 @@ pub(crate) fn eval_bridge_linear_at_core(
                 eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
 
             let z_contrib = blk_eq.mul(
-                g4.mul(bz_eval)
-                    .add(gad_l.mul(s_weight).mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval)))),
+                g4.mul(bz_eval).add(
+                    gad_l
+                        .mul(s_weight)
+                        .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
+                ),
             );
             sub_tot = sub_tot.add(z_contrib);
         }
@@ -1277,7 +1301,6 @@ pub(crate) fn eval_bridge_linear_at_core(
 }
 
 /// Verifier-side evaluation of `L_i~(r_next)` for Bridge `i` sumcheck (KN)!
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bridge_linear_at(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -1317,7 +1340,6 @@ pub(crate) fn eval_bridge_linear_at(
     core.add(g6.mul(kn_eval))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bridge_linear_at_bin1_2l(
     st: &KestrelStageParams,
     cs: &[Challenge128],

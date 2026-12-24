@@ -2,7 +2,7 @@
 
 use std::arch::x86_64::*;
 
-use crate::field::q64::{q_add, q_mul, q_reduce128, q_sub, Q64Ext, R128_D};
+use crate::field::q64::{Q64Ext, R128_D, q_add, q_mul, q_reduce128, q_sub};
 use crate::ring::ifma_ntt::IfmaNttPlan128;
 
 // =========================================================================
@@ -142,16 +142,8 @@ pub unsafe fn ifma_ntt128_fwd_avx512(a: &mut [u64; R128_D], plan: &IfmaNttPlan12
         for b in 0..8 {
             let w = _mm512_set1_epi64(plan.fwd_w[8 + b] as i64);
             let ws = _mm512_set1_epi64(plan.fwd_ws[8 + b] as i64);
-            let (u_n, v_n) = ifma_ct_bfly_x8(
-                v[2 * b],
-                v[2 * b + 1],
-                w,
-                ws,
-                two_p,
-                p_neg52,
-                mask52,
-                zero,
-            );
+            let (u_n, v_n) =
+                ifma_ct_bfly_x8(v[2 * b], v[2 * b + 1], w, ws, two_p, p_neg52, mask52, zero);
             v[2 * b] = u_n;
             v[2 * b + 1] = v_n;
         }
@@ -295,16 +287,8 @@ pub unsafe fn ifma_ntt128_inv_avx512(a: &mut [u64; R128_D], plan: &IfmaNttPlan12
         for b in 0..8 {
             let w = _mm512_set1_epi64(plan.inv_w[8 + b] as i64);
             let ws = _mm512_set1_epi64(plan.inv_ws[8 + b] as i64);
-            let (u_n, v_n) = ifma_gs_bfly_x8(
-                v[2 * b],
-                v[2 * b + 1],
-                w,
-                ws,
-                two_p,
-                p_neg52,
-                mask52,
-                zero,
-            );
+            let (u_n, v_n) =
+                ifma_gs_bfly_x8(v[2 * b], v[2 * b + 1], w, ws, two_p, p_neg52, mask52, zero);
             v[2 * b] = u_n;
             v[2 * b + 1] = v_n;
         }
@@ -410,11 +394,7 @@ pub unsafe fn ifma_deferred_mac_128_avx512(
 /// returning the bitwise OR of `|v|` across all 128 lanes (`0` iff all zero, `< 2^k` iff all `|v| < 2^k`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn ifma_i64_small_to_p_128_avx512(
-    src: &[i64],
-    dst: &mut [u64; R128_D],
-    p: u64,
-) -> u64 {
+pub unsafe fn ifma_i64_small_to_p_128_avx512(src: &[i64], dst: &mut [u64; R128_D], p: u64) -> u64 {
     debug_assert_eq!(src.len(), R128_D);
     unsafe {
         let zero = _mm512_setzero_si512();

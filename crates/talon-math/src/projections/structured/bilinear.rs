@@ -27,14 +27,19 @@ impl BilinearTensorJl {
         for v in &mut r2 {
             *v = xof2.squeeze_rademacher() as i8;
         }
-        Self { seed, n_rows, rows, cols, r1, r2 }
+        Self {
+            seed,
+            n_rows,
+            rows,
+            cols,
+            r1,
+            r2,
+        }
     }
 
     pub fn project(&self, v: &[i64]) -> Vec<i64> {
         assert!(v.len() <= self.rows * self.cols);
-        let n_threads = crate::config::num_threads()
-            .min(self.n_rows)
-            .max(1);
+        let n_threads = crate::config::num_threads().min(self.n_rows).max(1);
         let mut out = vec![0i64; self.n_rows];
         let chunk = self.n_rows.div_ceil(n_threads);
 
@@ -75,9 +80,7 @@ impl BilinearTensorJl {
         assert_eq!(lambda.len(), self.n_rows);
         let total = self.rows * self.cols;
         let mut w = vec![ExtElem::ZERO; total];
-        let n_threads = crate::config::num_threads()
-            .min(self.rows)
-            .max(1);
+        let n_threads = crate::config::num_threads().min(self.rows).max(1);
         let row_chunk = self.rows.div_ceil(n_threads);
         let neg_lambda: Vec<ExtElem> = lambda.iter().map(|&l| l.neg(fp)).collect();
 
@@ -167,4 +170,3 @@ pub fn eval_eq_table(r: &[ExtElem], fp: ExtFieldParams) -> Vec<ExtElem> {
     }
     tbl
 }
-

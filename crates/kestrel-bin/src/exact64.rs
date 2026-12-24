@@ -9,7 +9,6 @@ use talon_math::ring::s648::{Challenge162Signed, S648_D, S648_N81};
 // 2. Exact 64-Bit Integer 648-Point Cyclotomic Convolution (2 x 31-bit CRT)
 // =============================================================================
 
-#[allow(dead_code)]
 struct PrimeNtt648U64 {
     p: u64,
     pinv: u64,
@@ -154,7 +153,12 @@ impl PrimeNtt648U64 {
         let to_m = |x: u64| -> u64 { ((x as u128 * r_mod_p as u128) % p as u128) as u64 };
         let w6_m = to_m(w6);
         let fwd_l1_m = [to_m(fwd_l1[0]), to_m(fwd_l1[1])];
-        let fwd_l2_m = [to_m(fwd_l2[0]), to_m(fwd_l2[1]), to_m(fwd_l2[2]), to_m(fwd_l2[3])];
+        let fwd_l2_m = [
+            to_m(fwd_l2[0]),
+            to_m(fwd_l2[1]),
+            to_m(fwd_l2[2]),
+            to_m(fwd_l2[3]),
+        ];
         let w3_m = to_m(w3);
         let mut r3_fwd_a1_m: [Vec<[u64; 8]>; 4] = Default::default();
         let mut r3_fwd_a2_m: [Vec<[u64; 8]>; 4] = Default::default();
@@ -472,7 +476,6 @@ impl ExactS648Mul64 {
         out
     }
 
-
     /// Rank-1 (`kappa_S = 1`) exact `A_1 * w_1` dot product over `S_{648}` (AVX-512 31-bit Montgomery!).
     pub fn dot_ajtai_rows_rank1(
         &self,
@@ -637,10 +640,8 @@ impl ExactS648Mul64 {
         } else {
             // KAPPA_S == 2, NP in {2, 3}: evaluate each prime's 2 channels via dot_t_challenges_n::<2>
             for ps in 0..NP {
-                let flat: Vec<[[i16; S648_D]; 2]> = t_cols
-                    .iter()
-                    .map(|c| [c[ps][0], c[ps][1]])
-                    .collect();
+                let flat: Vec<[[i16; S648_D]; 2]> =
+                    t_cols.iter().map(|c| [c[ps][0], c[ps][1]]).collect();
                 let res = self.dot_t_challenges_n::<2>(&flat, cs);
                 out[ps][0] = res[0];
                 out[ps][1] = res[1];

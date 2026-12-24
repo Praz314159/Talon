@@ -9,8 +9,8 @@
 
 use std::arch::x86_64::*;
 
-use crate::field::q64::{q_reduce128, Q64Ext};
-use crate::ring::r64_q32::{q32_from_i64, q32_mul, Q32Ext8, Q32_C, Q32_OMEGA16, Q32_P64};
+use crate::field::q64::{Q64Ext, q_reduce128};
+use crate::ring::r64_q32::{Q32_C, Q32_OMEGA16, Q32_P64, Q32Ext8, q32_from_i64, q32_mul};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq")]
@@ -51,8 +51,10 @@ unsafe fn fill_wds_avx512(k0: u64, w_off: u64, start: usize, len: usize, wds: &m
         );
         let mut j = 0usize;
         while j + 8 <= len {
-            let cur =
-                _mm512_add_epi64(_mm512_xor_si512(_mm512_mullo_epi64(vx, v_gold), v_k0), v_woff);
+            let cur = _mm512_add_epi64(
+                _mm512_xor_si512(_mm512_mullo_epi64(vx, v_gold), v_k0),
+                v_woff,
+            );
             let wd = avx512_mix64_8x(cur);
             _mm512_storeu_si512(wds.as_mut_ptr().add(j) as *mut __m512i, wd);
             vx = _mm512_add_epi64(vx, v_step8);
@@ -96,12 +98,9 @@ pub unsafe fn avx512_bin1_eval_block_dots_l1(
             for j in 0..len {
                 let wd = *wds.get_unchecked(j);
                 let v0 = _mm256_loadu_si256(l0.add((wd & 0xFF) as usize) as *const __m256i);
-                let v1 =
-                    _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
-                let v2 =
-                    _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
-                let v3 =
-                    _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
+                let v1 = _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
+                let v2 = _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
+                let v3 = _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
                 let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
                 let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
                 let cur = _mm256_loadu_si256(dst);
@@ -115,12 +114,9 @@ pub unsafe fn avx512_bin1_eval_block_dots_l1(
             let l7 = luts[wi * 8 + 7].as_ptr();
             for j in 0..len {
                 let wd = *wds.get_unchecked(j);
-                let v4 =
-                    _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
-                let v5 =
-                    _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
-                let v6 =
-                    _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
+                let v4 = _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
+                let v5 = _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
+                let v6 = _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
                 let v7 = _mm256_loadu_si256(l7.add((wd >> 56) as usize) as *const __m256i);
                 let sum = _mm256_add_epi64(_mm256_add_epi64(v4, v5), _mm256_add_epi64(v6, v7));
                 let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
@@ -325,12 +321,30 @@ impl Avx512FalconDotPlan {
 }
 
 const KECCAK_RC: [u64; 24] = [
-    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808a,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b,
+    0x8000_0000_0000_008b,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800a,
+    0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
 ];
 
 const KECCAK_RHO: [u32; 24] = [
@@ -618,8 +632,10 @@ pub unsafe fn avx512_bin1_apply_blocks(
                             acc[lo] = _mm512_mask_add_epi32(acc[lo], am as u16, acc[lo], vv);
                             acc[lo] = _mm512_mask_sub_epi32(acc[lo], sm as u16, acc[lo], vv);
                             let hi = lo + 1;
-                            acc[hi] = _mm512_mask_add_epi32(acc[hi], (am >> 16) as u16, acc[hi], vv);
-                            acc[hi] = _mm512_mask_sub_epi32(acc[hi], (sm >> 16) as u16, acc[hi], vv);
+                            acc[hi] =
+                                _mm512_mask_add_epi32(acc[hi], (am >> 16) as u16, acc[hi], vv);
+                            acc[hi] =
+                                _mm512_mask_sub_epi32(acc[hi], (sm >> 16) as u16, acc[hi], vv);
                         }
                     }
                     let mut tmp = [0i32; 16];
@@ -642,10 +658,21 @@ pub unsafe fn avx512_bin1_apply_blocks(
                             let am = *add_m[wi].get_unchecked(j);
                             let sm = *sub_m[wi].get_unchecked(j);
                             for seg in 0..4 {
-                                let ptr = dst_out.as_mut_ptr().add(wi * 32 + seg * 8) as *mut __m512i;
+                                let ptr =
+                                    dst_out.as_mut_ptr().add(wi * 32 + seg * 8) as *mut __m512i;
                                 let mut cur = _mm512_loadu_si512(ptr);
-                                cur = _mm512_mask_add_epi64(cur, ((am >> (seg * 8)) & 0xFF) as u8, cur, vv);
-                                cur = _mm512_mask_sub_epi64(cur, ((sm >> (seg * 8)) & 0xFF) as u8, cur, vv);
+                                cur = _mm512_mask_add_epi64(
+                                    cur,
+                                    ((am >> (seg * 8)) & 0xFF) as u8,
+                                    cur,
+                                    vv,
+                                );
+                                cur = _mm512_mask_sub_epi64(
+                                    cur,
+                                    ((sm >> (seg * 8)) & 0xFF) as u8,
+                                    cur,
+                                    vv,
+                                );
                                 _mm512_storeu_si512(ptr, cur);
                             }
                         }
@@ -743,7 +770,10 @@ pub unsafe fn avx512_q32ext8_sc_eval(
                 conv2[i + k] += tmp2[k] as u128;
             }
         }
-        (Q32Ext8::reduce_conv15(&conv0), Q32Ext8::reduce_conv15(&conv2))
+        (
+            Q32Ext8::reduce_conv15(&conv0),
+            Q32Ext8::reduce_conv15(&conv2),
+        )
     }
 }
 

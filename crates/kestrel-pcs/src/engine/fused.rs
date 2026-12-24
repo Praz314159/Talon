@@ -5,21 +5,19 @@ use std::borrow::Cow;
 
 use talon_math::config::par_join;
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb,
-    prove_deg2_q64_small, verify_deg2_q64, Challenge128, Q64Ext, R128_D, R128_LOG_D,
+    Challenge128, Q64Ext, R128_D, R128_LOG_D, build_eq_table_q64_lsb, challenge_q64_ext,
+    challenge_q64_ext_vec, eval_eq_q64_lsb, prove_deg2_q64_small, verify_deg2_q64,
 };
 use talon_math::projections::bin1::{
-    Bin1Proj256, Bin1Proj2Level, BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT,
+    BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256,
 };
-use talon_math::projections::kane_nelson::{
-    absorb_kn_y, dot_eta_y, Kn32x32, KnProjection, KN_OUT,
-};
+use talon_math::projections::kane_nelson::{KN_OUT, Kn32x32, KnProjection, absorb_kn_y, dot_eta_y};
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{
-    build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
-    decompose_zs, eval_bridge_linear_at_core, fold_and_decompose_w, fold_and_decompose_w_one_hot,
-    hash_q64_nodes, SparseOneHotWitness,
+    SparseOneHotWitness, build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs,
+    compute_stage_zs_one_hot, decompose_zs, eval_bridge_linear_at_core, fold_and_decompose_w,
+    fold_and_decompose_w_one_hot, hash_q64_nodes,
 };
 use crate::engine::{open_remaining_stages_and_tail, verify_remaining_stages_and_tail};
 use crate::error::VerifyError;
@@ -28,16 +26,15 @@ use crate::gadget::{
     reconstruct_w_folded_b8,
 };
 use crate::params::{
-    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
-    TailMode,
+    KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof, TailMode,
 };
 use crate::tail::compact32::{
-    precommit_compact32_tail, verify_precommit_compact32_tail, Compact32PreCommit,
+    Compact32PreCommit, precommit_compact32_tail, verify_precommit_compact32_tail,
 };
 use crate::tail::compact36::{
-    precommit_compact_tail, verify_precommit_compact_tail, CompactPreCommit,
+    CompactPreCommit, precommit_compact_tail, verify_precommit_compact_tail,
 };
-use crate::tail::ultra::{precommit_ultra_tail, verify_precommit_ultra_tail, UltraPreCommit};
+use crate::tail::ultra::{UltraPreCommit, precommit_ultra_tail, verify_precommit_ultra_tail};
 use crate::tree_ajtai::Q64SisNode;
 
 /// Planned aligned slot for one auxiliary commitment inside Stage 0's `W_1^{joint}` zero-padding.
@@ -90,7 +87,9 @@ pub fn plan_fused_stage0(
     main_params: &KestrelParams,
     aux_params: &[&KestrelParams],
 ) -> Option<FusedStage0Plan> {
-    if aux_params.is_empty() || main_params.stages.is_empty() || main_params.stage1_kn_beta.is_some()
+    if aux_params.is_empty()
+        || main_params.stages.is_empty()
+        || main_params.stage1_kn_beta.is_some()
     {
         return None;
     }
@@ -237,7 +236,6 @@ pub fn plan_fused_aux_slots(
 /// Open a primary `SparseOneHotWitness` together with one or more auxiliary dense commitments
 /// in **one single shared Kestrel opening proof** (`FusedStage0` packing all auxiliary witnesses
 /// into `W_1^{joint}`, sharing Stage 1..Tail and norm reset).
-#[allow(clippy::too_many_arguments)]
 pub fn open_fused_one_hot_with_seed_inner(
     main_params: &KestrelParams,
     main_state: &KestrelCommitState,
@@ -287,7 +285,6 @@ fn resolve_fused_continuation<'a>(
 /// Open a primary `SparseOneHotWitness` together with auxiliary dense commitments in one shared
 /// Kestrel opening proof, optionally widening Stage 0 via `overflow_next` when auxiliaries exceed
 /// Stage 0's free zero-padding.
-#[allow(clippy::too_many_arguments)]
 pub fn open_fused_one_hot_with_seed_ext_inner(
     main_params: &KestrelParams,
     overflow_next: Option<&KestrelParams>,
@@ -415,7 +412,11 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
 
     // 3. One shared Stage-1 commitment `u_next` (or compact tail precommit when no further stages)
     let kn_n = plan.joint_out_polys * R128_D;
-    let joint_rms_cap = if plan.joint_out_polys >= 512 { 92.0 } else { 108.0 };
+    let joint_rms_cap = if plan.joint_out_polys >= 512 {
+        92.0
+    } else {
+        108.0
+    };
     let beta_joint = ((kn_n as f64).sqrt() * joint_rms_cap).ceil() as u128;
     let is_compact_last = cont_start == cont_params.stages.len()
         && (cont_params.compact_tail.is_some()
@@ -440,8 +441,11 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             } else if let Some(ct32_p) = &cont_params.compact32_tail {
                 stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
             } else if let Some(ul_p) = &cont_params.ultra_tail {
-                stage0_ul_pre =
-                    Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
+                stage0_ul_pre = Some(precommit_ultra_tail(
+                    ul_p,
+                    &w_next[..ul_p.n_scalars],
+                    &mut tr,
+                ));
             }
             (
                 Q64SisNode::zero(0),
@@ -476,8 +480,8 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
                 };
 
             if cont_start < cont_params.stages.len()
-            && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
-        {
+                && matches!(cont_params.tail_mode, TailMode::Fanned | TailMode::Tucked)
+            {
                 let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
                     &mut tr,
                     b"bin1_2l_pi",
@@ -630,8 +634,7 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
                 dst[i] = dst[i].add(delta.mul(l_aux[i]));
             }
         } else {
-            let alpha_a =
-                challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
+            let alpha_a = challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
             let gamma_a = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
             let t_vec = a.params.tail.tree.expand_transpose_q64(&alpha_a);
             let eq_vec = build_eq_table_q64_lsb(a.r_query);
@@ -680,7 +683,6 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
 }
 
 /// Verify a fused Stage-0 Kestrel proof binding `main_comm` and all `aux_items` simultaneously.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_fused_with_seed_inner(
     main_params: &KestrelParams,
     main_comm: &KestrelCommitment,
@@ -703,7 +705,6 @@ pub fn verify_fused_with_seed_inner(
 }
 
 /// Verify a fused Stage-0 Kestrel proof with optional Stage-0 widening via `overflow_next`.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_fused_with_seed_ext_inner(
     main_params: &KestrelParams,
     overflow_next: Option<&KestrelParams>,
@@ -719,8 +720,8 @@ pub fn verify_fused_with_seed_ext_inner(
         .ok_or(VerifyError::InvalidDimension("fused aux slots invalid"))?;
     let (cont_params, cont_start) = resolve_fused_continuation(main_params, &plan, overflow_next)
         .ok_or(VerifyError::InvalidDimension(
-            "fused overflow continuation params invalid",
-        ))?;
+        "fused overflow continuation params invalid",
+    ))?;
     let slots = &plan.slots;
     if main_r.len() != main_params.mu
         || main_comm.root.kappa() != main_params.profile.kappa()
@@ -876,7 +877,11 @@ pub fn verify_fused_with_seed_ext_inner(
     }
 
     let kn_n = plan.joint_out_polys * R128_D;
-    let joint_rms_cap = if plan.joint_out_polys >= 512 { 92.0 } else { 108.0 };
+    let joint_rms_cap = if plan.joint_out_polys >= 512 {
+        92.0
+    } else {
+        108.0
+    };
     let beta_joint = ((kn_n as f64).sqrt() * joint_rms_cap).ceil() as u128;
 
     enum FusedStage0Proj {
@@ -910,8 +915,12 @@ pub fn verify_fused_with_seed_ext_inner(
             let ct32_proof = proof
                 .compact32_tail
                 .as_ref()
-                .ok_or(VerifyError::InvalidDimension("missing compact32 tail proof"))?;
-            stage0_ct32_b0 = Some(verify_precommit_compact32_tail(ct32_p, ct32_proof, &mut tr)?);
+                .ok_or(VerifyError::InvalidDimension(
+                    "missing compact32 tail proof",
+                ))?;
+            stage0_ct32_b0 = Some(verify_precommit_compact32_tail(
+                ct32_p, ct32_proof, &mut tr,
+            )?);
         } else if let Some(ul_p) = &cont_params.ultra_tail {
             let ul_proof = proof
                 .ultra_tail
@@ -924,9 +933,11 @@ pub fn verify_fused_with_seed_ext_inner(
         let is_flat_hash_last =
             cont_start == cont_params.stages.len() && !cont_params.tail.arities.is_empty();
         if is_flat_hash_last {
-            let h = st0_proof.u_next_hash.ok_or(VerifyError::CommitmentMismatch(
-                "kestrel_fused: missing flat tail hash",
-            ))?;
+            let h = st0_proof
+                .u_next_hash
+                .ok_or(VerifyError::CommitmentMismatch(
+                    "kestrel_fused: missing flat tail hash",
+                ))?;
             if st0_proof.u_next.kappa() != 0 {
                 return Err(VerifyError::CommitmentMismatch(
                     "kestrel_fused: unexpected u_next node with flat tail hash",
@@ -1013,14 +1024,11 @@ pub fn verify_fused_with_seed_ext_inner(
             ));
         }
         let seed_w = tr.challenge_seed(b"bin1_w_pi");
-        let bw = Bin1Proj256::try_from_seed_and_nonce(
-            seed_w,
-            st0_proof.y_w_nonce,
-            lay0.r_i * R128_D,
-        )
-        .ok_or(VerifyError::NormBoundExceeded(
-            "kestrel_fused: main y_w nonce exceeds BIN1_MAX_NONCE",
-        ))?;
+        let bw =
+            Bin1Proj256::try_from_seed_and_nonce(seed_w, st0_proof.y_w_nonce, lay0.r_i * R128_D)
+                .ok_or(VerifyError::NormBoundExceeded(
+                    "kestrel_fused: main y_w nonce exceeds BIN1_MAX_NONCE",
+                ))?;
         tr.absorb_bytes(b"bin1_w_nonce", &st0_proof.y_w_nonce.to_le_bytes());
         absorb_kn_y(b"bin1_w_y", &st0_proof.y_w, &mut tr);
         check_bin1_norm(
@@ -1099,14 +1107,10 @@ pub fn verify_fused_with_seed_ext_inner(
                     ));
                 }
                 let seed_w = tr.challenge_seed(b"aux_bin1_w_pi");
-                let bw = Bin1Proj256::try_from_seed_and_nonce(
-                    seed_w,
-                    yw_nonce,
-                    lay_a.r_i * R128_D,
-                )
-                .ok_or(VerifyError::NormBoundExceeded(
-                    "kestrel_fused: aux y_w nonce exceeds BIN1_MAX_NONCE",
-                ))?;
+                let bw = Bin1Proj256::try_from_seed_and_nonce(seed_w, yw_nonce, lay_a.r_i * R128_D)
+                    .ok_or(VerifyError::NormBoundExceeded(
+                        "kestrel_fused: aux y_w nonce exceeds BIN1_MAX_NONCE",
+                    ))?;
                 tr.absorb_bytes(b"aux_bin1_w_nonce", &yw_nonce.to_le_bytes());
                 absorb_kn_y(b"aux_bin1_w_y", yw, &mut tr);
                 check_bin1_norm(
@@ -1122,9 +1126,9 @@ pub fn verify_fused_with_seed_ext_inner(
             };
 
             let alpha_b = challenge_q64_ext_vec(&mut tr, b"aux_alpha_b", lay_a.kappa * R128_D);
-            let alpha_bz =
-                challenge_q64_ext_vec(&mut tr, b"aux_alpha_bz", lay_a.kappa_z * R128_D);
-            let alpha_a = challenge_q64_ext_vec(&mut tr, b"aux_alpha_a", lay_a.kappa_a_mat * R128_D);
+            let alpha_bz = challenge_q64_ext_vec(&mut tr, b"aux_alpha_bz", lay_a.kappa_z * R128_D);
+            let alpha_a =
+                challenge_q64_ext_vec(&mut tr, b"aux_alpha_a", lay_a.kappa_a_mat * R128_D);
             let alpha_z = challenge_q64_ext_vec(&mut tr, b"aux_alpha_z", R128_D);
             let gamma = challenge_q64_ext(&mut tr, b"aux_bridge_gamma");
             let g2 = gamma.mul(gamma);
@@ -1155,7 +1159,11 @@ pub fn verify_fused_with_seed_ext_inner(
         } else {
             let alpha = challenge_q64_ext_vec(&mut tr, b"aux_direct_alpha", lay0.kappa * R128_D);
             let gamma = challenge_q64_ext(&mut tr, b"aux_direct_gamma");
-            let term = a.commitment.root.dot_q64_ext(&alpha).add(gamma.mul(a.claim));
+            let term = a
+                .commitment
+                .root
+                .dot_q64_ext(&alpha)
+                .add(gamma.mul(a.claim));
             rhs = rhs.add(delta.mul(term));
             aux_chals.push(AuxVerifyChallenge::Direct {
                 delta,

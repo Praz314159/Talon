@@ -11,9 +11,9 @@ pub use ultra::{UltraTailParams, UltraTailProof, UltraWireBreakdown};
 
 use talon_math::config::{num_threads, par_map_range};
 use talon_math::error::WireError;
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
+use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
 use talon_math::ring::r64_q32::{
-    gadget_decompose_q64_b4, gadget_decompose_q64_b5, q32_add, q32_sub, Q32Ext4, Q32_P,
+    Q32_P, Q32Ext4, gadget_decompose_q64_b4, gadget_decompose_q64_b5, q32_add, q32_sub,
 };
 use talon_math::ring::r64_q36::R64_D;
 use talon_math::transcript::Transcript;
@@ -86,9 +86,7 @@ impl Q32SisNode {
     /// Return `true` iff every coefficient is strictly canonical (`< Q32_P`).
     #[inline]
     pub fn is_canonical(&self) -> bool {
-        self.polys
-            .iter()
-            .all(|p| p.iter().all(|&c| c < Q32_P))
+        self.polys.iter().all(|p| p.iter().all(|&c| c < Q32_P))
     }
 
     /// Exact canonical wire size: `kappa * 64 * 4 = kappa * 256` bytes.

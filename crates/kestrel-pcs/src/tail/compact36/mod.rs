@@ -16,7 +16,6 @@
 //!    (4th derived from `u_leaf`), 4 evaluation polynomials in $\F_{q_{36}^4}[X]/(X^{64}+1)$, and
 //!    a Golomb–Rice-coded folded leaf vector checked directly by the verifier.
 
-
 pub mod params;
 pub mod protocol;
 mod stage;
@@ -25,12 +24,9 @@ pub mod wire;
 
 pub use params::{CompactPolyBlock, CompactTailParams};
 pub use protocol::{
-    precommit_compact_tail, prove_compact_tail, verify_compact_tail,
-    verify_precommit_compact_tail,
+    precommit_compact_tail, prove_compact_tail, verify_compact_tail, verify_precommit_compact_tail,
 };
-pub use wire::{
-    CompactPreCommit, CompactTailProof, CompactTailWireBreakdown,
-};
+pub use wire::{CompactPreCommit, CompactTailProof, CompactTailWireBreakdown};
 
 /// Base-$2^9$ digit count for 36-bit residues (`4 * 9 = 36` bits, digits in `[-256, 256]`).
 pub(crate) const CT_ELL_TH: usize = 4;
@@ -41,20 +37,19 @@ pub(crate) const CT_LOG_ELL_W: usize = 1;
 
 #[cfg(test)]
 mod tests {
+    use super::stage::*;
     use super::tree::Q36TreeAjtai;
     use super::*;
-    use super::stage::*;
     use crate::params::KestrelProfile;
     use std::sync::Arc;
-    use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext};
+    use talon_math::field::q64::Q64_P;
+    use talon_math::field::q64::{Q64Ext, build_eq_table_q64_lsb};
     use talon_math::projections::kane_nelson::KN_OUT;
     use talon_math::ring::r64_q36::{
-        build_eq_table_q36_lsb, challenge_q36_ext4_vec, PartialNtt64Q36, Q36Ext4,
-        R64_D, R64_LOG_D,
+        PartialNtt64Q36, Q36Ext4, R64_D, R64_LOG_D, build_eq_table_q36_lsb, challenge_q36_ext4_vec,
     };
     use talon_math::transcript::{FastPrng, Transcript};
     use talon_math::wire::{ByteReader, ByteWriter};
-    use talon_math::field::q64::Q64_P;
 
     #[test]
     fn test_q36_tree_ajtai_transpose_and_mle_exact() {
@@ -181,7 +176,11 @@ mod tests {
         let tm3 = std::time::Instant::now();
         let st0 = &params.stages[0];
         let alpha_a = challenge_q36_ext4_vec(&mut tr_m, b"aa", st0.k1 * R64_D);
-        let r_a = challenge_q36_ext4_vec(&mut tr_m, b"ra", R64_LOG_D + st0.n_i.trailing_zeros() as usize);
+        let r_a = challenge_q36_ext4_vec(
+            &mut tr_m,
+            b"ra",
+            R64_LOG_D + st0.n_i.trailing_zeros() as usize,
+        );
         let _ = st0.a_tree.eval_transpose_at_q36(&alpha_a, &r_a);
         let t_atree = tm3.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
@@ -193,27 +192,45 @@ mod tests {
         let bad_claim = claim_q64.add(Q64Ext::ONE);
         let mut tr_bad = Transcript::new(b"test_ct_e2e");
         let kn_bad = verify_precommit_compact_tail(&params, &dec, &mut tr_bad).unwrap();
-        assert!(verify_compact_tail(&params, &kn_bad, &r_q64, bad_claim, &dec, &mut tr_bad).is_err());
+        assert!(
+            verify_compact_tail(&params, &kn_bad, &r_q64, bad_claim, &dec, &mut tr_bad).is_err()
+        );
 
         // Adversarial tamper test: corrupt leaf -> must reject!
         let mut bad_proof = dec.clone();
         bad_proof.leaf[0] ^= 1;
         let mut tr_bad2 = Transcript::new(b"test_ct_e2e");
         let kn_bad2 = verify_precommit_compact_tail(&params, &bad_proof, &mut tr_bad2).unwrap();
-        assert!(verify_compact_tail(&params, &kn_bad2, &r_q64, claim_q64, &bad_proof, &mut tr_bad2).is_err());
+        assert!(
+            verify_compact_tail(
+                &params,
+                &kn_bad2,
+                &r_q64,
+                claim_q64,
+                &bad_proof,
+                &mut tr_bad2
+            )
+            .is_err()
+        );
 
         // Tamper leaf_z_hash -> must reject
         let mut bad_zh = dec.clone();
         bad_zh.leaf_z_hash[0] ^= 1;
         let mut tr_bad3 = Transcript::new(b"test_ct_e2e");
         let kn_bad3 = verify_precommit_compact_tail(&params, &bad_zh, &mut tr_bad3).unwrap();
-        assert!(verify_compact_tail(&params, &kn_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3).is_err());
+        assert!(
+            verify_compact_tail(&params, &kn_bad3, &r_q64, claim_q64, &bad_zh, &mut tr_bad3)
+                .is_err()
+        );
 
         // Tamper leaf_chunk_zs[0] -> must reject
         let mut bad_lz = dec.clone();
         bad_lz.leaf_chunk_zs[0][0] = bad_lz.leaf_chunk_zs[0][0].add(Q36Ext4::ONE);
         let mut tr_bad4 = Transcript::new(b"test_ct_e2e");
         let kn_bad4 = verify_precommit_compact_tail(&params, &bad_lz, &mut tr_bad4).unwrap();
-        assert!(verify_compact_tail(&params, &kn_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4).is_err());
+        assert!(
+            verify_compact_tail(&params, &kn_bad4, &r_q64, claim_q64, &bad_lz, &mut tr_bad4)
+                .is_err()
+        );
     }
 }

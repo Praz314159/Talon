@@ -64,22 +64,14 @@ pub const fn gl_reduce128(x: u128) -> u64 {
 #[inline(always)]
 pub const fn gl_reduce_u128_hi(lo: u128, hi: u64) -> u64 {
     let r = gl_reduce128(lo);
-    if hi == 0 {
-        r
-    } else {
-        gl_sub(r, hi << 32)
-    }
+    if hi == 0 { r } else { gl_sub(r, hi << 32) }
 }
 
 /// Non-canonical reduction of `lo + hi * 2^128` into `[0, 2^64)` congruent mod `GOLDILOCKS_P`.
 #[inline(always)]
 pub const fn gl_reduce_u128_hi_nc(lo: u128, hi: u64) -> u64 {
     let r = gl_reduce128_nc(lo);
-    if hi == 0 {
-        r
-    } else {
-        gl_sub_nc(r, hi << 32)
-    }
+    if hi == 0 { r } else { gl_sub_nc(r, hi << 32) }
 }
 
 #[inline(always)]
@@ -105,11 +97,7 @@ pub const fn gl_sub(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub const fn gl_neg(a: u64) -> u64 {
-    if a == 0 {
-        0
-    } else {
-        GOLDILOCKS_P - a
-    }
+    if a == 0 { 0 } else { GOLDILOCKS_P - a }
 }
 
 #[inline(always)]
@@ -128,12 +116,12 @@ pub const fn gl_from_i64(x: i64) -> u64 {
         }
     } else {
         let u = x.unsigned_abs();
-        let r = if u >= GOLDILOCKS_P { u - GOLDILOCKS_P } else { u };
-        if r == 0 {
-            0
+        let r = if u >= GOLDILOCKS_P {
+            u - GOLDILOCKS_P
         } else {
-            GOLDILOCKS_P - r
-        }
+            u
+        };
+        if r == 0 { 0 } else { GOLDILOCKS_P - r }
     }
 }
 
@@ -143,11 +131,7 @@ pub const fn gl_from_i128(x: i128) -> u64 {
         gl_reduce128(x as u128)
     } else {
         let r = gl_reduce128(x.unsigned_abs());
-        if r == 0 {
-            0
-        } else {
-            GOLDILOCKS_P - r
-        }
+        if r == 0 { 0 } else { GOLDILOCKS_P - r }
     }
 }
 
@@ -185,7 +169,11 @@ impl Gl2 {
 
     #[inline(always)]
     pub const fn from_base(x: u64) -> Self {
-        let r = if x >= GOLDILOCKS_P { x - GOLDILOCKS_P } else { x };
+        let r = if x >= GOLDILOCKS_P {
+            x - GOLDILOCKS_P
+        } else {
+            x
+        };
         Self { c0: r, c1: 0 }
     }
 
@@ -285,7 +273,10 @@ impl Gl2 {
             return None;
         }
         // (a0 + a1*u)^{-1} = (a0 - a1*u) / (a0^2 - 7*a1^2)
-        let norm = gl_sub(gl_mul(self.c0, self.c0), gl_mul(gl_mul(self.c1, self.c1), GL2_W));
+        let norm = gl_sub(
+            gl_mul(self.c0, self.c0),
+            gl_mul(gl_mul(self.c1, self.c1), GL2_W),
+        );
         if norm == 0 {
             return None;
         }

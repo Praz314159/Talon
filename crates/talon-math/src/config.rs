@@ -3,21 +3,19 @@
 //! Library code never reads environment variables directly; callers pass a
 //! [`ProverConfig`] (or use [`with_threads`]) to control parallelism cleanly.
 
-use std::cell::Cell;
 use rayon::prelude::*;
+use std::cell::Cell;
 
 thread_local! {
     static THREAD_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Runtime execution configuration for provers and verifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ProverConfig {
     /// Number of worker threads (`None` = use available hardware parallelism).
     pub threads: Option<usize>,
 }
-
 
 impl ProverConfig {
     /// Use all available hardware threads.

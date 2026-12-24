@@ -1,7 +1,9 @@
 //! 128-point negacyclic dual-prime NTT (`Goldilocks x Solinas-2`) for $R_q = \Z_q\[Y\]/(Y^{128} + 1)$.
 
 use super::arith::*;
-use crate::field::goldilocks::{gl_add_nc, gl_canon, gl_mul, gl_mul_nc, gl_pow, gl_sub_nc, GOLDILOCKS_P};
+use crate::field::goldilocks::{
+    GOLDILOCKS_P, gl_add_nc, gl_canon, gl_mul, gl_mul_nc, gl_pow, gl_sub_nc,
+};
 
 // =============================================================================
 // 4. Direct 128-Point Negacyclic Dual-Prime NTT for `R_q = Z_q[Y]/(Y^128 + 1)`
@@ -93,14 +95,13 @@ impl DualNegacyclicNtt128 {
     #[inline(always)]
     fn bit_reverse(a: &mut [u64; R128_D]) {
         const BITREV128: [u8; 128] = [
-            0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120,
-            4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124,
-            2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122,
-            6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126,
-            1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121,
-            5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125,
-            3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123,
-            7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127,
+            0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20,
+            84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74,
+            42, 106, 26, 90, 58, 122, 6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62,
+            126, 1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101,
+            21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11,
+            75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95,
+            63, 127,
         ];
         for i in 0..R128_D {
             let j = BITREV128[i] as usize;
@@ -159,7 +160,11 @@ impl DualNegacyclicNtt128 {
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             unsafe {
-                crate::arch::avx512::x86::gl_ntt128_inv_avx512(a, &self.psi1_inv_pow, &self.tw1_inv);
+                crate::arch::avx512::x86::gl_ntt128_inv_avx512(
+                    a,
+                    &self.psi1_inv_pow,
+                    &self.tw1_inv,
+                );
             }
             return;
         }
@@ -243,7 +248,11 @@ impl DualNegacyclicNtt128 {
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             unsafe {
-                crate::arch::avx512::x86::p2_ntt128_inv_avx512(a, &self.psi2_inv_pow, &self.tw2_inv);
+                crate::arch::avx512::x86::p2_ntt128_inv_avx512(
+                    a,
+                    &self.psi2_inv_pow,
+                    &self.tw2_inv,
+                );
             }
             return;
         }
@@ -287,7 +296,11 @@ impl DualNegacyclicNtt128 {
         let mut a2 = [0u64; R128_D];
         for i in 0..R128_D {
             let c = q_canon(a[i]);
-            a1[i] = if c >= GOLDILOCKS_P { c - GOLDILOCKS_P } else { c };
+            a1[i] = if c >= GOLDILOCKS_P {
+                c - GOLDILOCKS_P
+            } else {
+                c
+            };
             a2[i] = p2_canon(c);
         }
         self.forward_p1(&mut a1);
@@ -297,7 +310,12 @@ impl DualNegacyclicNtt128 {
 
     /// Exact product of two arbitrary polynomials in `R_q = Z_q[Y]/(Y^128 + 1)`.
     /// Splits `b = b_lo + 2^32 * b_hi` (each limb `< 2^32`) so exact product `< 128 * 2^32 * q < 2^103 << p1*p2/2`.
-    pub fn mul_full_q(&self, a_p1: &[u64; R128_D], a_p2: &[u64; R128_D], b: &[u64; R128_D]) -> [u64; R128_D] {
+    pub fn mul_full_q(
+        &self,
+        a_p1: &[u64; R128_D],
+        a_p2: &[u64; R128_D],
+        b: &[u64; R128_D],
+    ) -> [u64; R128_D] {
         let mut bl1 = [0u64; R128_D];
         let mut bl2 = [0u64; R128_D];
         let mut bh1 = [0u64; R128_D];
@@ -352,7 +370,10 @@ impl DualNegacyclicNtt128 {
         let r1 = self.mul_full_q(a_p1, a_p2, &b1);
         let mut out = [Q64Ext::ZERO; R128_D];
         for i in 0..R128_D {
-            out[i] = Q64Ext { c0: r0[i], c1: r1[i] };
+            out[i] = Q64Ext {
+                c0: r0[i],
+                c1: r1[i],
+            };
         }
         out
     }
@@ -370,4 +391,3 @@ pub fn negacyclic_adjoint_poly_q(a: &[u64; R128_D]) -> [u64; R128_D] {
     }
     adj
 }
-

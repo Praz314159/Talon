@@ -351,7 +351,6 @@ pub fn eval_mle_f2_162_lsb(vals: &[F2_162], r: &[F2_162]) -> F2_162 {
     acc
 }
 
-
 impl F2_162 {
     /// Canonical 21-byte little-endian encoding (top 6 padding bits guaranteed zero).
     #[inline]
@@ -366,7 +365,9 @@ impl F2_162 {
 
     /// Decode from canonical 21-byte little-endian encoding, rejecting non-zero padding bits.
     #[inline]
-    pub fn from_wire_bytes(bytes: &[u8; F2_162_WIRE_BYTES]) -> Result<Self, crate::error::WireError> {
+    pub fn from_wire_bytes(
+        bytes: &[u8; F2_162_WIRE_BYTES],
+    ) -> Result<Self, crate::error::WireError> {
         let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let mut top = [0u8; 8];

@@ -178,4 +178,3 @@ mod tests {
         assert_eq!(fb8, eb8);
     }
 }
-

@@ -6,8 +6,8 @@
 //! 3. Exact verifier-side `u_ring[b] = sum_a sign(a,b) eq_coef[(a+b)%512] eq_r_coef[a]` in `Q64Ext`
 //!    via 3-limb 22-bit splitting (max intermediate `512 * 2^44 = 2^53 << p_GL`, zero CRT needed!).
 
-use talon_math::field::goldilocks::{gl_canon, gl_from_i64, gl_mul_nc, GlNttPlan, GOLDILOCKS_P};
-use talon_math::field::q64::{q_add, q_from_i64, q_neg, q_reduce128, Q64Ext, Q64_P};
+use talon_math::field::goldilocks::{GOLDILOCKS_P, GlNttPlan, gl_canon, gl_from_i64, gl_mul_nc};
+use talon_math::field::q64::{Q64_P, Q64Ext, q_add, q_from_i64, q_neg, q_reduce128};
 
 use crate::{FALCON_N, FALCON_Q};
 
@@ -262,10 +262,8 @@ pub fn compute_u_ring_q64(
     for j in 0..FALCON_N {
         // c0 = p00 + 2 * p11; c1 = psum - p00 - p11
         let c0 = q_add(p00[j], q_add(p11[j], p11[j]));
-        let c1 = talon_math::field::q64::q_sub(
-            talon_math::field::q64::q_sub(psum[j], p00[j]),
-            p11[j],
-        );
+        let c1 =
+            talon_math::field::q64::q_sub(talon_math::field::q64::q_sub(psum[j], p00[j]), p11[j]);
         debug_assert!(c0 < Q64_P && c1 < Q64_P);
         conv[j] = Q64Ext { c0, c1 };
     }
@@ -325,7 +323,11 @@ mod tests {
         for a in 0..FALCON_N {
             rhs.add_scaled_i64(h_tilde[a], s2[a]);
         }
-        assert_eq!(lhs, rhs.finalize(), "h_tilde adjoint mismatch vs schoolbook");
+        assert_eq!(
+            lhs,
+            rhs.finalize(),
+            "h_tilde adjoint mismatch vs schoolbook"
+        );
 
         // Now check `<eq_r, h_tilde> == <u_ring, h>`!
         let u_ring = compute_u_ring_q64(&ntt, &eq_c, &eq_r);

@@ -42,9 +42,7 @@ fn challenge64_ball72_cdf() -> &'static [(f64, u8, u8)] {
                 if w1 == 0 && w2 == 0 {
                     continue;
                 }
-                let cnt = comb[R64_D][w1]
-                    * comb[R64_D - w1][w2]
-                    * 2.0f64.powi((w1 + w2) as i32);
+                let cnt = comb[R64_D][w1] * comb[R64_D - w1][w2] * 2.0f64.powi((w1 + w2) as i32);
                 total += cnt;
                 entries.push((total, w1 as u8, w2 as u8));
             }
@@ -238,4 +236,3 @@ impl Challenge64 {
         }
     }
 }
-

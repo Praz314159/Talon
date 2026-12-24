@@ -2,10 +2,10 @@
 //! (1-level flat and 2-level composed `O(sqrt(N))`-verifiable projections over `Z` and `F_{q^2}`).
 
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
-use crate::field::q64::{build_eq_table_q64_lsb, q_reduce128, Q64Ext, Q64ExtAcc, Q64_P};
-use crate::ring::r64_q36::{build_eq_table_q36_lsb, q36_from_small_i64, Q36Ext4, Q36Ext4Acc};
 #[cfg(target_arch = "x86_64")]
 use crate::field::q64::q_neg;
+use crate::field::q64::{Q64_P, Q64Ext, Q64ExtAcc, build_eq_table_q64_lsb, q_reduce128};
+use crate::ring::r64_q36::{Q36Ext4, Q36Ext4Acc, build_eq_table_q36_lsb, q36_from_small_i64};
 use crate::transcript::Transcript;
 use crate::wire::packed_signed_bytes;
 
@@ -202,7 +202,13 @@ impl Kn32x32 {
     }
 
     #[inline(always)]
-    fn col_dot_eta(k0: u64, k1: u64, x: u64, eta0: &[i128; KN_OUT], eta1: &[i128; KN_OUT]) -> Q64Ext {
+    fn col_dot_eta(
+        k0: u64,
+        k1: u64,
+        x: u64,
+        eta0: &[i128; KN_OUT],
+        eta1: &[i128; KN_OUT],
+    ) -> Q64Ext {
         let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x);
         let mut s0 = 0i128;
         let mut s1 = 0i128;
@@ -284,7 +290,9 @@ impl Kn32x32 {
             loc[i31] += (vi ^ m31).wrapping_sub(m31);
         }
         loc.iter()
-            .map(|&v| i64::try_from(v).expect("Kn32x32::apply_i64_serial: accumulator overflowed i64"))
+            .map(|&v| {
+                i64::try_from(v).expect("Kn32x32::apply_i64_serial: accumulator overflowed i64")
+            })
             .collect()
     }
 
@@ -306,7 +314,12 @@ impl Kn32x32 {
     }
 
     /// Serial `add_scaled_transpose_into` (used inside parallel outer-block loops of `Kn2Level`).
-    pub fn add_scaled_transpose_into_serial(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
+    pub fn add_scaled_transpose_into_serial(
+        &self,
+        dst: &mut [Q64Ext],
+        eta: &[Q64Ext],
+        gamma: Q64Ext,
+    ) {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
@@ -316,7 +329,11 @@ impl Kn32x32 {
             let ep = Self::build_signed_eta_pair_table(eta, gamma);
             unsafe {
                 crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                    k0, k1, 0, &ep, &mut dst[..n],
+                    k0,
+                    k1,
+                    0,
+                    &ep,
+                    &mut dst[..n],
                 );
             }
             return;
@@ -357,7 +374,11 @@ impl Kn32x32 {
             } else {
                 unsafe {
                     crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                        k0, k1, 0, &ep, &mut dst[..n],
+                        k0,
+                        k1,
+                        0,
+                        &ep,
+                        &mut dst[..n],
                     );
                 }
             }
@@ -478,9 +499,9 @@ impl Kn32x32 {
 pub struct Kn2Level {
     pub p1: Kn32x32,
     pub p2: Kn32x32,
-    pub n_in: usize,     // power of 2
+    pub n_in: usize, // power of 2
     pub log_n_in: usize,
-    pub m_blks: usize,   // ceil(active_len / n_in)
+    pub m_blks: usize, // ceil(active_len / n_in)
 }
 
 impl Kn2Level {
@@ -508,7 +529,8 @@ impl Kn2Level {
         let total = self.m_blks * self.n_in;
         debug_assert!(w.len() >= total);
         let z_blocks: Vec<Vec<i64>> = par_map_range(self.m_blks, |j| {
-            self.p1.apply_i64_serial(&w[j * self.n_in..(j + 1) * self.n_in])
+            self.p1
+                .apply_i64_serial(&w[j * self.n_in..(j + 1) * self.n_in])
         });
         let mut z = Vec::with_capacity(self.m_blks * KN_OUT);
         for mut zb in z_blocks {
@@ -522,7 +544,8 @@ impl Kn2Level {
         let total = self.m_blks * self.n_in;
         debug_assert!(dst.len() >= total);
         let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
-        self.p2.add_scaled_transpose_into(&mut alpha_all, eta, gamma);
+        self.p2
+            .add_scaled_transpose_into(&mut alpha_all, eta, gamma);
         par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {
             let alpha_j = &alpha_all[j * KN_OUT..(j + 1) * KN_OUT];
             self.p1
@@ -555,12 +578,14 @@ impl Kn2Level {
                         tmp.fill(Q64Ext::ZERO);
                         unsafe {
                             crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                                k0, k1, j * KN_OUT, &ep, &mut tmp,
+                                k0,
+                                k1,
+                                j * KN_OUT,
+                                &ep,
+                                &mut tmp,
                             );
                             crate::arch::avx512::x86::q64ext_axpy_slice_avx512(
-                                &mut out,
-                                eq_blk[j],
-                                &tmp,
+                                &mut out, eq_blk[j], &tmp,
                             );
                         }
                     }
@@ -577,7 +602,11 @@ impl Kn2Level {
                     tmp.fill(Q64Ext::ZERO);
                     unsafe {
                         crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                            k0, k1, j * KN_OUT, &ep, &mut tmp,
+                            k0,
+                            k1,
+                            j * KN_OUT,
+                            &ep,
+                            &mut tmp,
                         );
                         crate::arch::avx512::x86::q64ext_axpy_slice_avx512(
                             &mut alpha_folded,
@@ -596,7 +625,8 @@ impl Kn2Level {
 
         if !done_fused {
             let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * KN_OUT];
-            self.p2.add_scaled_transpose_into(&mut alpha_all, eta, Q64Ext::ONE);
+            self.p2
+                .add_scaled_transpose_into(&mut alpha_all, eta, Q64Ext::ONE);
             let mut acc = [Q64ExtAcc::ZERO; KN_OUT];
             for j in 0..self.m_blks {
                 let ej = eq_blk[j];
@@ -687,7 +717,6 @@ impl KnProjection {
             Self::Composed2(k) => k.eval_transpose_at_q64(eta, r),
         }
     }
-
 }
 
 /// Absorb `y in Z^{1024}` into Fiat–Shamir transcript and return its exact packed wire size.
@@ -769,9 +798,15 @@ impl Kn32x32 {
             w2 >>= 6;
         }
         let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-        step!((30 << 5) | ((rem & 31) as usize), -(((rem >> 5) & 1) as i64));
+        step!(
+            (30 << 5) | ((rem & 31) as usize),
+            -(((rem >> 5) & 1) as i64)
+        );
         let rem2 = rem >> 6;
-        step!((31 << 5) | ((rem2 & 31) as usize), -(((rem2 >> 5) & 1) as i64));
+        step!(
+            (31 << 5) | ((rem2 & 31) as usize),
+            -(((rem2 >> 5) & 1) as i64)
+        );
         Q36Ext4 {
             c: [
                 q36_from_small_i64(s0),
@@ -783,7 +818,12 @@ impl Kn32x32 {
     }
 
     /// Prover: add `gamma * (Pi^T eta)[x]` into `dst[0..active_len]` over $\F_{q_{36}^4}$.
-    pub fn add_scaled_transpose_into_q36(&self, dst: &mut [Q36Ext4], eta: &[Q36Ext4], gamma: Q36Ext4) {
+    pub fn add_scaled_transpose_into_q36(
+        &self,
+        dst: &mut [Q36Ext4],
+        eta: &[Q36Ext4],
+        gamma: Q36Ext4,
+    ) {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
@@ -866,7 +906,7 @@ impl Kn32x32 {
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use crate::projections::bin1::{Bin1Proj256, Bin1Proj2Level, BIN1_MAX_NONCE};
+    use crate::projections::bin1::{BIN1_MAX_NONCE, Bin1Proj2Level, Bin1Proj256};
 
     #[test]
     fn test_crit3_u128_wraparound_rejected() {
@@ -896,4 +936,3 @@ mod security_tests {
         );
     }
 }
-

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use talon_math::projections::bin1::BIN1_EXTRACTION_FACTOR;
 use talon_math::ring::r64_q32::{PartialNtt64Q32, Q32_BITS, Q32_P};
-use talon_math::ring::r64_q36::{Challenge64, CHALLENGE64_OP_BOUND_F64, R64_D};
+use talon_math::ring::r64_q36::{CHALLENGE64_OP_BOUND_F64, Challenge64, R64_D};
 
 use crate::params::KestrelProfile;
 use crate::tail::compact36::CompactPolyBlock;
@@ -49,7 +49,7 @@ pub(crate) fn decompose_pow2_chunks(n: usize) -> Vec<(usize, usize)> {
 #[derive(Clone, Copy, Debug)]
 pub struct WSubBlock {
     pub col_start: usize,
-    pub col_len: usize, // power of 2
+    pub col_len: usize,        // power of 2
     pub blk: CompactPolyBlock, // size = col_len * C32_ELL_W
 }
 

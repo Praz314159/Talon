@@ -386,7 +386,10 @@ impl<'a> ByteReader<'a> {
 
     /// Decode `expected_len` signed `i64`s written by [`ByteWriter::write_golomb_rice_i64_fixed`],
     /// strictly verifying canonical zero-padding on the final byte.
-    pub fn read_golomb_rice_i64_fixed(&mut self, expected_len: usize) -> Result<Vec<i64>, WireError> {
+    pub fn read_golomb_rice_i64_fixed(
+        &mut self,
+        expected_len: usize,
+    ) -> Result<Vec<i64>, WireError> {
         let k = self.read_u8()?;
         if k > 48 {
             return Err(WireError::InvalidBitWidth(k));

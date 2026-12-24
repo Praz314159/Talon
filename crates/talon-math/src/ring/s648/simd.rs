@@ -292,11 +292,7 @@ pub(crate) fn inv_mod_i64(a: i64, p: i64) -> i64 {
 #[inline]
 pub(crate) fn center_i16(a: i64, p: i64) -> i16 {
     let r = a.rem_euclid(p);
-    if r > p / 2 {
-        (r - p) as i16
-    } else {
-        r as i16
-    }
+    if r > p / 2 { (r - p) as i16 } else { r as i16 }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -325,4 +321,3 @@ impl MontPair16x8 {
         Self::from_vals([val; 8], p, pinv_scalar)
     }
 }
-

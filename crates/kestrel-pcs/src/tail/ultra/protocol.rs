@@ -4,24 +4,24 @@ use super::params::*;
 use super::stage::*;
 use super::tree::{hash_q32_nodes, hash_r64_polys};
 use super::wire::*;
-use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+use super::{ULTRA_LIFT_HI_LEN, ULTRA_LIFTS};
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join};
 use talon_math::field::q64::Q64Ext;
-use talon_math::projections::bin1::{Bin1Proj256, BIN1_NORM_SQ_NUM, BIN1_OUT};
+use talon_math::projections::bin1::{BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj256};
 use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64};
 use talon_math::ring::r64_q32::{
-    build_eq_table_q32_ext8_lsb, challenge64_mac_q32, challenge_q32_ext8, challenge_q32_ext8_vec,
-    prove_deg2_k0, q32_add, q32_from_i64, q32_mul, q32_sub, verify_deg2_k0, Q32Ext8, Q32_P,
+    Q32_P, Q32Ext8, build_eq_table_q32_ext8_lsb, challenge_q32_ext8, challenge_q32_ext8_vec,
+    challenge64_mac_q32, prove_deg2_k0, q32_add, q32_from_i64, q32_mul, q32_sub, verify_deg2_k0,
 };
-use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_SLOTS, R64_SLOT_DEG};
+use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_SLOT_DEG, R64_SLOTS};
 use talon_math::transcript::Transcript;
 
 use crate::error::VerifyError;
 use crate::gadget::linf_norm_i64;
 use crate::tail::{
-    compute_limb_dots, decompose_q64_limbs, verify_limb_recombination_q64, Q32SisNode,
-    MAX_TOTAL_LIMBS,
+    MAX_TOTAL_LIMBS, Q32SisNode, compute_limb_dots, decompose_q64_limbs,
+    verify_limb_recombination_q64,
 };
 
 #[inline]
@@ -46,10 +46,7 @@ fn check_lifts_canonical(
     lifts: &[[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
     err: &'static str,
 ) -> Result<(), VerifyError> {
-    if lifts
-        .iter()
-        .all(|p| p.iter().all(|&c| c < Q32_P))
-    {
+    if lifts.iter().all(|p| p.iter().all(|&c| c < Q32_P)) {
         Ok(())
     } else {
         Err(VerifyError::CommitmentMismatch(err))
@@ -91,18 +88,28 @@ pub fn verify_precommit_ultra_tail(
     tr: &mut Transcript,
 ) -> Result<Bin1Proj256, VerifyError> {
     if proof.u_init.kappa() != params.stages[0].k2 || !proof.u_init.is_canonical() {
-        return Err(VerifyError::CommitmentMismatch("ultra: u_init rank or canonicality mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: u_init rank or canonicality mismatch",
+        ));
     }
     if proof.y_0.len() != BIN1_OUT {
-        return Err(VerifyError::CommitmentMismatch("ultra: y_0 length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: y_0 length mismatch",
+        ));
     }
     proof.u_init.absorb_into(b"u32_u_init", tr);
     let seed0 = tr.challenge_seed(b"u32_b0");
     let bin1_0 = Bin1Proj256::try_from_seed_and_nonce(seed0, proof.y0_nonce, params.n_scalars)
-        .ok_or(VerifyError::NormBoundExceeded("ultra: y0 nonce exceeds BIN1_MAX_NONCE"))?;
+        .ok_or(VerifyError::NormBoundExceeded(
+            "ultra: y0 nonce exceeds BIN1_MAX_NONCE",
+        ))?;
     tr.absorb_bytes(b"u32_n0", &proof.y0_nonce.to_le_bytes());
     absorb_kn_y(b"u32_y0", &proof.y_0, tr);
-    check_bin1_y_norm(&proof.y_0, params.beta_0, "ultra: y_0 Bin1 norm bound exceeded")?;
+    check_bin1_y_norm(
+        &proof.y_0,
+        params.beta_0,
+        "ultra: y_0 Bin1 norm bound exceeded",
+    )?;
     Ok(bin1_0)
 }
 
@@ -175,13 +182,7 @@ pub fn prove_ultra_tail(
     let betas0: [Q32Ext8; ULTRA_LIFTS] = std::array::from_fn(|b| betas0_v[b]);
 
     let mut l0_grid = vec![Q32Ext8::ZERO; st0.in_r_stride * st0.in_n_stride * R64_SLOTS];
-    add_cached_v_slots_into_grid_k0(
-        &v0_slots,
-        &betas0,
-        st0.n_i,
-        st0.in_n_stride,
-        &mut l0_grid,
-    );
+    add_cached_v_slots_into_grid_k0(&v0_slots, &betas0, st0.n_i, st0.in_n_stride, &mut l0_grid);
     let (limb_sc, mut cur_r) = prove_deg2_k0(w0_grid, l0_grid, tr, b"u32_lsc");
 
     // 2. Ultra 8-slot Ring-CRT stages
@@ -266,8 +267,7 @@ pub fn prove_ultra_tail(
                 let vw = v4_w[src_base + c];
                 for b in 0..ULTRA_LIFTS {
                     v4_comb[dst0 + c][b] = q32_add(v4_comb[dst0 + c][b], vw[b]);
-                    v4_comb[dst1 + c][b] =
-                        q32_add(v4_comb[dst1 + c][b], q32_mul(vw[b], bw_u32));
+                    v4_comb[dst1 + c][b] = q32_add(v4_comb[dst1 + c][b], q32_mul(vw[b], bw_u32));
                 }
             }
         }
@@ -380,26 +380,36 @@ pub fn verify_ultra_tail(
 ) -> Result<(), VerifyError> {
     let ntt = &params.ntt;
     if proof.stages.len() != params.stages.len() {
-        return Err(VerifyError::CommitmentMismatch("ultra: stage count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: stage count mismatch",
+        ));
     }
     if proof.leaf_chunk_nodes.len() != params.leaf_arity.saturating_sub(1)
         || proof.leaf_chunk_zs.len() != params.leaf_arity.saturating_sub(1)
     {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: leaf chunk count mismatch",
+        ));
     }
     if proof.leaf.len() != params.leaf_polys * R64_D {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf length mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: leaf length mismatch",
+        ));
     }
     check_lifts_canonical(&proof.limb_lifts_hi, "ultra: non-canonical limb_lifts_hi")?;
 
     // 1. Verify Exact Limb Bridge + 4-Base Lifts + K_0 Sumcheck
     let total_limbs = 2 * params.limbs_per_coord;
     if proof.limb_dots.len() != total_limbs {
-        return Err(VerifyError::CommitmentMismatch("ultra: limb dot count mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: limb dot count mismatch",
+        ));
     }
     for &s in &proof.limb_dots {
         if (s.unsigned_abs() as u128) > params.max_limb_dot {
-            return Err(VerifyError::NormBoundExceeded("ultra: limb dot exceeds no-wrap bound"));
+            return Err(VerifyError::NormBoundExceeded(
+                "ultra: limb dot exceeds no-wrap bound",
+            ));
         }
     }
     if !verify_limb_recombination_q64(
@@ -408,7 +418,9 @@ pub fn verify_ultra_tail(
         params.limb_bits,
         params.limbs_per_coord,
     ) {
-        return Err(VerifyError::CommitmentMismatch("ultra: limb recombination mod q64 failed"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: limb recombination mod q64 failed",
+        ));
     }
     absorb_kn_y(b"u32_limbs", &proof.limb_dots, tr);
 
@@ -455,7 +467,9 @@ pub fn verify_ultra_tail(
         ntt,
     );
     if final_b0 != expected_b0 {
-        return Err(VerifyError::CommitmentMismatch("ultra: limb sumcheck final_b mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: limb sumcheck final_b mismatch",
+        ));
     }
 
     // 2. Verify Ultra 8-Slot Ring-CRT Stages
@@ -465,7 +479,9 @@ pub fn verify_ultra_tail(
         let is_last_stage = idx + 1 == params.stages.len();
         if is_last_stage {
             if st_proof.u_next_hash.is_none() || st_proof.u_next.kappa() != 0 {
-                return Err(VerifyError::CommitmentMismatch("ultra: missing flat leaf hash"));
+                return Err(VerifyError::CommitmentMismatch(
+                    "ultra: missing flat leaf hash",
+                ));
             }
         } else {
             let next_kappa = params.stages[idx + 1].k2;
@@ -473,16 +489,21 @@ pub fn verify_ultra_tail(
                 || st_proof.u_next.kappa() != next_kappa
                 || !st_proof.u_next.is_canonical()
             {
-                return Err(VerifyError::CommitmentMismatch("ultra: u_next rank or canonicality mismatch"));
+                return Err(VerifyError::CommitmentMismatch(
+                    "ultra: u_next rank or canonicality mismatch",
+                ));
             }
         }
-        if st_proof.zs.len() != st.r_i
-            || !st_proof.zs.iter().all(|p| p.iter().all(|&c| c < Q32_P))
+        if st_proof.zs.len() != st.r_i || !st_proof.zs.iter().all(|p| p.iter().all(|&c| c < Q32_P))
         {
-            return Err(VerifyError::CommitmentMismatch("ultra: stage zs count or canonicality mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: stage zs count or canonicality mismatch",
+            ));
         }
         if st_proof.y_next.len() != BIN1_OUT || st_proof.y_w.len() != BIN1_OUT {
-            return Err(VerifyError::CommitmentMismatch("ultra: stage y length mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: stage y length mismatch",
+            ));
         }
         check_lifts_canonical(&st_proof.lifts_hi, "ultra: non-canonical stage lifts_hi")?;
 
@@ -502,7 +523,9 @@ pub fn verify_ultra_tail(
             z_eval_check = z_eval_check.add(eq_row_cur[row].mul(z_at_slot));
         }
         if z_eval_check != cur_claim {
-            return Err(VerifyError::CommitmentMismatch("ultra: stage zs evaluation mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: stage zs evaluation mismatch",
+            ));
         }
 
         let cs = Challenge64::sample_vec(tr, b"u32_fc", st.r_i.saturating_sub(1));
@@ -522,18 +545,31 @@ pub fn verify_ultra_tail(
         let bin1_len = st.active_next * R64_D;
         let seed_n = tr.challenge_seed(b"u32_bn");
         let bin1_next = Bin1Proj256::try_from_seed_and_nonce(seed_n, st_proof.y_nonce, bin1_len)
-            .ok_or(VerifyError::NormBoundExceeded("ultra: y_next nonce exceeds BIN1_MAX_NONCE"))?;
+            .ok_or(VerifyError::NormBoundExceeded(
+                "ultra: y_next nonce exceeds BIN1_MAX_NONCE",
+            ))?;
         tr.absorb_bytes(b"u32_nn", &st_proof.y_nonce.to_le_bytes());
         absorb_kn_y(b"u32_yn", &st_proof.y_next, tr);
-        check_bin1_y_norm(&st_proof.y_next, st.beta_next, "ultra: stage Bin1 norm bound exceeded")?;
+        check_bin1_y_norm(
+            &st_proof.y_next,
+            st.beta_next,
+            "ultra: stage Bin1 norm bound exceeded",
+        )?;
 
         // CRIT-5: Verify direct linear Bin1 projection on reconstructed `w_folded = G_w(w_hat)`!
         let seed_w = tr.challenge_seed(b"u32_bw");
-        let bin1_w = Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
-            .ok_or(VerifyError::NormBoundExceeded("ultra: y_w nonce exceeds BIN1_MAX_NONCE"))?;
+        let bin1_w =
+            Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, st.n_i * R64_D)
+                .ok_or(VerifyError::NormBoundExceeded(
+                    "ultra: y_w nonce exceeds BIN1_MAX_NONCE",
+                ))?;
         tr.absorb_bytes(b"u32_nw", &st_proof.y_w_nonce.to_le_bytes());
         absorb_kn_y(b"u32_yw", &st_proof.y_w, tr);
-        check_bin1_y_norm(&st_proof.y_w, st.beta_w, "ultra: stage y_w Bin1 norm bound exceeded")?;
+        check_bin1_y_norm(
+            &st_proof.y_w,
+            st.beta_w,
+            "ultra: stage y_w Bin1 norm bound exceeded",
+        )?;
 
         let eta4_v = challenge_base_u32_matrix(tr, b"u32_eta4_n", BIN1_OUT);
         let eta4_next: [[u32; BIN1_OUT]; ULTRA_LIFTS] =
@@ -600,7 +636,9 @@ pub fn verify_ultra_tail(
             gamma,
         );
         if final_b != exp_b {
-            return Err(VerifyError::CommitmentMismatch("ultra: bridge sumcheck final_b mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: bridge sumcheck final_b mismatch",
+            ));
         }
 
         cur_u = st_proof.u_next.clone();
@@ -613,11 +651,19 @@ pub fn verify_ultra_tail(
     let lp = params.leaf_polys;
     for u in &proof.leaf_chunk_nodes {
         if u.kappa() != params.leaf_kappa || !u.is_canonical() {
-            return Err(VerifyError::CommitmentMismatch("ultra: leaf chunk rank or canonicality mismatch"));
+            return Err(VerifyError::CommitmentMismatch(
+                "ultra: leaf chunk rank or canonicality mismatch",
+            ));
         }
     }
-    if !proof.leaf_chunk_zs.iter().all(|p| p.iter().all(|&c| c < Q32_P)) {
-        return Err(VerifyError::CommitmentMismatch("ultra: non-canonical leaf_chunk_zs"));
+    if !proof
+        .leaf_chunk_zs
+        .iter()
+        .all(|p| p.iter().all(|&c| c < Q32_P))
+    {
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: non-canonical leaf_chunk_zs",
+        ));
     }
     let exp_hash =
         leaf_root_hash.ok_or(VerifyError::CommitmentMismatch("ultra: missing leaf hash"))?;
@@ -627,16 +673,24 @@ pub fn verify_ultra_tail(
     // CRIT-3: Strict checked L_inf + L_2 norm bound on `proof.leaf`!
     let leaf_linf = linf_norm_i64(&proof.leaf) as u128;
     if leaf_linf > params.leaf_beta {
-        return Err(VerifyError::NormBoundExceeded("ultra: leaf L_inf norm exceeded"));
+        return Err(VerifyError::NormBoundExceeded(
+            "ultra: leaf L_inf norm exceeded",
+        ));
     }
-    let leaf_max_sq = params
-        .leaf_beta
-        .checked_mul(params.leaf_beta)
-        .ok_or(VerifyError::NormBoundExceeded("ultra: leaf_beta^2 overflow"))?;
-    let leaf_norm_sq = checked_l2_norm_sq_i64(&proof.leaf)
-        .ok_or(VerifyError::NormBoundExceeded("ultra: leaf L2 norm overflow"))?;
+    let leaf_max_sq =
+        params
+            .leaf_beta
+            .checked_mul(params.leaf_beta)
+            .ok_or(VerifyError::NormBoundExceeded(
+                "ultra: leaf_beta^2 overflow",
+            ))?;
+    let leaf_norm_sq = checked_l2_norm_sq_i64(&proof.leaf).ok_or(
+        VerifyError::NormBoundExceeded("ultra: leaf L2 norm overflow"),
+    )?;
     if leaf_norm_sq > leaf_max_sq {
-        return Err(VerifyError::NormBoundExceeded("ultra: leaf L2 norm exceeded"));
+        return Err(VerifyError::NormBoundExceeded(
+            "ultra: leaf L2 norm exceeded",
+        ));
     }
 
     let log_lp = params.leaf_n_stride.trailing_zeros() as usize;
@@ -668,7 +722,9 @@ pub fn verify_ultra_tail(
     full_nodes.push(u0);
     full_nodes.extend_from_slice(&proof.leaf_chunk_nodes);
     if hash_q32_nodes(b"u32_leaf_root", &full_nodes) != exp_hash {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf Ajtai opening / hash mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: leaf Ajtai opening / hash mismatch",
+        ));
     }
 
     // Reconstruct z_0 = z_folded - sum_{j=1}^{ar-1} c_j z_j, verify pre-challenge digest & scalar claim
@@ -684,7 +740,9 @@ pub fn verify_ultra_tail(
     full_zs.push(z0);
     full_zs.extend_from_slice(&proof.leaf_chunk_zs);
     if hash_r64_polys(b"u32_leaf_z", &full_zs) != proof.leaf_z_hash {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf Z_j hash / opening mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: leaf Z_j hash / opening mismatch",
+        ));
     }
 
     let eq_slot = build_eq_table_q32_ext8_lsb(&cur_r[..3]);
@@ -699,7 +757,9 @@ pub fn verify_ultra_tail(
         z_claim = z_claim.add(eq_row[j].mul(z_at_slot));
     }
     if z_claim != cur_claim {
-        return Err(VerifyError::CommitmentMismatch("ultra: leaf Z_j evaluation mismatch"));
+        return Err(VerifyError::CommitmentMismatch(
+            "ultra: leaf Z_j evaluation mismatch",
+        ));
     }
 
     Ok(())

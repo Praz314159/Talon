@@ -31,7 +31,9 @@ impl fmt::Display for WireError {
                 write!(f, "wire length mismatch: expected {expected}, got {got}")
             }
             Self::InvalidBitWidth(b) => write!(f, "invalid packed integer bit-width {b}"),
-            Self::NonCanonicalFieldElement => write!(f, "non-canonical field element in wire encoding"),
+            Self::NonCanonicalFieldElement => {
+                write!(f, "non-canonical field element in wire encoding")
+            }
             Self::NonZeroPadding => write!(f, "non-zero padding bits in packed wire encoding"),
         }
     }

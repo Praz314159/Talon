@@ -4,20 +4,19 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::flat_ajtai::{
-    flat_commit_many_cols_i64, flat_commit_single_i64, flat_eval_transpose_parts,
+    FlatStreamKey, flat_commit_many_cols_i64, flat_commit_single_i64, flat_eval_transpose_parts,
     flat_eval_transpose_split_parts, flat_expand_transpose_q64, flat_expand_transpose_split_q64,
-    FlatStreamKey,
 };
 #[cfg(target_arch = "x86_64")]
 use talon_math::arch::avx512::Avx512IfmaToken;
 use talon_math::field::goldilocks::{gl_add_nc, gl_mul_nc};
 use talon_math::field::q64::{
-    crt_p1_p2_to_q, p2_add_nc, p2_mul_nc, q_add, q_canon, q_mul, q_sub, DualNegacyclicNtt128,
-    Q64Ext, Q64ExtAcc, Q64_P, R128_D,
+    DualNegacyclicNtt128, Q64_P, Q64Ext, Q64ExtAcc, R128_D, crt_p1_p2_to_q, p2_add_nc, p2_mul_nc,
+    q_add, q_canon, q_mul, q_sub,
 };
+use talon_math::ring::ifma_ntt::IfmaCrtNtt128;
 #[cfg(target_arch = "x86_64")]
 use talon_math::ring::ifma_ntt::{centered_q64_to_ifma_p, crt_ifma3_to_q, reduce_ifma_acc};
-use talon_math::ring::ifma_ntt::IfmaCrtNtt128;
 use talon_math::transcript::Transcript;
 
 pub(crate) fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
@@ -103,7 +102,7 @@ impl Q64SisNode {
 /// Zero-byte seed-streamed flat uniform Module-SIS commitment matrix over `R_q = Z_q[Y]/(Y^128 + 1)`.
 ///
 /// Every entry is streamed deterministically on the fly from a 16-byte SHAKE256-derived
-/// [`FlatStreamKey`] (pure standard unstructured $\mathsf{MSIS}$, zero stored matrix RAM).
+/// `FlatStreamKey` (pure standard unstructured $\mathsf{MSIS}$, zero stored matrix RAM).
 #[derive(Clone)]
 pub struct Q64TreeAjtai {
     pub kappa: usize,

@@ -272,4 +272,3 @@ impl Challenge128 {
         out
     }
 }
-

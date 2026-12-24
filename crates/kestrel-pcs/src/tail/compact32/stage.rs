@@ -4,27 +4,26 @@ use super::params::*;
 use super::{C32_ELL_TH, C32_ELL_W, C32_LOG_ELL_TH, C32_LOG_ELL_W};
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join3, par_map_range};
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext};
+use talon_math::field::q64::{Q64Ext, build_eq_table_q64_lsb};
 use talon_math::projections::bin1::Bin1Proj256;
 use talon_math::ring::r64_q32::{
-    build_eq_table_q32_lsb,
-    challenge64_to_q32_poly, eval_eq_q32_lsb,
-    gadget_decompose_q32_b8, mul_poly_q32_ext4_by_coeff, negacyclic_adjoint_poly_q32, q32_from_i64, q32_mul, Q32Ext4, Q32_P64,
+    Q32_P64, Q32Ext4, build_eq_table_q32_lsb, challenge64_to_q32_poly, eval_eq_q32_lsb,
+    gadget_decompose_q32_b8, mul_poly_q32_ext4_by_coeff, negacyclic_adjoint_poly_q32, q32_from_i64,
+    q32_mul,
 };
 use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_LOG_D};
 
 use crate::tail::compact36::CompactPolyBlock;
-use crate::tail::{
-    decompose_q64_limbs,
-    Q32SisNode, MAX_TOTAL_LIMBS,
-};
-
+use crate::tail::{MAX_TOTAL_LIMBS, Q32SisNode, decompose_q64_limbs};
 
 // =============================================================================
 // 4. Core Stage, Bridge & Limb-Bridge Helpers
 // =============================================================================
 
-pub(crate) fn commit_c32_stage_t(st: &Compact32StageParams, w: &[i64]) -> (Q32SisNode, Vec<[i64; R64_D]>) {
+pub(crate) fn commit_c32_stage_t(
+    st: &Compact32StageParams,
+    w: &[i64],
+) -> (Q32SisNode, Vec<[i64; R64_D]>) {
     let row_scalars = st.n_i * R64_D;
     let t_nodes: Vec<Q32SisNode> = if st.r_active >= 4 && num_threads() > 1 {
         par_map_range(st.r_active, |row| {
@@ -238,7 +237,6 @@ pub(crate) fn block_prefix_eq_q32(blk: CompactPolyBlock, r_poly: &[Q32Ext4]) -> 
     acc
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_c32_bridge_linear_vec(
     st: &Compact32StageParams,
     cs: &[Challenge64],
@@ -329,7 +327,11 @@ pub(crate) fn build_c32_bridge_linear_vec(
                 let adj_prod = if row == 0 {
                     alpha_a_polys[k_row]
                 } else {
-                    mul_poly_q32_ext4_by_coeff(&st.a_tree.ntt, &c_adj_polys[row], &alpha_a_polys[k_row])
+                    mul_poly_q32_ext4_by_coeff(
+                        &st.a_tree.ntt,
+                        &c_adj_polys[row],
+                        &alpha_a_polys[k_row],
+                    )
                 };
                 let mut pw = 1u32;
                 for d in 0..C32_ELL_TH {
@@ -398,7 +400,6 @@ pub(crate) fn build_c32_bridge_linear_vec(
     l_vec
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_c32_bridge_linear_at(
     st: &Compact32StageParams,
     cs: &[Challenge64],
@@ -443,9 +444,9 @@ pub(crate) fn eval_c32_bridge_linear_at(
                     (st.t_tree_offsets[blk_idx], blk.size, pref)
                 })
                 .collect();
-            let b_val = st
-                .b_tree
-                .eval_transpose_blocks_q32(alpha_b, &eq_next_coef, r_next_poly, &b_blocks);
+            let b_val =
+                st.b_tree
+                    .eval_transpose_blocks_q32(alpha_b, &eq_next_coef, r_next_poly, &b_blocks);
             let bz_blocks: Vec<(usize, usize, Q32Ext4)> = st
                 .z_blocks
                 .iter()
@@ -455,9 +456,12 @@ pub(crate) fn eval_c32_bridge_linear_at(
                     (st.z_tree_offsets[blk_idx], blk.size, pref)
                 })
                 .collect();
-            let bz_val = st
-                .b_z_tree
-                .eval_transpose_blocks_q32(alpha_bz, &eq_next_coef, r_next_poly, &bz_blocks);
+            let bz_val = st.b_z_tree.eval_transpose_blocks_q32(
+                alpha_bz,
+                &eq_next_coef,
+                r_next_poly,
+                &bz_blocks,
+            );
             b_val.add(g5.mul(bz_val))
         },
         || {
@@ -518,7 +522,8 @@ pub(crate) fn eval_c32_bridge_linear_at(
                 let log_k = k_len.trailing_zeros() as usize;
                 let log_r_c = r_len.trailing_zeros() as usize;
                 let pref = block_prefix_eq_q32(blk, r_next_poly);
-                let eq_k = build_eq_table_q32_lsb(&r_next_poly[C32_LOG_ELL_TH..C32_LOG_ELL_TH + log_k]);
+                let eq_k =
+                    build_eq_table_q32_lsb(&r_next_poly[C32_LOG_ELL_TH..C32_LOG_ELL_TH + log_k]);
                 let eq_rc = build_eq_table_q32_lsb(
                     &r_next_poly[C32_LOG_ELL_TH + log_k..C32_LOG_ELL_TH + log_k + log_r_c],
                 );
@@ -743,5 +748,3 @@ pub(crate) fn eval_limb_linear_at(
         tot
     }
 }
-
-

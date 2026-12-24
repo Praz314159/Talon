@@ -64,7 +64,9 @@ pub fn eval_deg2(y0: ExtElem, y1: ExtElem, y2: ExtElem, r: ExtElem, fp: ExtField
     let l0 = r_m1.mul(r_m2, fp).mul(inv2, fp);
     let l1 = r.mul(r_m2, fp).neg(fp);
     let l2 = r.mul(r_m1, fp).mul(inv2, fp);
-    y0.mul(l0, fp).add(y1.mul(l1, fp), fp).add(y2.mul(l2, fp), fp)
+    y0.mul(l0, fp)
+        .add(y1.mul(l1, fp), fp)
+        .add(y2.mul(l2, fp), fp)
 }
 
 #[inline]
@@ -102,9 +104,7 @@ fn num_threads_for(work: usize) -> usize {
     if work < PARALLEL_THRESHOLD {
         1
     } else {
-        crate::config::num_threads()
-            .min(work / 1024)
-            .max(1)
+        crate::config::num_threads().min(work / 1024).max(1)
     }
 }
 
@@ -137,7 +137,13 @@ fn fold_pair_i64(v0: i64, v1: i64, r: ExtElem, fp: ExtFieldParams) -> ExtElem {
 }
 
 #[inline(always)]
-fn fold_slice_ext(src: &[ExtElem], dst: &mut [ExtElem], start: usize, r: ExtElem, fp: ExtFieldParams) {
+fn fold_slice_ext(
+    src: &[ExtElem],
+    dst: &mut [ExtElem],
+    start: usize,
+    r: ExtElem,
+    fp: ExtFieldParams,
+) {
     for (loc, slot) in dst.iter_mut().enumerate() {
         let i = start + loc;
         *slot = fold_pair_ext(src[2 * i], src[2 * i + 1], r, fp);
@@ -209,7 +215,9 @@ pub fn prove_unified_small(
     tr: &mut Transcript,
     label: &[u8],
 ) -> (UnifiedSumcheckProof, Vec<ExtElem>) {
-    prove_unified_small_blocked(e_tbl, 0, v_small, w_tbls, quad_scale, quad_off, fp, tr, label)
+    prove_unified_small_blocked(
+        e_tbl, 0, v_small, w_tbls, quad_scale, quad_off, fp, tr, label,
+    )
 }
 
 /// **Block-Constant + Fused-Fold Unified Small-Value Degree-3 Sumcheck!**
@@ -463,8 +471,14 @@ pub fn prove_unified_small_blocked(
         } else {
             None
         };
-        let mut v_its: Vec<_> = v_tbls.iter_mut().map(|v| v.chunks_mut(chunk1 * 2)).collect();
-        let mut w_its: Vec<_> = next_w1.iter_mut().map(|w| w.chunks_mut(chunk1 * 2)).collect();
+        let mut v_its: Vec<_> = v_tbls
+            .iter_mut()
+            .map(|v| v.chunks_mut(chunk1 * 2))
+            .collect();
+        let mut w_its: Vec<_> = next_w1
+            .iter_mut()
+            .map(|w| w.chunks_mut(chunk1 * 2))
+            .collect();
         crate::config::par_scope(|s| {
             for (t, slot) in partials1.iter_mut().enumerate() {
                 let start = t * chunk1;
@@ -521,7 +535,8 @@ pub fn prove_unified_small_blocked(
                         let mut any_q = false;
                         for k in 0..k_cnt {
                             let v0 = fold_pair_i64(v_small[k][i4], v_small[k][i4 + 1], r_prev, fp);
-                            let v1 = fold_pair_i64(v_small[k][i4 + 2], v_small[k][i4 + 3], r_prev, fp);
+                            let v1 =
+                                fold_pair_i64(v_small[k][i4 + 2], v_small[k][i4 + 3], r_prev, fp);
                             v_dsts[k][2 * loc] = v0;
                             v_dsts[k][2 * loc + 1] = v1;
 
@@ -623,8 +638,10 @@ pub fn prove_unified_small_blocked(
         } else {
             Vec::new()
         };
-        let mut next_v: Vec<Vec<ExtElem>> = (0..k_cnt).map(|_| vec![ExtElem::ZERO; cur_len]).collect();
-        let mut next_w: Vec<Vec<ExtElem>> = (0..k_cnt).map(|_| vec![ExtElem::ZERO; cur_len]).collect();
+        let mut next_v: Vec<Vec<ExtElem>> =
+            (0..k_cnt).map(|_| vec![ExtElem::ZERO; cur_len]).collect();
+        let mut next_w: Vec<Vec<ExtElem>> =
+            (0..k_cnt).map(|_| vec![ExtElem::ZERO; cur_len]).collect();
 
         {
             let mut e_it = if fold_e {
@@ -691,12 +708,14 @@ pub fn prove_unified_small_blocked(
                             let mut any_q = false;
                             for k in 0..k_cnt {
                                 let v0 = fold_pair_ext(v_ref[k][i4], v_ref[k][i4 + 1], r_prev, fp);
-                                let v1 = fold_pair_ext(v_ref[k][i4 + 2], v_ref[k][i4 + 3], r_prev, fp);
+                                let v1 =
+                                    fold_pair_ext(v_ref[k][i4 + 2], v_ref[k][i4 + 3], r_prev, fp);
                                 v_dsts[k][2 * loc] = v0;
                                 v_dsts[k][2 * loc + 1] = v1;
 
                                 let w0 = fold_pair_ext(w_ref[k][i4], w_ref[k][i4 + 1], r_prev, fp);
-                                let w1 = fold_pair_ext(w_ref[k][i4 + 2], w_ref[k][i4 + 3], r_prev, fp);
+                                let w1 =
+                                    fold_pair_ext(w_ref[k][i4 + 2], w_ref[k][i4 + 3], r_prev, fp);
                                 w_dsts[k][2 * loc] = w0;
                                 w_dsts[k][2 * loc + 1] = w1;
 
@@ -880,7 +899,14 @@ pub fn prove_deg2_small(
         let fa = fold_pair_ext(a[0], a[1], r_prev, fp);
         let fb = fold_pair_i64(b_small[0], b_small[1], r_prev, fp);
         tr.absorb_ext(label, &fa, fp);
-        return (SumcheckProofDeg2 { rounds, final_a: fa, final_b: fb }, challenges);
+        return (
+            SumcheckProofDeg2 {
+                rounds,
+                final_a: fa,
+                final_b: fb,
+            },
+            challenges,
+        );
     }
 
     // Round 1 (fused with Round 0's fold!)
@@ -1003,7 +1029,14 @@ pub fn prove_deg2_small(
     let fa = fold_pair_ext(a[0], a[1], r_prev, fp);
     let fb = fold_pair_ext(b[0], b[1], r_prev, fp);
     tr.absorb_ext(label, &fa, fp);
-    (SumcheckProofDeg2 { rounds, final_a: fa, final_b: fb }, challenges)
+    (
+        SumcheckProofDeg2 {
+            rounds,
+            final_a: fa,
+            final_b: fb,
+        },
+        challenges,
+    )
 }
 
 /// Parallel degree-2 sumcheck: `sum_x a[x] * b[x] = claim`.
@@ -1066,7 +1099,14 @@ pub fn prove_deg2(
         b = folded.next().unwrap();
     }
     tr.absorb_ext(label, &a[0], fp);
-    (SumcheckProofDeg2 { rounds, final_a: a[0], final_b: b[0] }, challenges)
+    (
+        SumcheckProofDeg2 {
+            rounds,
+            final_a: a[0],
+            final_b: b[0],
+        },
+        challenges,
+    )
 }
 
 pub fn verify_deg2(
@@ -1132,14 +1172,23 @@ pub fn prove_deg3(
                     let mut a2 = ExtAcc::ZERO;
                     let mut a3 = ExtAcc::ZERO;
                     for i in start..end {
-                        let e0 = er[2 * i]; let e1 = er[2 * i + 1];
-                        let x0 = ar[2 * i]; let x1 = ar[2 * i + 1];
-                        let y0 = br[2 * i]; let y1 = br[2 * i + 1];
+                        let e0 = er[2 * i];
+                        let e1 = er[2 * i + 1];
+                        let x0 = ar[2 * i];
+                        let x1 = ar[2 * i + 1];
+                        let y0 = br[2 * i];
+                        let y1 = br[2 * i + 1];
                         a0.add_assign(e0.mul(x0, fp).mul(y0, fp), fp.deg);
-                        let de = e1.sub(e0, fp); let dx = x1.sub(x0, fp); let dy = y1.sub(y0, fp);
-                        let e2 = e1.add(de, fp); let x2 = x1.add(dx, fp); let y2 = y1.add(dy, fp);
+                        let de = e1.sub(e0, fp);
+                        let dx = x1.sub(x0, fp);
+                        let dy = y1.sub(y0, fp);
+                        let e2 = e1.add(de, fp);
+                        let x2 = x1.add(dx, fp);
+                        let y2 = y1.add(dy, fp);
                         a2.add_assign(e2.mul(x2, fp).mul(y2, fp), fp.deg);
-                        let e3 = e2.add(de, fp); let x3 = x2.add(dx, fp); let y3 = y2.add(dy, fp);
+                        let e3 = e2.add(de, fp);
+                        let x3 = x2.add(dx, fp);
+                        let y3 = y2.add(dy, fp);
                         a3.add_assign(e3.mul(x3, fp).mul(y3, fp), fp.deg);
                     }
                     *slot = (a0, a2, a3);
@@ -1168,7 +1217,15 @@ pub fn prove_deg3(
         a = folded.next().unwrap();
         b = folded.next().unwrap();
     }
-    (SumcheckProofDeg3 { rounds, final_e: e[0], final_a: a[0], final_b: b[0] }, challenges)
+    (
+        SumcheckProofDeg3 {
+            rounds,
+            final_e: e[0],
+            final_a: a[0],
+            final_b: b[0],
+        },
+        challenges,
+    )
 }
 
 pub fn verify_deg3(
@@ -1213,7 +1270,9 @@ pub fn eval_eq_lsb(tau: &[ExtElem], r: &[ExtElem], fp: ExtFieldParams) -> ExtEle
     for i in 0..tau.len() {
         let t = tau[i];
         let ri = r[i];
-        let term = t.mul(ri, fp).add(one.sub(t, fp).mul(one.sub(ri, fp), fp), fp);
+        let term = t
+            .mul(ri, fp)
+            .add(one.sub(t, fp).mul(one.sub(ri, fp), fp), fp);
         acc = acc.mul(term, fp);
     }
     acc
@@ -1270,14 +1329,19 @@ mod tests {
         let mut tp = Transcript::new(b"test_uni");
         let tau = tp.challenge_ext_vec(b"tau", 7, fp);
         let e_tbl = build_eq_table_lsb(&tau, fp);
-        let w0: Vec<ExtElem> = (0..n).map(|i| ExtElem::from_base((i * 11 + 3) as u32, fp)).collect();
-        let w1: Vec<ExtElem> = (0..n).map(|i| ExtElem::from_base((i * 23 + 5) as u32, fp)).collect();
+        let w0: Vec<ExtElem> = (0..n)
+            .map(|i| ExtElem::from_base((i * 11 + 3) as u32, fp))
+            .collect();
+        let w1: Vec<ExtElem> = (0..n)
+            .map(|i| ExtElem::from_base((i * 23 + 5) as u32, fp))
+            .collect();
         let qs = [ExtElem::from_base(7, fp), ExtElem::from_base(13, fp)];
         let qoff = [1i64, 0i64]; // v0*(v0-1) + v1^2
 
         let mut claim = ExtElem::ZERO;
         for i in 0..n {
-            let q = qs[0].scale_i64(v0[i] * (v0[i] - 1), fp)
+            let q = qs[0]
+                .scale_i64(v0[i] * (v0[i] - 1), fp)
                 .add(qs[1].scale_i64(v1[i] * v1[i], fp), fp);
             claim = claim
                 .add(e_tbl[i].mul(q, fp), fp)
@@ -1298,7 +1362,8 @@ mod tests {
 
         let mut tv = Transcript::new(b"test_uni");
         let tau_v = tv.challenge_ext_vec(b"tau", 7, fp);
-        let (ch_v, expected_term) = verify_unified_rounds(claim, 7, &pf, fp, &mut tv, b"uni").unwrap();
+        let (ch_v, expected_term) =
+            verify_unified_rounds(claim, 7, &pf, fp, &mut tv, b"uni").unwrap();
         assert_eq!(ch_p, ch_v);
         let e_ev = eval_eq_lsb(&tau_v, &ch_v, fp);
         let w0_ev = eval_mle_lsb(w0.clone(), &ch_v, fp);
@@ -1307,7 +1372,8 @@ mod tests {
         let v1_ev = pf.final_v[1];
         let got_term = e_ev
             .mul(
-                qs[0].mul(v0_ev.mul(v0_ev.sub(ExtElem::one(), fp), fp), fp)
+                qs[0]
+                    .mul(v0_ev.mul(v0_ev.sub(ExtElem::one(), fp), fp), fp)
                     .add(qs[1].mul(v1_ev.square(fp), fp), fp),
                 fp,
             )
@@ -1355,7 +1421,9 @@ mod tests {
     fn test_sumcheck_deg2_and_deg3_honest_and_sound() {
         let fp = ExtFieldParams::F_12289;
         let n = 64;
-        let a: Vec<ExtElem> = (0..n).map(|i| ExtElem::from_base((i * 13 + 7) as u32, fp)).collect();
+        let a: Vec<ExtElem> = (0..n)
+            .map(|i| ExtElem::from_base((i * 13 + 7) as u32, fp))
+            .collect();
         let b_i64: Vec<i64> = (0..n).map(|i| ((i as i64 * 29) % 500) - 250).collect();
         let b: Vec<ExtElem> = b_i64.iter().map(|&v| ExtElem::from_i64(v, fp)).collect();
 
@@ -1379,7 +1447,17 @@ mod tests {
         assert_eq!(proof2s.final_b, proof2.final_b);
 
         let mut tv_bad = Transcript::new(b"sc2");
-        assert!(verify_deg2(claim2.add(ExtElem::one(), fp), 6, &proof2, fp, &mut tv_bad, b"r2").is_err());
+        assert!(
+            verify_deg2(
+                claim2.add(ExtElem::one(), fp),
+                6,
+                &proof2,
+                fp,
+                &mut tv_bad,
+                b"r2"
+            )
+            .is_err()
+        );
 
         let mut t3p = Transcript::new(b"sc3");
         let tau = t3p.challenge_ext_vec(b"tau", 6, fp);

@@ -4,7 +4,7 @@ use super::field::*;
 use super::ntt::PartialNtt64Q32;
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 use crate::error::WireError;
-use crate::ring::r64_q36::{R64_D, R64_SLOTS, R64_SLOT_DEG};
+use crate::ring::r64_q36::{R64_D, R64_SLOT_DEG, R64_SLOTS};
 use crate::transcript::Transcript;
 use crate::wire::{ByteReader, ByteWriter};
 
@@ -369,37 +369,38 @@ pub fn prove_deg2_k0(
     let mut b_buf = vec![Q32Ext8::ZERO; n / 2];
     let mut cur = n;
 
-    let eval_range = |a_sl: &[Q32Ext8], b_sl: &[Q32Ext8], lo: usize, hi: usize| -> (Q32Ext8, Q32Ext8) {
-        #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_q64() && hi.saturating_sub(lo) >= 16 {
-            let mut t0 = Q32Ext8::ZERO;
-            let mut t2 = Q32Ext8::ZERO;
-            let mut p = lo;
-            while p < hi {
-                let end = (p + 2_000_000).min(hi);
-                let (p0, p2) = unsafe {
-                    crate::arch::avx512::x86::avx512_q32ext8_sc_eval(a_sl, b_sl, p, end)
-                };
-                t0 = t0.add(p0);
-                t2 = t2.add(p2);
-                p = end;
+    let eval_range =
+        |a_sl: &[Q32Ext8], b_sl: &[Q32Ext8], lo: usize, hi: usize| -> (Q32Ext8, Q32Ext8) {
+            #[cfg(target_arch = "x86_64")]
+            if crate::arch::avx512::has_avx512_q64() && hi.saturating_sub(lo) >= 16 {
+                let mut t0 = Q32Ext8::ZERO;
+                let mut t2 = Q32Ext8::ZERO;
+                let mut p = lo;
+                while p < hi {
+                    let end = (p + 2_000_000).min(hi);
+                    let (p0, p2) = unsafe {
+                        crate::arch::avx512::x86::avx512_q32ext8_sc_eval(a_sl, b_sl, p, end)
+                    };
+                    t0 = t0.add(p0);
+                    t2 = t2.add(p2);
+                    p = end;
+                }
+                return (t0, t2);
             }
-            return (t0, t2);
-        }
-        let mut l0 = Q32Ext8::ZERO;
-        let mut l2 = Q32Ext8::ZERO;
-        for j in lo..hi {
-            let a0 = a_sl[2 * j];
-            let a1 = a_sl[2 * j + 1];
-            let b0 = b_sl[2 * j];
-            let b1 = b_sl[2 * j + 1];
-            l0 = l0.add(a0.mul(b0));
-            let a2 = a1.add(a1).sub(a0);
-            let b2 = b1.add(b1).sub(b0);
-            l2 = l2.add(a2.mul(b2));
-        }
-        (l0, l2)
-    };
+            let mut l0 = Q32Ext8::ZERO;
+            let mut l2 = Q32Ext8::ZERO;
+            for j in lo..hi {
+                let a0 = a_sl[2 * j];
+                let a1 = a_sl[2 * j + 1];
+                let b0 = b_sl[2 * j];
+                let b1 = b_sl[2 * j + 1];
+                l0 = l0.add(a0.mul(b0));
+                let a2 = a1.add(a1).sub(a0);
+                let b2 = b1.add(b1).sub(b0);
+                l2 = l2.add(a2.mul(b2));
+            }
+            (l0, l2)
+        };
 
     let fold_chunk = |src: &[Q32Ext8], dst: &mut [Q32Ext8], base: usize, ri: Q32Ext8| {
         #[cfg(target_arch = "x86_64")]
@@ -510,4 +511,3 @@ pub fn verify_deg2_k0(
     proof.final_a.absorb_into(label, tr);
     Ok((rs, proof.final_a, proof.final_b))
 }
-

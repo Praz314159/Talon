@@ -2,7 +2,7 @@
 
 use super::field::*;
 use super::k0::Q32Ext8;
-use crate::ring::r64_q36::{Challenge64, R64_D, R64_SLOTS, R64_SLOT_DEG};
+use crate::ring::r64_q36::{Challenge64, R64_D, R64_SLOT_DEG, R64_SLOTS};
 
 // =============================================================================
 // 4. Native u64 Partial NTT & Carry-Free SlotAcc64Q32 over R_64 mod q_{32}
@@ -362,7 +362,11 @@ pub fn challenge64_mac_q32(c: &Challenge64, dst: &mut [u32; R64_D], src: &[u32; 
 
 /// Sparse negacyclic multiply-accumulate over $\F_{q_{32}^4}\[X\]/(X^{64}+1)$: `dst += c * src`.
 #[inline]
-pub fn challenge64_mac_q32_ext4(c: &Challenge64, dst: &mut [Q32Ext4; R64_D], src: &[Q32Ext4; R64_D]) {
+pub fn challenge64_mac_q32_ext4(
+    c: &Challenge64,
+    dst: &mut [Q32Ext4; R64_D],
+    src: &[Q32Ext4; R64_D],
+) {
     let mut acc = [Q32Ext4Acc::default(); R64_D];
     for &(pos, val) in c.active_terms() {
         let p = pos as usize;
@@ -378,4 +382,3 @@ pub fn challenge64_mac_q32_ext4(c: &Challenge64, dst: &mut [Q32Ext4; R64_D], src
         dst[i] = dst[i].add(acc[i].finish());
     }
 }
-

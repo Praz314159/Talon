@@ -495,7 +495,6 @@ impl S648PrimeNtt {
         }
         out
     }
-
 }
 
 pub struct S648RnsNtt {
@@ -519,4 +518,3 @@ impl S648RnsNtt {
         }
     }
 }
-

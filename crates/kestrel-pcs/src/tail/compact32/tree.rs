@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use talon_math::config::{num_threads, par_map_range};
 use talon_math::ring::r64_q32::{
-    build_eq_table_q32_lsb, negacyclic_adjoint_poly_q32, q32_from_i64, q32_mul, q32_reduce128,
-    PartialNtt64Q32, Q32Ext4, SlotAcc64Q32, Q32_P,
+    PartialNtt64Q32, Q32_P, Q32Ext4, SlotAcc64Q32, build_eq_table_q32_lsb,
+    negacyclic_adjoint_poly_q32, q32_from_i64, q32_mul, q32_reduce128,
 };
 use talon_math::ring::r64_q36::{R64_D, R64_LOG_D};
 use talon_math::transcript::Shake256;
@@ -261,11 +261,12 @@ impl Q32TreeAjtai {
             })
         };
 
-        let row_polys: Vec<[Q32Ext4; R64_D]> = if k >= 4 && active_cols.len() >= 64 && num_threads() > 1 {
-            par_map_range(k, eval_row)
-        } else {
-            (0..k).map(eval_row).collect()
-        };
+        let row_polys: Vec<[Q32Ext4; R64_D]> =
+            if k >= 4 && active_cols.len() >= 64 && num_threads() > 1 {
+                par_map_range(k, eval_row)
+            } else {
+                (0..k).map(eval_row).collect()
+            };
 
         let mut tot = Q32Ext4::ZERO;
         for poly in &row_polys {

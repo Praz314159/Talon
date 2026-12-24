@@ -17,11 +17,7 @@ pub const R128_LOG_D: usize = 7;
 
 #[inline(always)]
 pub const fn q_canon(x: u64) -> u64 {
-    if x >= Q64_P {
-        x - Q64_P
-    } else {
-        x
-    }
+    if x >= Q64_P { x - Q64_P } else { x }
 }
 
 #[inline(always)]
@@ -34,20 +30,12 @@ pub const fn q_add(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub const fn q_sub(a: u64, b: u64) -> u64 {
-    if a >= b {
-        a - b
-    } else {
-        Q64_P - (b - a)
-    }
+    if a >= b { a - b } else { Q64_P - (b - a) }
 }
 
 #[inline(always)]
 pub const fn q_neg(a: u64) -> u64 {
-    if a == 0 {
-        0
-    } else {
-        Q64_P - a
-    }
+    if a == 0 { 0 } else { Q64_P - a }
 }
 
 /// Exact division-free Crandall reduction of ANY `x: u128` modulo `q = 2^64 - 59`.
@@ -137,12 +125,18 @@ impl Q64Ext {
 
     #[inline(always)]
     pub const fn from_base(c0: u64) -> Self {
-        Self { c0: q_canon(c0), c1: 0 }
+        Self {
+            c0: q_canon(c0),
+            c1: 0,
+        }
     }
 
     #[inline(always)]
     pub const fn from_i64(v: i64) -> Self {
-        Self { c0: q_from_i64(v), c1: 0 }
+        Self {
+            c0: q_from_i64(v),
+            c1: 0,
+        }
     }
 
     #[inline(always)]
@@ -198,7 +192,10 @@ impl Q64Ext {
         let a1b1 = (self.c1 as u128) * (rhs.c1 as u128);
         let a0b1 = (self.c0 as u128) * (rhs.c1 as u128);
         let a1b0 = (self.c1 as u128) * (rhs.c0 as u128);
-        let c0 = q_add(q_reduce128(a0b0), q_add(q_reduce128(a1b1), q_reduce128(a1b1)));
+        let c0 = q_add(
+            q_reduce128(a0b0),
+            q_add(q_reduce128(a1b1), q_reduce128(a1b1)),
+        );
         let (s, carry) = a0b1.overflowing_add(a1b0);
         let c1 = q_reduce_u128_hi(s, carry as u64);
         Self { c0, c1 }
@@ -240,7 +237,12 @@ pub struct Q64ExtAcc {
 }
 
 impl Q64ExtAcc {
-    pub const ZERO: Self = Self { lo0: 0, hi0: 0, lo1: 0, hi1: 0 };
+    pub const ZERO: Self = Self {
+        lo0: 0,
+        hi0: 0,
+        lo1: 0,
+        hi1: 0,
+    };
 
     #[inline(always)]
     pub fn add_assign(&mut self, v: Q64Ext) {
@@ -352,11 +354,7 @@ const P1P2_MOD_Q64: u64 = 0xFFFF_FED4_0000_0EC1;
 
 #[inline(always)]
 pub const fn p2_canon(x: u64) -> u64 {
-    if x >= P2 {
-        x - P2
-    } else {
-        x
-    }
+    if x >= P2 { x - P2 } else { x }
 }
 
 #[inline(always)]
@@ -369,11 +367,7 @@ pub const fn p2_add(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub const fn p2_sub(a: u64, b: u64) -> u64 {
-    if a >= b {
-        a - b
-    } else {
-        P2 - (b - a)
-    }
+    if a >= b { a - b } else { P2 - (b - a) }
 }
 
 #[inline(always)]
@@ -470,4 +464,3 @@ pub const fn crt_p1_p2_to_q(r1: u64, r2: u64) -> u64 {
         val
     }
 }
-

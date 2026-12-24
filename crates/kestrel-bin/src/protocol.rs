@@ -4,27 +4,27 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kestrel_pcs::{
-    commit_half, core_svp_bits_generic, decompose_i64_b8, linf_norm_i64, open_split_with_seed,
-    verify_split_with_seed, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof,
-    Q64SisNode,
+    KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode, commit_half,
+    core_svp_bits_generic, decompose_i64_b8, linf_norm_i64, open_split_with_seed,
+    verify_split_with_seed,
 };
 use talon_math::arch::avx512::{Avx512BwToken, Avx512Q64Token};
-use talon_math::config::{num_threads, par_map_range, ProverConfig};
+use talon_math::config::{ProverConfig, num_threads, par_map_range};
 use talon_math::field::f2_162::{
-    build_eq_table_f2_162_lsb, eval_mle_f2_162_lsb, F2_162, F2_162_WIRE_BYTES, R162_D,
+    F2_162, F2_162_WIRE_BYTES, R162_D, build_eq_table_f2_162_lsb, eval_mle_f2_162_lsb,
 };
-use talon_math::field::goldilocks::{gl_add_nc, gl_mul_nc, GlNtt2048, GL_N2048};
+use talon_math::field::goldilocks::{GL_N2048, GlNtt2048, gl_add_nc, gl_mul_nc};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, prove_deg2_q64_small,
-    verify_deg2_q64, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64, Q64_P,
+    Q64_P, Q64Ext, Q64ExtAcc, SumcheckProofDeg2Q64, build_eq_table_q64_lsb, challenge_q64_ext,
+    challenge_q64_ext_vec, prove_deg2_q64_small, verify_deg2_q64,
 };
 use talon_math::projections::bin1::{
-    Bin1Proj2Level, BIN1_2L_EXTRACTION_FACTOR, BIN1_2L_NORM_SQ_NUM, BIN1_OUT,
+    BIN1_2L_EXTRACTION_FACTOR, BIN1_2L_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level,
 };
 use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y};
 use talon_math::ring::s648::{
-    unpack_s648_bytes_to_4_f2_162, unpack_s648_to_4_r162_i64, Challenge162Signed, S648RnsNtt,
-    S648_D, S648_PRIMES,
+    Challenge162Signed, S648_D, S648_PRIMES, S648RnsNtt, unpack_s648_bytes_to_4_f2_162,
+    unpack_s648_to_4_r162_i64,
 };
 use talon_math::transcript::{Shake256, Transcript};
 use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
@@ -32,8 +32,8 @@ use talon_math::wire::{golomb_rice_i64_bytes, packed_signed_bytes};
 use crate::error::VerifyError;
 use crate::exact64::ExactS648Mul64;
 use crate::stage1::{
-    fold_w1_streaming_1prime, fold_w1_streaming_2prime_exact, prime_indices, BinaryWitness,
-    S648Ajtai,
+    BinaryWitness, S648Ajtai, fold_w1_streaming_1prime, fold_w1_streaming_2prime_exact,
+    prime_indices,
 };
 
 pub const ELL_T: usize = 2;
@@ -140,7 +140,10 @@ pub struct KestrelBinLayout {
 
 impl KestrelBinLayout {
     pub fn new<const KAPPA_S: usize, const NP: usize>(mu_elems: usize) -> Self {
-        assert!(mu_elems >= 10, "mu_elems >= 10 required for S648 superring packing");
+        assert!(
+            mu_elems >= 10,
+            "mu_elems >= 10 required for S648 superring packing"
+        );
         let n_elems = 1usize << mu_elems;
         let n_s = n_elems >> 2;
         let log_n_s = mu_elems - 2;
@@ -213,8 +216,14 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
         let gl2048 = Arc::new(GlNtt2048::new());
         let domain = 0xB000 + ((KAPPA_S as u64) << 8) + (NP as u64);
         let a1 = S648Ajtai::<KAPPA_S, NP>::setup(rns.clone(), seed, domain, layout.r_s);
-        let stage2 =
-            KestrelParams::setup_with_tail_mode(seed, layout.n2_scalars, profile, 2, None, tail_mode);
+        let stage2 = KestrelParams::setup_with_tail_mode(
+            seed,
+            layout.n2_scalars,
+            profile,
+            2,
+            None,
+            tail_mode,
+        );
         let beta_t = (128.0 * (layout.t_len as f64).sqrt()).ceil() as u128;
         // NP == 3 gives >12 bits of headroom for universal worst-case binary witnesses (`10.0 * sqrt(m_s)`);
         // NP == 2 targets uniform random binary witnesses (`6.6 * sqrt(m_s)`) keeping `960 * beta_w < q_1`.
@@ -230,7 +239,8 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinParams<KAPPA_S, NP> {
         let ef = BIN1_2L_EXTRACTION_FACTOR as f64;
         for ps in 0..NP {
             let p_u = S648_PRIMES[p_idx[ps]] as f64;
-            let max_aw = 2.0 * ((layout.r_s * S648_D) as f64).sqrt() * (p_u / 2.0) * ef * (beta_w as f64);
+            let max_aw =
+                2.0 * ((layout.r_s * S648_D) as f64).sqrt() * (p_u / 2.0) * ef * (beta_w as f64);
             let max_tc = 2.0 * ((40 * layout.m_s) as f64).sqrt() * 257.0 * ef * (beta_t as f64);
             assert!(
                 max_aw + max_tc + p_u * (Q_QUOT_MAX as f64) < (Q64_P as f64) / 2.0,
@@ -400,7 +410,9 @@ pub(crate) fn commit_inner<const KAPPA_S: usize, const NP: usize>(
     let blk_results: Vec<Vec<[[[i16; S648_D]; KAPPA_S]; NP]>> = par_map_range(n_col_blks, |b| {
         let j_start = b * 8;
         let n_cols = (lay.m_s - j_start).min(8);
-        params.a1.commit_col_block(witness, lay.r_s, j_start, n_cols)
+        params
+            .a1
+            .commit_col_block(witness, lay.r_s, j_start, n_cols)
     });
     let t1 = Instant::now();
 
@@ -524,9 +536,10 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         for ps in 0..NP {
             let p_i = S648_PRIMES[p_idx[ps]] as i64;
             if KAPPA_S == 1 {
-                let aw = params
-                    .exact64
-                    .dot_ajtai_rows_rank1(&params.a1.coeffs[ps], w_fold, lay.r_s);
+                let aw =
+                    params
+                        .exact64
+                        .dot_ajtai_rows_rank1(&params.a1.coeffs[ps], w_fold, lay.r_s);
                 for c in 0..S648_D {
                     let diff = aw[c] - tc_exact[ps][0][c];
                     if diff % p_i != 0 {
@@ -555,8 +568,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
         Some(q) => q,
         None => {
             // Pathological witness wrapped 17497/2 -> exact 2-prime CRT fallback!
-            w1_folded =
-                fold_w1_streaming_2prime_exact(&params.rns, lay.r_s, lay.m_s, witness, &cs);
+            w1_folded = fold_w1_streaming_2prime_exact(&params.rns, lay.r_s, lay.m_s, witness, &cs);
             compute_q_quot(&w1_folded).expect("exact 2-prime RNS quotient must divide cleanly")
         }
     };

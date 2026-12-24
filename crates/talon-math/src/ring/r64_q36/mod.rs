@@ -26,7 +26,10 @@ mod tests {
         for _ in 0..200 {
             let a = prng.next_u64() % Q36_P;
             let b = prng.next_u64() % Q36_P;
-            assert_eq!(q36_mul(a, b), (((a as u128) * (b as u128)) % (Q36_P as u128)) as u64);
+            assert_eq!(
+                q36_mul(a, b),
+                (((a as u128) * (b as u128)) % (Q36_P as u128)) as u64
+            );
             if a != 0 {
                 assert_eq!(q36_mul(a, q36_inv(a)), 1);
             }
@@ -108,7 +111,11 @@ mod tests {
         }
         for c in &cs {
             assert!(c.operator_norm() <= CHALLENGE64_OP_BOUND_F64);
-            let l2_sq: i32 = c.active_terms().iter().map(|&(_, v)| (v as i32) * (v as i32)).sum();
+            let l2_sq: i32 = c
+                .active_terms()
+                .iter()
+                .map(|&(_, v)| (v as i32) * (v as i32))
+                .sum();
             assert!(l2_sq <= Challenge64::L2_SQ as i32);
             let mut dst_i64 = [0i64; R64_D];
             c.mac_i64(&mut dst_i64, &src_i64);

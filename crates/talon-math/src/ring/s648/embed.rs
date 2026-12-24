@@ -20,10 +20,7 @@ use crate::transcript::Transcript;
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
 #[inline]
-pub unsafe fn pack_4_f2_162_to_s648_bytes_avx512(
-    elems: &[F2_162; 4],
-    out: &mut [u8; S648_N81],
-) {
+pub unsafe fn pack_4_f2_162_to_s648_bytes_avx512(elems: &[F2_162; 4], out: &mut [u8; S648_N81]) {
     unsafe {
         const M0: u64 = 0x1111_1111_1111_1111;
         const M1: u64 = 0x2222_2222_2222_2222;
@@ -31,9 +28,7 @@ pub unsafe fn pack_4_f2_162_to_s648_bytes_avx512(
         const M3: u64 = 0x8888_8888_8888_8888;
         #[inline(always)]
         unsafe fn il16(x0: u64, x1: u64, x2: u64, x3: u64) -> u64 {
-            unsafe {
-                _pdep_u64(x0, M0) | _pdep_u64(x1, M1) | _pdep_u64(x2, M2) | _pdep_u64(x3, M3)
-            }
+            unsafe { _pdep_u64(x0, M0) | _pdep_u64(x1, M1) | _pdep_u64(x2, M2) | _pdep_u64(x3, M3) }
         }
 
         let (e0, e1, e2, e3) = (elems[0].w, elems[1].w, elems[2].w, elems[3].w);
@@ -224,9 +219,7 @@ pub unsafe fn unpack_s648_bytes_to_4_f2_162_avx512(bytes: &[u8; S648_N81]) -> [F
                 | (_pext_u64(s[5], m) << 16)
                 | (_pext_u64(s[6], m) << 32)
                 | (_pext_u64(s[7], m) << 48);
-            let w2 = _pext_u64(s[8], m)
-                | (_pext_u64(s[9], m) << 16)
-                | (_pext_u64(s[10], m) << 32);
+            let w2 = _pext_u64(s[8], m) | (_pext_u64(s[9], m) << 16) | (_pext_u64(s[10], m) << 32);
             F2_162::from_limbs(w0, w1, w2)
         })
     }
@@ -302,119 +295,117 @@ pub fn pack_witness_f2_to_s648(w1: &[F2_162]) -> Vec<[u8; S648_N81]> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2,ssse3,sse4.1")]
 unsafe fn pack_4_f2_162_to_s648_bytes_bmi2(elems: &[F2_162; 4]) -> [u8; S648_N81] {
-        unsafe {
-    const M0: u64 = 0x1111_1111_1111_1111;
-    const M1: u64 = 0x2222_2222_2222_2222;
-    const M2: u64 = 0x4444_4444_4444_4444;
-    const M3: u64 = 0x8888_8888_8888_8888;
-    #[inline(always)]
-    unsafe fn il16(x0: u64, x1: u64, x2: u64, x3: u64) -> u64 {
-        unsafe {
-            _pdep_u64(x0, M0) | _pdep_u64(x1, M1) | _pdep_u64(x2, M2) | _pdep_u64(x3, M3)
+    unsafe {
+        const M0: u64 = 0x1111_1111_1111_1111;
+        const M1: u64 = 0x2222_2222_2222_2222;
+        const M2: u64 = 0x4444_4444_4444_4444;
+        const M3: u64 = 0x8888_8888_8888_8888;
+        #[inline(always)]
+        unsafe fn il16(x0: u64, x1: u64, x2: u64, x3: u64) -> u64 {
+            unsafe { _pdep_u64(x0, M0) | _pdep_u64(x1, M1) | _pdep_u64(x2, M2) | _pdep_u64(x3, M3) }
         }
-    }
 
-    let (e0, e1, e2, e3) = (elems[0].w, elems[1].w, elems[2].w, elems[3].w);
-    let s = unsafe {
-        [
-            il16(e0[0], e1[0], e2[0], e3[0]),
-            il16(e0[0] >> 16, e1[0] >> 16, e2[0] >> 16, e3[0] >> 16),
-            il16(e0[0] >> 32, e1[0] >> 32, e2[0] >> 32, e3[0] >> 32),
-            il16(e0[0] >> 48, e1[0] >> 48, e2[0] >> 48, e3[0] >> 48),
-            il16(e0[1], e1[1], e2[1], e3[1]),
-            il16(e0[1] >> 16, e1[1] >> 16, e2[1] >> 16, e3[1] >> 16),
-            il16(e0[1] >> 32, e1[1] >> 32, e2[1] >> 32, e3[1] >> 32),
-            il16(e0[1] >> 48, e1[1] >> 48, e2[1] >> 48, e3[1] >> 48),
-            il16(e0[2], e1[2], e2[2], e3[2]),
-            il16(e0[2] >> 16, e1[2] >> 16, e2[2] >> 16, e3[2] >> 16),
-            il16(e0[2] >> 32, e1[2] >> 32, e2[2] >> 32, e3[2] >> 32),
-            0u64,
-        ]
-    };
-
-    // Extract 8 rows of 81 bits: r_lo[k] = bits [0..64), r_hi[k] = bits [64..81)
-    let r_lo = [
-        s[0],
-        (s[1] >> 17) | (s[2] << 47),
-        (s[2] >> 34) | (s[3] << 30),
-        (s[3] >> 51) | (s[4] << 13),
-        (s[5] >> 4) | (s[6] << 60),
-        (s[6] >> 21) | (s[7] << 43),
-        (s[7] >> 38) | (s[8] << 26),
-        (s[8] >> 55) | (s[9] << 9),
-    ];
-    let r_hi = [
-        s[1],
-        (s[2] >> 17) | (s[3] << 47),
-        (s[3] >> 34) | (s[4] << 30),
-        (s[4] >> 51) | (s[5] << 13),
-        (s[6] >> 4) | (s[7] << 60),
-        (s[7] >> 21) | (s[8] << 43),
-        (s[8] >> 38) | (s[9] << 26),
-        (s[9] >> 55) | (s[10] << 9),
-    ];
-
-    // 3-step 8x8 byte transpose on r_lo[0..8] into 4 x __m128i (each holding 2 byte columns!)
-    let a0 = _mm_set_epi64x(r_lo[4] as i64, r_lo[0] as i64);
-    let a1 = _mm_set_epi64x(r_lo[5] as i64, r_lo[1] as i64);
-    let a2 = _mm_set_epi64x(r_lo[6] as i64, r_lo[2] as i64);
-    let a3 = _mm_set_epi64x(r_lo[7] as i64, r_lo[3] as i64);
-
-    let b0 = _mm_unpacklo_epi8(a0, a1);
-    let b1 = _mm_unpackhi_epi8(a0, a1);
-    let b2 = _mm_unpacklo_epi8(a2, a3);
-    let b3 = _mm_unpackhi_epi8(a2, a3);
-
-    let c0 = _mm_unpacklo_epi16(b0, b2);
-    let c1 = _mm_unpackhi_epi16(b0, b2);
-    let c2 = _mm_unpacklo_epi16(b1, b3);
-    let c3 = _mm_unpackhi_epi16(b1, b3);
-
-    let mut t0 = _mm_unpacklo_epi32(c0, c2);
-    let mut t1 = _mm_unpackhi_epi32(c0, c2);
-    let mut t2 = _mm_unpacklo_epi32(c1, c3);
-    let mut t3 = _mm_unpackhi_epi32(c1, c3);
-
-    let h_raw = _mm_set_epi16(
-        r_hi[7] as i16,
-        r_hi[6] as i16,
-        r_hi[5] as i16,
-        r_hi[4] as i16,
-        r_hi[3] as i16,
-        r_hi[2] as i16,
-        r_hi[1] as i16,
-        r_hi[0] as i16,
-    );
-    let shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
-    let mut t4 = _mm_shuffle_epi8(h_raw, shuf);
-
-    let mut bytes = [0u8; S648_N81];
-    macro_rules! extract_16 {
-        ($reg:ident, $base:expr) => {
-            for bit in (0..8).rev() {
-                let m = _mm_movemask_epi8($reg) as u16;
-                bytes[$base + bit] = (m & 0xFF) as u8;
-                bytes[$base + 8 + bit] = (m >> 8) as u8;
-                $reg = _mm_add_epi8($reg, $reg);
-            }
+        let (e0, e1, e2, e3) = (elems[0].w, elems[1].w, elems[2].w, elems[3].w);
+        let s = unsafe {
+            [
+                il16(e0[0], e1[0], e2[0], e3[0]),
+                il16(e0[0] >> 16, e1[0] >> 16, e2[0] >> 16, e3[0] >> 16),
+                il16(e0[0] >> 32, e1[0] >> 32, e2[0] >> 32, e3[0] >> 32),
+                il16(e0[0] >> 48, e1[0] >> 48, e2[0] >> 48, e3[0] >> 48),
+                il16(e0[1], e1[1], e2[1], e3[1]),
+                il16(e0[1] >> 16, e1[1] >> 16, e2[1] >> 16, e3[1] >> 16),
+                il16(e0[1] >> 32, e1[1] >> 32, e2[1] >> 32, e3[1] >> 32),
+                il16(e0[1] >> 48, e1[1] >> 48, e2[1] >> 48, e3[1] >> 48),
+                il16(e0[2], e1[2], e2[2], e3[2]),
+                il16(e0[2] >> 16, e1[2] >> 16, e2[2] >> 16, e3[2] >> 16),
+                il16(e0[2] >> 32, e1[2] >> 32, e2[2] >> 32, e3[2] >> 32),
+                0u64,
+            ]
         };
-    }
-    extract_16!(t0, 0);
-    extract_16!(t1, 16);
-    extract_16!(t2, 32);
-    extract_16!(t3, 48);
-    extract_16!(t4, 64);
 
-    bytes[80] = (((r_hi[0] >> 16) & 1)
-        | (((r_hi[1] >> 16) & 1) << 1)
-        | (((r_hi[2] >> 16) & 1) << 2)
-        | (((r_hi[3] >> 16) & 1) << 3)
-        | (((r_hi[4] >> 16) & 1) << 4)
-        | (((r_hi[5] >> 16) & 1) << 5)
-        | (((r_hi[6] >> 16) & 1) << 6)
-        | (((r_hi[7] >> 16) & 1) << 7)) as u8;
-    bytes
+        // Extract 8 rows of 81 bits: r_lo[k] = bits [0..64), r_hi[k] = bits [64..81)
+        let r_lo = [
+            s[0],
+            (s[1] >> 17) | (s[2] << 47),
+            (s[2] >> 34) | (s[3] << 30),
+            (s[3] >> 51) | (s[4] << 13),
+            (s[5] >> 4) | (s[6] << 60),
+            (s[6] >> 21) | (s[7] << 43),
+            (s[7] >> 38) | (s[8] << 26),
+            (s[8] >> 55) | (s[9] << 9),
+        ];
+        let r_hi = [
+            s[1],
+            (s[2] >> 17) | (s[3] << 47),
+            (s[3] >> 34) | (s[4] << 30),
+            (s[4] >> 51) | (s[5] << 13),
+            (s[6] >> 4) | (s[7] << 60),
+            (s[7] >> 21) | (s[8] << 43),
+            (s[8] >> 38) | (s[9] << 26),
+            (s[9] >> 55) | (s[10] << 9),
+        ];
+
+        // 3-step 8x8 byte transpose on r_lo[0..8] into 4 x __m128i (each holding 2 byte columns!)
+        let a0 = _mm_set_epi64x(r_lo[4] as i64, r_lo[0] as i64);
+        let a1 = _mm_set_epi64x(r_lo[5] as i64, r_lo[1] as i64);
+        let a2 = _mm_set_epi64x(r_lo[6] as i64, r_lo[2] as i64);
+        let a3 = _mm_set_epi64x(r_lo[7] as i64, r_lo[3] as i64);
+
+        let b0 = _mm_unpacklo_epi8(a0, a1);
+        let b1 = _mm_unpackhi_epi8(a0, a1);
+        let b2 = _mm_unpacklo_epi8(a2, a3);
+        let b3 = _mm_unpackhi_epi8(a2, a3);
+
+        let c0 = _mm_unpacklo_epi16(b0, b2);
+        let c1 = _mm_unpackhi_epi16(b0, b2);
+        let c2 = _mm_unpacklo_epi16(b1, b3);
+        let c3 = _mm_unpackhi_epi16(b1, b3);
+
+        let mut t0 = _mm_unpacklo_epi32(c0, c2);
+        let mut t1 = _mm_unpackhi_epi32(c0, c2);
+        let mut t2 = _mm_unpacklo_epi32(c1, c3);
+        let mut t3 = _mm_unpackhi_epi32(c1, c3);
+
+        let h_raw = _mm_set_epi16(
+            r_hi[7] as i16,
+            r_hi[6] as i16,
+            r_hi[5] as i16,
+            r_hi[4] as i16,
+            r_hi[3] as i16,
+            r_hi[2] as i16,
+            r_hi[1] as i16,
+            r_hi[0] as i16,
+        );
+        let shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        let mut t4 = _mm_shuffle_epi8(h_raw, shuf);
+
+        let mut bytes = [0u8; S648_N81];
+        macro_rules! extract_16 {
+            ($reg:ident, $base:expr) => {
+                for bit in (0..8).rev() {
+                    let m = _mm_movemask_epi8($reg) as u16;
+                    bytes[$base + bit] = (m & 0xFF) as u8;
+                    bytes[$base + 8 + bit] = (m >> 8) as u8;
+                    $reg = _mm_add_epi8($reg, $reg);
+                }
+            };
         }
+        extract_16!(t0, 0);
+        extract_16!(t1, 16);
+        extract_16!(t2, 32);
+        extract_16!(t3, 48);
+        extract_16!(t4, 64);
+
+        bytes[80] = (((r_hi[0] >> 16) & 1)
+            | (((r_hi[1] >> 16) & 1) << 1)
+            | (((r_hi[2] >> 16) & 1) << 2)
+            | (((r_hi[3] >> 16) & 1) << 3)
+            | (((r_hi[4] >> 16) & 1) << 4)
+            | (((r_hi[5] >> 16) & 1) << 5)
+            | (((r_hi[6] >> 16) & 1) << 6)
+            | (((r_hi[7] >> 16) & 1) << 7)) as u8;
+        bytes
+    }
 }
 
 /// Pack 4 elements `[a0, a1, a2, a3]` of $\F_{2^{162}}$ into 81 bytes for `forward_bin_bytes`:
@@ -636,4 +627,3 @@ pub fn mul_s648_schoolbook_i64(a: &[i64; S648_D], b: &[i64; S648_D]) -> [i64; S6
     }
     out
 }
-

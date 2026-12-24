@@ -10,14 +10,14 @@ mod open;
 mod verify;
 
 pub use commit::{
-    combine_half_states_inner, commit_half_inner, commit_inner, commit_one_hot_inner,
-    KestrelHalfState,
+    KestrelHalfState, combine_half_states_inner, commit_half_inner, commit_inner,
+    commit_one_hot_inner,
 };
 pub use fused::{
-    fused_effective_params, open_fused_one_hot_with_seed_ext_inner,
-    open_fused_one_hot_with_seed_inner, plan_fused_aux_slots, plan_fused_stage0,
-    verify_fused_with_seed_ext_inner, verify_fused_with_seed_inner, FusedAuxOpenItem,
-    FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan,
+    FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, fused_effective_params,
+    open_fused_one_hot_with_seed_ext_inner, open_fused_one_hot_with_seed_inner,
+    plan_fused_aux_slots, plan_fused_stage0, verify_fused_with_seed_ext_inner,
+    verify_fused_with_seed_inner,
 };
 pub(crate) use open::open_remaining_stages_and_tail;
 pub use open::{
@@ -36,17 +36,17 @@ pub use verify::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{SparseOneHotWitness, ONE_HOT_ABSENT};
+    use crate::bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
     use crate::gadget::*;
     use crate::params::*;
     use crate::tree_ajtai::*;
     use std::sync::Arc;
     use talon_math::field::q64::{
-        build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_mle_i64_q64_lsb,
-        q_add, q_canon, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D,
+        DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, build_eq_table_q64_lsb, challenge_q64_ext,
+        challenge_q64_ext_vec, eval_mle_i64_q64_lsb, q_add, q_canon,
     };
     use talon_math::projections::kane_nelson::{
-        dot_eta_y, Kn2Level, Kn32x32, KnProjection, KN_OUT,
+        KN_OUT, Kn2Level, Kn32x32, KnProjection, dot_eta_y,
     };
     use talon_math::transcript::{FastPrng, Transcript};
 
@@ -67,7 +67,10 @@ mod tests {
         // 1. Thread-count invariance (serial vs parallel commit)
         let u_ser = flat.commit_i64_serial(&w);
         let u_par = flat.commit_i64(&w);
-        assert_eq!(u_ser, u_par, "FlatStream serial vs parallel commit mismatch");
+        assert_eq!(
+            u_ser, u_par,
+            "FlatStream serial vs parallel commit mismatch"
+        );
 
         // 2. Adjoint identity `<alpha, A w> == <A^T alpha, w>`
         let lhs = u_par.dot_q64_ext(&alpha);
@@ -97,7 +100,11 @@ mod tests {
         for i in 0..w.len() {
             rhs_split.add_scaled_i64(bt_split[i], w[i]);
         }
-        assert_eq!(lhs_split, rhs_split.finalize(), "FlatStream split adjoint failed");
+        assert_eq!(
+            lhs_split,
+            rhs_split.finalize(),
+            "FlatStream split adjoint failed"
+        );
         let mut direct_split = Q64ExtAcc::ZERO;
         for i in 0..bt_split.len() {
             direct_split.add_mul(bt_split[i], eq[i]);
@@ -181,7 +188,12 @@ mod tests {
 
                 // Tamper final-round omitted u_0/Z_0 pre-challenge z_hash and Z_1
                 let mut bad3 = dec.clone();
-                bad3.tail_rounds.last_mut().unwrap().z_hash.as_mut().unwrap()[0] ^= 1;
+                bad3.tail_rounds
+                    .last_mut()
+                    .unwrap()
+                    .z_hash
+                    .as_mut()
+                    .unwrap()[0] ^= 1;
                 assert!(verify_inner(&params, &st.commitment, &r_q, claim, &bad3).is_err());
 
                 let mut bad4 = dec.clone();
@@ -394,7 +406,10 @@ mod tests {
         assert!(tiny_params.stages.is_empty());
         let dummy = Q64SisNode::zero(tiny_params.profile.kappa());
         let tiny_r = vec![Q64Ext::ZERO; tiny_params.mu];
-        assert!(verify_split_inner(&tiny_params, &dummy, &dummy, &tiny_r, Q64Ext::ZERO, &proof).is_err());
+        assert!(
+            verify_split_inner(&tiny_params, &dummy, &dummy, &tiny_r, Q64Ext::ZERO, &proof)
+                .is_err()
+        );
     }
 
     #[test]
@@ -448,9 +463,15 @@ mod tests {
             pf_dn.to_bytes(),
             "one-hot proof must match dense bit-exactly"
         );
-        assert!(verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &ext_seed).is_ok());
+        assert!(
+            verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &ext_seed)
+                .is_ok()
+        );
         let bad_seed = [0xA4u8; 32];
-        assert!(verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &bad_seed).is_err());
+        assert!(
+            verify_with_seed_inner(&params, &st_oh.commitment, &r_q, claim, &pf_oh, &bad_seed)
+                .is_err()
+        );
 
         // HIGH-6: K = 256 with hot index hk = 255 must NOT be treated as absent!
         let k256 = 256usize;
@@ -459,7 +480,11 @@ mod tests {
         let p256 = KestrelParams::setup(&seed, m256, KestrelProfile::Profile128, 1, None);
         let mut row256 = vec![ONE_HOT_ABSENT; t256];
         for t in 0..t256 {
-            row256[t] = if t % 3 == 0 { 255u16 } else { (t % k256) as u16 };
+            row256[t] = if t % 3 == 0 {
+                255u16
+            } else {
+                (t % k256) as u16
+            };
         }
         let oh256 = SparseOneHotWitness {
             num_cols: 1,
@@ -578,8 +603,8 @@ mod tests {
                     None,
                     tail_mode,
                 );
-                let plan = plan_fused_stage0(&main_params, &[&aux_params])
-                    .expect("must fit in padding");
+                let plan =
+                    plan_fused_stage0(&main_params, &[&aux_params]).expect("must fit in padding");
                 assert_eq!(plan.joint_out_polys, main_params.stages[0].layout.out_polys);
                 assert_eq!(plan.slots[0].is_two_tier, !aux_params.stages.is_empty());
 
@@ -653,27 +678,31 @@ mod tests {
                     r_query: &r_aux,
                     claim: claim_aux.add(Q64Ext::ONE),
                 }];
-                assert!(verify_fused_with_seed_inner(
-                    &main_params,
-                    &main_state.commitment,
-                    &r_main,
-                    claim_main,
-                    &bad_aux_items,
-                    &dec,
-                    &ext_seed,
-                )
-                .is_err());
+                assert!(
+                    verify_fused_with_seed_inner(
+                        &main_params,
+                        &main_state.commitment,
+                        &r_main,
+                        claim_main,
+                        &bad_aux_items,
+                        &dec,
+                        &ext_seed,
+                    )
+                    .is_err()
+                );
 
-                assert!(verify_fused_with_seed_inner(
-                    &main_params,
-                    &main_state.commitment,
-                    &r_main,
-                    claim_main.add(Q64Ext::ONE),
-                    &verify_items,
-                    &dec,
-                    &ext_seed,
-                )
-                .is_err());
+                assert!(
+                    verify_fused_with_seed_inner(
+                        &main_params,
+                        &main_state.commitment,
+                        &r_main,
+                        claim_main.add(Q64Ext::ONE),
+                        &verify_items,
+                        &dec,
+                        &ext_seed,
+                    )
+                    .is_err()
+                );
             }
         }
     }
@@ -690,9 +719,9 @@ mod tests {
         use crate::tail::ultra::precommit_ultra_tail;
         use talon_math::field::ext_field::mod_inv_const;
         use talon_math::field::q64::{
-            prove_deg2_q64_small, q_mul, q_neg, q_sub, Challenge128, Q64_P, R128_LOG_D,
+            Challenge128, Q64_P, R128_LOG_D, prove_deg2_q64_small, q_mul, q_neg, q_sub,
         };
-        use talon_math::projections::bin1::{Bin1Proj256, BIN1_MAX_NONCE, BIN1_OUT};
+        use talon_math::projections::bin1::{BIN1_MAX_NONCE, BIN1_OUT, Bin1Proj256};
         use talon_math::projections::kane_nelson::absorb_kn_y;
 
         let seed = [0xC5u8; 32];
@@ -819,7 +848,11 @@ mod tests {
             let mut tail_nodes = None;
             let (u_next, u_next_hash, y_next, kn_opt) = if tail_mode == TailMode::Tucked {
                 let ul_p = params.ultra_tail.as_ref().unwrap();
-                ul_pre = Some(precommit_ultra_tail(ul_p, &w_next[..ul_p.n_scalars], &mut tr));
+                ul_pre = Some(precommit_ultra_tail(
+                    ul_p,
+                    &w_next[..ul_p.n_scalars],
+                    &mut tr,
+                ));
                 (Q64SisNode::zero(0), None, Vec::new(), None)
             } else {
                 let k0 = params.tail.arities[0];
@@ -923,8 +956,14 @@ mod tests {
                 tr,
             );
             assert!(
-                verify_inner(&params, &state.commitment, &r_query, fake_claim, &forged_proof)
-                    .is_err(),
+                verify_inner(
+                    &params,
+                    &state.commitment,
+                    &r_query,
+                    fake_claim,
+                    &forged_proof
+                )
+                .is_err(),
                 "CRIT-1: post-challenge Z_{{0,0}}=lambda*c1, Z_{{0,1}}=-lambda*c0 forgery MUST be rejected ({tail_mode:?})"
             );
         }
@@ -1180,10 +1219,22 @@ mod tests {
         let aux_claim = eval_mle_i64_q64_lsb(&aux_w, &aux_r);
 
         for &tm in &[TailMode::Fanned, TailMode::Tucked] {
-            let main_p =
-                KestrelParams::setup_with_tail_mode(&seed, main_m, KestrelProfile::Profile160, 1, None, tm);
-            let aux_p =
-                KestrelParams::setup_with_tail_mode(&seed, aux_m, KestrelProfile::Profile160, 2, None, tm);
+            let main_p = KestrelParams::setup_with_tail_mode(
+                &seed,
+                main_m,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                tm,
+            );
+            let aux_p = KestrelParams::setup_with_tail_mode(
+                &seed,
+                aux_m,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                tm,
+            );
             let plan = plan_fused_stage0(&main_p, &[&aux_p]).expect("plan fused");
             assert!(
                 plan.joint_out_polys > main_p.stages[0].layout.out_polys,

@@ -31,7 +31,11 @@ pub const fn q32_canon(x: u64) -> u32 {
 #[inline(always)]
 pub const fn q32_add(a: u32, b: u32) -> u32 {
     let s = (a as u64) + (b as u64);
-    if s >= Q32_P64 { (s - Q32_P64) as u32 } else { s as u32 }
+    if s >= Q32_P64 {
+        (s - Q32_P64) as u32
+    } else {
+        s as u32
+    }
 }
 
 #[inline(always)]
@@ -244,7 +248,9 @@ impl Q32Ext4 {
 
     #[inline(always)]
     pub const fn from_i64(x: i64) -> Self {
-        Self { c: [q32_from_i64(x), 0, 0, 0] }
+        Self {
+            c: [q32_from_i64(x), 0, 0, 0],
+        }
     }
 
     #[inline(always)]
@@ -321,19 +327,13 @@ impl Q32Ext4 {
         let b2 = rhs.c[2] as u64;
         let b3 = rhs.c[3] as u64;
 
-        let d0 = (a0 * b0) as u128
-            + 3u128 * ((a1 * b3) as u128 + (a2 * b2) as u128 + (a3 * b1) as u128);
-        let d1 = (a0 * b1) as u128
-            + (a1 * b0) as u128
-            + 3u128 * ((a2 * b3) as u128 + (a3 * b2) as u128);
-        let d2 = (a0 * b2) as u128
-            + (a1 * b1) as u128
-            + (a2 * b0) as u128
-            + 3u128 * ((a3 * b3) as u128);
-        let d3 = (a0 * b3) as u128
-            + (a1 * b2) as u128
-            + (a2 * b1) as u128
-            + (a3 * b0) as u128;
+        let d0 =
+            (a0 * b0) as u128 + 3u128 * ((a1 * b3) as u128 + (a2 * b2) as u128 + (a3 * b1) as u128);
+        let d1 =
+            (a0 * b1) as u128 + (a1 * b0) as u128 + 3u128 * ((a2 * b3) as u128 + (a3 * b2) as u128);
+        let d2 =
+            (a0 * b2) as u128 + (a1 * b1) as u128 + (a2 * b0) as u128 + 3u128 * ((a3 * b3) as u128);
+        let d3 = (a0 * b3) as u128 + (a1 * b2) as u128 + (a2 * b1) as u128 + (a3 * b0) as u128;
 
         Self {
             c: [
@@ -464,4 +464,3 @@ pub fn eval_eq_q32_lsb(r: &[Q32Ext4], s: &[Q32Ext4]) -> Q32Ext4 {
     }
     acc
 }
-

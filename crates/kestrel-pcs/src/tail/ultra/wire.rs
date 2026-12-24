@@ -1,13 +1,13 @@
 //! Wire structs, byte breakdown, and canonical serialization for `TailMode::Tucked`.
 
 use super::params::*;
-use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN};
+use super::{ULTRA_LIFT_HI_LEN, ULTRA_LIFTS};
 
 use talon_math::error::WireError;
 use talon_math::projections::bin1::BIN1_OUT;
-use talon_math::ring::r64_q32::{SumcheckProofDeg2K0, Q32_P};
+use talon_math::ring::r64_q32::{Q32_P, SumcheckProofDeg2K0};
 use talon_math::ring::r64_q36::R64_D;
-use talon_math::wire::{golomb_rice_i64_bytes, ByteReader, ByteWriter};
+use talon_math::wire::{ByteReader, ByteWriter, golomb_rice_i64_bytes};
 
 use crate::error::VerifyError;
 use crate::tail::Q32SisNode;
@@ -95,10 +95,8 @@ impl UltraTailProof {
             } else {
                 st.u_next.wire_bytes()
             };
-            b.stage_kn_bytes += 2
-                + golomb_rice_i64_bytes(&st.y_next)
-                + 2
-                + golomb_rice_i64_bytes(&st.y_w);
+            b.stage_kn_bytes +=
+                2 + golomb_rice_i64_bytes(&st.y_next) + 2 + golomb_rice_i64_bytes(&st.y_w);
             b.stage_lifts_bytes += ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4;
             b.stage_sc_bytes += st.bridge_sc.wire_bytes();
         }
@@ -166,7 +164,10 @@ impl UltraTailProof {
         w.write_golomb_rice_i64_fixed(&self.leaf);
     }
 
-    pub fn read_from(r: &mut ByteReader<'_>, params: &UltraTailParams) -> Result<Self, VerifyError> {
+    pub fn read_from(
+        r: &mut ByteReader<'_>,
+        params: &UltraTailParams,
+    ) -> Result<Self, VerifyError> {
         let init_kappa = params.stages[0].k2;
         let u_init = Q32SisNode::read_from(r, init_kappa)?;
         let nb0 = r.read_bytes(2)?;

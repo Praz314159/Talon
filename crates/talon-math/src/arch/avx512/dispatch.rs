@@ -10,7 +10,7 @@ use crate::field::f2_162::F2_162;
 use crate::field::q64::{Q64Ext, R128_D};
 use crate::ring::ifma_ntt::IfmaNttPlan128;
 use crate::ring::r64_q32::Q32Ext8;
-use crate::ring::s648::{Challenge162Signed, I16x8, S648PrimeNtt, S648RnsNtt, S648_D, S648_N81};
+use crate::ring::s648::{Challenge162Signed, I16x8, S648_D, S648_N81, S648PrimeNtt, S648RnsNtt};
 
 #[cfg(target_arch = "x86_64")]
 use super::{has_avx512_ifma, has_avx512_q64, x86};
@@ -87,7 +87,14 @@ impl Avx512Q64Token {
     }
 
     #[inline]
-    pub fn q64_flat_gen_poly(self, k0: u64, k1: u64, row_k: usize, j: usize, out: &mut [u64; R128_D]) {
+    pub fn q64_flat_gen_poly(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        j: usize,
+        out: &mut [u64; R128_D],
+    ) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             x86::q64_flat_gen_poly_avx512(k0, k1, row_k, j, out);

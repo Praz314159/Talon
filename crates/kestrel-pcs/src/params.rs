@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use talon_math::field::q64::{DualNegacyclicNtt128, Q64Ext, Q64_P, SumcheckProofDeg2Q64, R128_D};
+use talon_math::field::q64::{DualNegacyclicNtt128, Q64_P, Q64Ext, R128_D, SumcheckProofDeg2Q64};
 use talon_math::projections::bin1::{BIN1_2L_EXTRACTION_FACTOR, BIN1_EXTRACTION_FACTOR};
 use talon_math::projections::kane_nelson::{
-    KnProjection, KN_2LEVEL_THRESHOLD, KN_SOUNDNESS_FACTOR,
+    KN_2LEVEL_THRESHOLD, KN_SOUNDNESS_FACTOR, KnProjection,
 };
 use talon_math::transcript::Shake256;
 use talon_math::wire::golomb_rice_i64_bytes;
@@ -125,9 +125,9 @@ pub struct KestrelStageLayout {
     pub kappa: usize,
     /// Column-commitment rank $\kappa_{A,i} \ge \kappa$ of $\bm A_i$ / $\bm T_i$ (auto-sized for strict Core-SVP).
     pub kappa_a_mat: usize,
-    pub kappa_a: usize,      // min(kappa_a_mat, 4) = 4
-    pub kappa_b: usize,      // kappa_a_mat.saturating_sub(4)
-    pub kappa_b_pad: usize,  // 0 if kappa_b == 0 else kappa_b.next_power_of_two()
+    pub kappa_a: usize,     // min(kappa_a_mat, 4) = 4
+    pub kappa_b: usize,     // kappa_a_mat.saturating_sub(4)
+    pub kappa_b_pad: usize, // 0 if kappa_b == 0 else kappa_b.next_power_of_two()
     /// Rank $\kappa_z \ge 3$ of pre-challenge commitment matrix $\bm B_{z,i}$ binding $\widehat{\bm Z}_i$.
     pub kappa_z: usize,
     pub w_block: PolyBlock,
@@ -171,7 +171,10 @@ impl KestrelStageLayout {
         beta_w_override: Option<u128>,
     ) -> Self {
         assert!(in_polys.is_power_of_two() && in_polys >= 4);
-        assert!((1..=KR_ELL_G).contains(&ell_w), "ell_w must lie in 1..=KR_ELL_G");
+        assert!(
+            (1..=KR_ELL_G).contains(&ell_w),
+            "ell_w must lie in 1..=KR_ELL_G"
+        );
         assert!(kappa_a_mat >= kappa && kappa_a_mat >= 4);
         let kappa_a = kappa_a_mat.min(4);
         let kappa_b = kappa_a_mat.saturating_sub(4);
@@ -500,7 +503,6 @@ impl KestrelParams {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn setup_inner(
         seed: &[u8; 32],
         m_len: usize,
@@ -551,11 +553,13 @@ impl KestrelParams {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
             let bw_ov = if st_idx == 0 { stage0_beta_w } else { None };
             let kappa_a_mat = if ell_w > 1 {
-                let bw = bw_ov.unwrap_or_else(|| KestrelStageLayout::default_beta_w(cur_polys, ell_w));
+                let bw =
+                    bw_ov.unwrap_or_else(|| KestrelStageLayout::default_beta_w(cur_polys, ell_w));
                 let ext_a = 8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (bw as f64);
                 min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq)
             } else {
-                let probe = KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
+                let probe =
+                    KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
                 // `Fanned` and `Tucked` both use 2-level `Bin1Proj2Level` (`S_proj = 15`) on
                 // non-final outer stages (and `<= 10` on single-stage `UltraTail` or `5` on
                 // single-stage 1-level `KN` when `m_len <= 2^22`), so sizing `kappa_a_mat` with
@@ -746,13 +750,13 @@ impl KestrelParams {
             // the final outer stage never receives fused Stage-0 auxiliary slots, so entries beyond
             // `active_polys * 128` are identically zero — hand off the exact unpadded active slice
             // directly to `UltraTail` (eliminating 25-45% zero-padding waste).
-            let handoff_scalars =
-                if stages.len() >= 2 || (allow_unpadded_single_stage_handoff && !stages.is_empty())
-                {
-                    stages.last().unwrap().layout.active_polys * R128_D
-                } else {
-                    cur_polys * R128_D
-                };
+            let handoff_scalars = if stages.len() >= 2
+                || (allow_unpadded_single_stage_handoff && !stages.is_empty())
+            {
+                stages.last().unwrap().layout.active_polys * R128_D
+            } else {
+                cur_polys * R128_D
+            };
             Some(UltraTailParams::setup(
                 seed,
                 handoff_scalars,
@@ -906,8 +910,7 @@ impl KestrelParams {
     /// (`S_proj = 15`, 256 rows) rather than Kane–Nelson.
     #[inline]
     pub(crate) fn stage_uses_bin1_2l(&self, idx: usize) -> bool {
-        idx + 1 < self.stages.len()
-            && matches!(self.tail_mode, TailMode::Fanned | TailMode::Tucked)
+        idx + 1 < self.stages.len() && matches!(self.tail_mode, TailMode::Fanned | TailMode::Tucked)
     }
 
     #[inline]

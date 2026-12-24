@@ -102,13 +102,7 @@ impl StructuredKaneNelson {
             let c_in = if t == 0 { 1 } else { c_mid };
             let c_out = if t == n_stages - 1 { n_out } else { c_mid };
             let s = if t == n_stages - 1 { s_final } else { s_step };
-            KaneNelsonMatrix::from_seed(
-                &seed,
-                0x4A4E_0000 + t as u64,
-                c_in * stage_j[t],
-                c_out,
-                s,
-            )
+            KaneNelsonMatrix::from_seed(&seed, 0x4A4E_0000 + t as u64, c_in * stage_j[t], c_out, s)
         });
 
         Self {
@@ -150,9 +144,7 @@ impl StructuredKaneNelson {
         let c0 = self.stages[0].n_out;
         let mut cur = vec![0i64; m0 * c0];
 
-        let nt = crate::config::num_threads()
-            .min(m0)
-            .max(1);
+        let nt = crate::config::num_threads().min(m0).max(1);
         let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
@@ -162,7 +154,10 @@ impl StructuredKaneNelson {
                 s.spawn(move || {
                     for lb in 0..b_cnt {
                         let b = b_start + lb;
-                        mat0.apply_i64(&v[b * j0..(b + 1) * j0], &mut dst_chunk[lb * c0..(lb + 1) * c0]);
+                        mat0.apply_i64(
+                            &v[b * j0..(b + 1) * j0],
+                            &mut dst_chunk[lb * c0..(lb + 1) * c0],
+                        );
                     }
                 });
             }
@@ -180,9 +175,7 @@ impl StructuredKaneNelson {
             let mut next = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = crate::config::num_threads()
-                    .min(next_m)
-                    .max(1);
+                let nt_t = crate::config::num_threads().min(next_m).max(1);
                 let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
@@ -213,12 +206,19 @@ impl StructuredKaneNelson {
             cur_m = next_m;
         }
         debug_assert_eq!(cur.len(), self.n_out);
-        SknProjection { output: cur, tables }
+        SknProjection {
+            output: cur,
+            tables,
+        }
     }
 
     /// **Fused NEON Pair Forward Projection** `(Pi(v0), Pi(v1))` — reads all stage indices/signs ONCE
     /// and updates BOTH projections in parallel via 128-bit `int64x2_t` registers!
-    pub fn project_pair_with_intermediates(&self, v0: &[i64], v1: &[i64]) -> (SknProjection, SknProjection) {
+    pub fn project_pair_with_intermediates(
+        &self,
+        v0: &[i64],
+        v1: &[i64],
+    ) -> (SknProjection, SknProjection) {
         assert_eq!(v0.len(), self.total_len);
         assert_eq!(v1.len(), self.total_len);
         let n_stages = self.stages.len();
@@ -231,9 +231,7 @@ impl StructuredKaneNelson {
         let mut cur0 = vec![0i64; m0 * c0];
         let mut cur1 = vec![0i64; m0 * c0];
 
-        let nt = crate::config::num_threads()
-            .min(m0)
-            .max(1);
+        let nt = crate::config::num_threads().min(m0).max(1);
         let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, (d0_ch, d1_ch)) in cur0
@@ -271,9 +269,7 @@ impl StructuredKaneNelson {
             let mut next1 = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = crate::config::num_threads()
-                    .min(next_m)
-                    .max(1);
+                let nt_t = crate::config::num_threads().min(next_m).max(1);
                 let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, (d0_ch, d1_ch)) in next0
@@ -319,8 +315,14 @@ impl StructuredKaneNelson {
             cur_m = next_m;
         }
         (
-            SknProjection { output: cur0, tables: tables0 },
-            SknProjection { output: cur1, tables: tables1 },
+            SknProjection {
+                output: cur0,
+                tables: tables0,
+            },
+            SknProjection {
+                output: cur1,
+                tables: tables1,
+            },
         )
     }
 
@@ -344,9 +346,7 @@ impl StructuredKaneNelson {
         let c0 = self.stages[0].n_out;
         let mut cur = vec![0i64; m0 * c0];
 
-        let nt = crate::config::num_threads()
-            .min(m0)
-            .max(1);
+        let nt = crate::config::num_threads().min(m0).max(1);
         let chunk = m0.div_ceil(nt);
         crate::config::par_scope(|s| {
             for (tid, dst_chunk) in cur.chunks_mut(chunk * c0).enumerate() {
@@ -377,9 +377,7 @@ impl StructuredKaneNelson {
             let mut next = vec![0i64; next_m * c_out];
 
             if next_m >= 4 {
-                let nt_t = crate::config::num_threads()
-                    .min(next_m)
-                    .max(1);
+                let nt_t = crate::config::num_threads().min(next_m).max(1);
                 let ch = next_m.div_ceil(nt_t);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in next.chunks_mut(ch * c_out).enumerate() {
@@ -409,7 +407,10 @@ impl StructuredKaneNelson {
             cur = next;
             cur_m = next_m;
         }
-        SknProjection { output: cur, tables }
+        SknProjection {
+            output: cur,
+            tables,
+        }
     }
 
     /// **Fast parallel prover adjoint** `w = Pi_nrm^T * lambda` (`O(s_0 * N)` = only 4 adds per input!).
@@ -427,9 +428,7 @@ impl StructuredKaneNelson {
             let mut prev = vec![ExtElem::ZERO; m_t * in_len];
 
             if m_t >= 64 {
-                let nt = crate::config::num_threads()
-                    .min(m_t)
-                    .max(1);
+                let nt = crate::config::num_threads().min(m_t).max(1);
                 let ch = m_t.div_ceil(nt);
                 crate::config::par_scope(|s| {
                     for (tid, dst_chunk) in prev.chunks_mut(ch * in_len).enumerate() {
@@ -461,12 +460,7 @@ impl StructuredKaneNelson {
                     for r in 0..c_out {
                         y_neg[r] = y[r].neg(fp);
                     }
-                    mat.apply_transpose_ext(
-                        y,
-                        &y_neg,
-                        fp,
-                        &mut prev[b * in_len..(b + 1) * in_len],
-                    );
+                    mat.apply_transpose_ext(y, &y_neg, fp, &mut prev[b * in_len..(b + 1) * in_len]);
                 }
             }
             cur = prev;
@@ -498,9 +492,7 @@ impl StructuredKaneNelson {
                 let m_t = curs[k].len() / c_out;
                 let mut prev = vec![ExtElem::ZERO; m_t * in_len];
                 if m_t >= 64 {
-                    let nt = crate::config::num_threads()
-                        .min(m_t)
-                        .max(1);
+                    let nt = crate::config::num_threads().min(m_t).max(1);
                     let ch = m_t.div_ceil(nt);
                     let cur_ref = &curs[k];
                     crate::config::par_scope(|s| {
@@ -554,9 +546,7 @@ impl StructuredKaneNelson {
         let mut out1 = vec![ExtElem::ZERO; m0 * in_len];
         let mut out2 = vec![ExtElem::ZERO; m0 * in_len];
 
-        let nt = crate::config::num_threads()
-            .min(m0)
-            .max(1);
+        let nt = crate::config::num_threads().min(m0).max(1);
         let ch = m0.div_ceil(nt);
         let [ref c0, ref c1, ref c2] = curs;
         crate::config::par_scope(|sc| {
@@ -686,4 +676,3 @@ impl StructuredKaneNelson {
             .is_some_and(|sum_sq| sum_sq <= threshold_sq)
     }
 }
-

@@ -1,12 +1,12 @@
 //! Streaming-PK aggregation and verification (`i64` and compact `i16` with `Common` / `PerRecord` targets).
 
 use kestrel_pcs::{commit, open_with_seed, verify_with_seed};
-use talon_math::config::{num_threads, par_map_range, par_scope, ProverConfig};
+use talon_math::config::{ProverConfig, num_threads, par_map_range, par_scope};
 use talon_math::field::q64::{
-    build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec, eval_eq_q64_lsb, Q64Ext,
-    Q64ExtAcc,
+    Q64Ext, Q64ExtAcc, build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec,
+    eval_eq_q64_lsb,
 };
-use talon_math::projections::bin1::{Bin1Proj2Level, BIN1_OUT};
+use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj2Level};
 use talon_math::projections::kane_nelson::absorb_kn_y;
 use talon_math::transcript::Transcript;
 
@@ -18,8 +18,8 @@ use crate::statement::{
     compute_unified_final_rhs, fast_streaming_i16_dot_masked,
 };
 use crate::{
-    check_bin1_2l_norm, check_unified_sc_canonical, FalconSignature, Peregrine, PeregrineProfile,
-    StreamingProof, StreamingTargets, FALCON_BETA_SQ, FALCON_N, FALCON_Q,
+    FALCON_BETA_SQ, FALCON_N, FALCON_Q, FalconSignature, Peregrine, PeregrineProfile,
+    StreamingProof, StreamingTargets, check_bin1_2l_norm, check_unified_sc_canonical,
 };
 
 fn validate_centered_i16_row(row: &[i16; FALCON_N]) -> Result<(), VerifyError> {
@@ -278,16 +278,11 @@ impl Peregrine {
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
-                seed1,
-                seed2,
-                proof.bin1_nonce,
-                m_w,
-                m_w,
-            )
-            .ok_or(VerifyError::VerificationFailed(
-                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+            let proj =
+                Bin1Proj2Level::try_from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w)
+                    .ok_or(VerifyError::VerificationFailed(
+                    "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+                ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
             check_bin1_2l_norm(&proof.y0, self.beta_0)?;
@@ -367,19 +362,14 @@ impl Peregrine {
                 .add(gamma_ring.mul(ring_rhs.finalize()))
                 .add(gamma_bin1.mul(bin1_rhs.finalize()));
 
-            let (ch_msb, final_claim) = verify_deg3_rounds_q64(
-                &proof.sc_unified.rounds,
-                init_claim,
-                &mut tr,
-                b"p5_sc",
-            );
+            let (ch_msb, final_claim) =
+                verify_deg3_rounds_q64(&proof.sc_unified.rounds, init_claim, &mut tr, b"p5_sc");
             let mut r_lsb = ch_msb;
             r_lsb.reverse();
             let r_coef = &r_lsb[..9];
             let r_sig = &r_lsb[9..];
 
-            let eq_r_coef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
             let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
             let eq_r_sig = build_eq_table_q64_lsb(r_sig);
 
@@ -447,14 +437,7 @@ impl Peregrine {
             );
 
             let expected_final = compute_unified_final_rhs(
-                en_at_r,
-                es_at_r,
-                ec_at_r,
-                v_htilde,
-                gamma_ring,
-                gamma_bin1,
-                bin1_inner,
-                sc,
+                en_at_r, es_at_r, ec_at_r, v_htilde, gamma_ring, gamma_bin1, bin1_inner, sc,
             );
             if expected_final != final_claim {
                 return Err(VerifyError::VerificationFailed(
@@ -483,9 +466,7 @@ impl Peregrine {
                 &bridge_seed,
                 cfg,
             )
-            .map_err(|_| {
-                VerifyError::VerificationFailed("peregrine: Kestrel PCS verify failed")
-            })
+            .map_err(|_| VerifyError::VerificationFailed("peregrine: Kestrel PCS verify failed"))
         })
     }
 
@@ -706,16 +687,11 @@ impl Peregrine {
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
             let seed2 = tr.challenge_seed(b"p5_bin1");
-            let proj = Bin1Proj2Level::try_from_seed_and_nonce(
-                seed1,
-                seed2,
-                proof.bin1_nonce,
-                m_w,
-                m_w,
-            )
-            .ok_or(VerifyError::VerificationFailed(
-                "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
-            ))?;
+            let proj =
+                Bin1Proj2Level::try_from_seed_and_nonce(seed1, seed2, proof.bin1_nonce, m_w, m_w)
+                    .ok_or(VerifyError::VerificationFailed(
+                    "peregrine: Bin1^(2) nonce exceeds BIN1_MAX_NONCE",
+                ))?;
             tr.absorb_bytes(b"p5_b1_nonce", &proof.bin1_nonce.to_le_bytes());
             absorb_kn_y(b"p5_b1_y0", &proof.y0, &mut tr);
             check_bin1_2l_norm(&proof.y0, self.beta_0)?;
@@ -782,19 +758,14 @@ impl Peregrine {
                 .add(gamma_ring.mul(ring_rhs_val))
                 .add(gamma_bin1.mul(bin1_rhs.finalize()));
 
-            let (ch_msb, final_claim) = verify_deg3_rounds_q64(
-                &proof.sc_unified.rounds,
-                init_claim,
-                &mut tr,
-                b"p5_sc",
-            );
+            let (ch_msb, final_claim) =
+                verify_deg3_rounds_q64(&proof.sc_unified.rounds, init_claim, &mut tr, b"p5_sc");
             let mut r_lsb = ch_msb;
             r_lsb.reverse();
             let r_coef = &r_lsb[..9];
             let r_sig = &r_lsb[9..];
 
-            let eq_r_coef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
             let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
             let eq_r_sig = build_eq_table_q64_lsb(r_sig);
 
@@ -811,14 +782,7 @@ impl Peregrine {
             );
 
             let expected_final = compute_unified_final_rhs(
-                en_at_r,
-                es_at_r,
-                ec_at_r,
-                v_htilde,
-                gamma_ring,
-                gamma_bin1,
-                bin1_inner,
-                sc,
+                en_at_r, es_at_r, ec_at_r, v_htilde, gamma_ring, gamma_bin1, bin1_inner, sc,
             );
             if expected_final != final_claim {
                 return Err(VerifyError::VerificationFailed(
@@ -847,10 +811,7 @@ impl Peregrine {
                 &bridge_seed,
                 cfg,
             )
-            .map_err(|_| {
-                VerifyError::VerificationFailed("peregrine: Kestrel PCS verify failed")
-            })
+            .map_err(|_| VerifyError::VerificationFailed("peregrine: Kestrel PCS verify failed"))
         })
     }
-
 }

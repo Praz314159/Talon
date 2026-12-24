@@ -5,15 +5,14 @@ use super::tree::*;
 use super::{CT_ELL_TH, CT_ELL_W, CT_LOG_ELL_TH, CT_LOG_ELL_W};
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_map_range};
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
+use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
 use talon_math::projections::kane_nelson::Kn32x32;
 use talon_math::ring::r64_q36::{
-    build_eq_table_q36_lsb, eval_eq_q36_lsb,
-    gadget_decompose_q36_b9, mul_poly_q36_ext4_by_coeff, negacyclic_adjoint_poly_q36, q36_mul, Challenge64, Q36Ext4, Q36Ext4Acc, R64_D, R64_LOG_D,
+    Challenge64, Q36Ext4, Q36Ext4Acc, R64_D, R64_LOG_D, build_eq_table_q36_lsb, eval_eq_q36_lsb,
+    gadget_decompose_q36_b9, mul_poly_q36_ext4_by_coeff, negacyclic_adjoint_poly_q36, q36_mul,
 };
 
 use crate::gadget::gadget_decompose_q64_b8;
-
 
 // =============================================================================
 // 4. Stage Helpers (Commit, Fold, Decompose, Bridge Linear Vector & Verifier MLE)
@@ -21,7 +20,10 @@ use crate::gadget::gadget_decompose_q64_b8;
 
 /// Commit all `r_active` rows of `w` under `st.a_tree`, decompose `t_0..t_{r_active-1}` into
 /// base-$2^9$ digits (`t_hat` packed by `(row_chunk, k1_chunk)`), and commit `t_hat` under `st.b_tree`.
-pub(crate) fn commit_compact_stage_t(st: &CompactStageParams, w: &[i64]) -> (Q36SisNode, Vec<[i64; R64_D]>) {
+pub(crate) fn commit_compact_stage_t(
+    st: &CompactStageParams,
+    w: &[i64],
+) -> (Q36SisNode, Vec<[i64; R64_D]>) {
     let row_scalars = st.n_i * R64_D;
     let t_nodes: Vec<Q36SisNode> = if st.r_active >= 4 && num_threads() > 1 {
         par_map_range(st.r_active, |row| {
@@ -236,7 +238,6 @@ pub(crate) fn block_prefix_eq(blk: CompactPolyBlock, r_poly: &[Q36Ext4]) -> Q36E
     acc
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_compact_bridge_linear_vec(
     st: &CompactStageParams,
     cs: &[Challenge64],
@@ -324,7 +325,11 @@ pub(crate) fn build_compact_bridge_linear_vec(
                 let adj_prod = if row == 0 {
                     alpha_a_polys[k_row]
                 } else {
-                    mul_poly_q36_ext4_by_coeff(&st.a_tree.ntt, &c_adj_polys[row], &alpha_a_polys[k_row])
+                    mul_poly_q36_ext4_by_coeff(
+                        &st.a_tree.ntt,
+                        &c_adj_polys[row],
+                        &alpha_a_polys[k_row],
+                    )
                 };
                 let mut pw = 1u64;
                 for d in 0..CT_ELL_TH {
@@ -393,7 +398,6 @@ pub(crate) fn build_compact_bridge_linear_vec(
     l_vec
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_compact_bridge_linear_at(
     st: &CompactStageParams,
     cs: &[Challenge64],
@@ -552,9 +556,8 @@ pub(crate) fn eval_compact_bridge_linear_at(
         let (r_start, r_len) = st.row_chunks[rc_idx];
         let log_r_c = r_len.trailing_zeros() as usize;
         let pref = block_prefix_eq(blk, r_next_poly);
-        let eq_rc = build_eq_table_q36_lsb(
-            &r_next_poly[CT_LOG_ELL_TH + 2..CT_LOG_ELL_TH + 2 + log_r_c],
-        );
+        let eq_rc =
+            build_eq_table_q36_lsb(&r_next_poly[CT_LOG_ELL_TH + 2..CT_LOG_ELL_TH + 2 + log_r_c]);
 
         let mut blk_sum = Q36Ext4::ZERO;
         for r_rel in 0..r_len {
@@ -742,5 +745,3 @@ pub(crate) fn verify_limb_recombination_q64(limb_dots: &[i64; 16], claim_q64: Q6
     };
     recombine(&limb_dots[..8]) == claim_q64.c0 && recombine(&limb_dots[8..16]) == claim_q64.c1
 }
-
-

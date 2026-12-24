@@ -1,28 +1,20 @@
 //! Per-stage $\K_0$ ring-CRT sumcheck prover & verifier helpers for `TailMode::Tucked`.
 
 use super::params::*;
-use super::{ULTRA_LIFTS, ULTRA_LIFT_HI_LEN, ULTRA_MAX_ELL_T};
+use super::{ULTRA_LIFT_HI_LEN, ULTRA_LIFTS, ULTRA_MAX_ELL_T};
 
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join3, par_map_range, par_scope};
-use talon_math::field::q64::{build_eq_table_q64_lsb, Q64Ext, Q64_P};
-use talon_math::projections::bin1::{
-    Bin1Proj256, BIN1_OUT,
-};
+use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
+use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj256};
 use talon_math::ring::r64_q32::{
-    build_eq_table_q32_ext8_lsb, challenge64_to_q32_poly, challenge_q32_ext8_vec, gadget_decompose_i64_2, gadget_decompose_q32_base, q32_from_i128, q32_from_i64, q32_mul, PartialNtt64Q32,
-    Q32Ext8, Q32_P,
+    PartialNtt64Q32, Q32_P, Q32Ext8, build_eq_table_q32_ext8_lsb, challenge_q32_ext8_vec,
+    challenge64_to_q32_poly, gadget_decompose_i64_2, gadget_decompose_q32_base, q32_from_i64,
+    q32_from_i128, q32_mul,
 };
-use talon_math::ring::r64_q36::{
-    Challenge64, R64_D, R64_SLOTS, R64_SLOT_DEG,
-};
+use talon_math::ring::r64_q36::{Challenge64, R64_D, R64_SLOT_DEG, R64_SLOTS};
 use talon_math::transcript::Transcript;
 
-use crate::tail::{
-    decompose_q64_limbs,
-    Q32SisNode, MAX_TOTAL_LIMBS,
-};
-
-
+use crate::tail::{MAX_TOTAL_LIMBS, Q32SisNode, decompose_q64_limbs};
 
 // =============================================================================
 // 4. Core Stage, Lift & Limb-Bridge Helpers (8-Slot Ring-CRT over K_0)
@@ -60,7 +52,11 @@ pub(crate) fn challenge_k0_polys(
         .collect()
 }
 
-pub(crate) fn absorb_lifts_hi(label: &[u8], lifts: &[[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS], tr: &mut Transcript) {
+pub(crate) fn absorb_lifts_hi(
+    label: &[u8],
+    lifts: &[[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
+    tr: &mut Transcript,
+) {
     let mut buf = Vec::with_capacity(ULTRA_LIFTS * ULTRA_LIFT_HI_LEN * 4);
     for p in lifts {
         for &c in p {
@@ -80,9 +76,14 @@ pub(crate) fn absorb_r64_polys(label: &[u8], polys: &[[u32; R64_D]], tr: &mut Tr
     tr.absorb_bytes(label, &buf);
 }
 
+pub(crate) type WGridAnd4BaseLifts = (
+    Vec<Q32Ext8>,
+    [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
+    Vec<[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]>,
+);
+
 /// Compute `w_grid`, `lifts_hi`, AND cached `v_slots` (`active_polys × 4 × 8` $\K_0$ slots) in ONE
 /// parallel pass over `(w, v4)`, halving `r64_to_k0_slots` and `r64_base_to_k0_lift_slots` NTT work!
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_w_grid_and_4base_lifts(
     ntt: &PartialNtt64Q32,
     v4: &[[u32; ULTRA_LIFTS]],
@@ -91,11 +92,7 @@ pub(crate) fn compute_w_grid_and_4base_lifts(
     n_cols: usize,
     n_stride: usize,
     r_stride: usize,
-) -> (
-    Vec<Q32Ext8>,
-    [[u32; ULTRA_LIFT_HI_LEN]; ULTRA_LIFTS],
-    Vec<[[Q32Ext8; R64_SLOTS]; ULTRA_LIFTS]>,
-) {
+) -> WGridAnd4BaseLifts {
     let mut v_slots = vec![[[Q32Ext8::ZERO; R64_SLOTS]; ULTRA_LIFTS]; active_polys];
     let mut w_polys = vec![[Q32Ext8::ZERO; R64_SLOTS]; active_polys];
     let sum_k0 = if active_polys >= 64 && num_threads() > 1 {
@@ -290,7 +287,6 @@ pub(crate) fn build_eq_active_k0(
 /// - Halves the `i128` MAC count (`16.8M` instead of `33.6M`) and eliminates `par_join` thread-pool contention.
 /// - Uses an exact 2-limb byte LUT (`16` table lookups instead of `128` multiplies) for `limb_bits == 4`.
 /// - Zero `q32_from_i64` inside the inner loop (exact signed `i128` accumulation reduced once per `(t, b)`!).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     r_q64: &[Q64Ext],
     rho4: &[Vec<u32>; ULTRA_LIFTS],
@@ -399,11 +395,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     };
 
     #[inline(always)]
-    fn eval_b4_lut(
-        val_q64: u64,
-        luts: &[[[i64; 4]; 512]],
-        carry_out: &[usize; 512],
-    ) -> [i64; 4] {
+    fn eval_b4_lut(val_q64: u64, luts: &[[[i64; 4]; 512]], carry_out: &[usize; 512]) -> [i64; 4] {
         let rem: i64 = if val_q64 <= Q64_P / 2 {
             val_q64 as i64
         } else {
@@ -454,9 +446,23 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                 let start_sc = p * R64_D;
                 let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                 if use_nibble {
-                    Bin1Proj256::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                    Bin1Proj256::eval_block_dots_nibble_l1(
+                        k0,
+                        k1,
+                        start_sc,
+                        len_sc,
+                        &nib_luts,
+                        &mut dot_buf,
+                    );
                 } else {
-                    Bin1Proj256::eval_block_dots_l1_pub(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                    Bin1Proj256::eval_block_dots_l1_pub(
+                        k0,
+                        k1,
+                        start_sc,
+                        len_sc,
+                        &byte_luts,
+                        &mut dot_buf,
+                    );
                 }
                 for bp in 0..batch_p {
                     let q64_h = eq64_hi[p + bp];
@@ -520,9 +526,23 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
             let start_sc = p * R64_D;
             let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
             if use_nibble {
-                Bin1Proj256::eval_block_dots_nibble_l1(k0, k1, start_sc, len_sc, &nib_luts, &mut dot_buf);
+                Bin1Proj256::eval_block_dots_nibble_l1(
+                    k0,
+                    k1,
+                    start_sc,
+                    len_sc,
+                    &nib_luts,
+                    &mut dot_buf,
+                );
             } else {
-                Bin1Proj256::eval_block_dots_l1_pub(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                Bin1Proj256::eval_block_dots_l1_pub(
+                    k0,
+                    k1,
+                    start_sc,
+                    len_sc,
+                    &byte_luts,
+                    &mut dot_buf,
+                );
             }
             for bp in 0..batch_p {
                 let q64_h = eq64_hi[p + bp];
@@ -600,7 +620,11 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
         let parts = par_map_range(nt, |tid| {
             let lo = tid * blk;
             let hi = (lo + blk).min(n_polys);
-            if lo < hi { eval_range(lo, hi) } else { Q32Ext8::ZERO }
+            if lo < hi {
+                eval_range(lo, hi)
+            } else {
+                Q32Ext8::ZERO
+            }
         });
         let mut tot = Q32Ext8::ZERO;
         for p in parts {
@@ -612,7 +636,10 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     }
 }
 
-pub(crate) fn commit_ultra_stage_t(st: &UltraStageParams, w: &[i64]) -> (Q32SisNode, Vec<[i64; R64_D]>) {
+pub(crate) fn commit_ultra_stage_t(
+    st: &UltraStageParams,
+    w: &[i64],
+) -> (Q32SisNode, Vec<[i64; R64_D]>) {
     let row_scalars = st.n_i * R64_D;
     let t_nodes: Vec<Q32SisNode> = if st.r_i >= 4 && num_threads() > 1 {
         par_map_range(st.r_i, |row| {
@@ -758,7 +785,6 @@ pub(crate) fn dot_u32_i64_mod_q32(eta: &[u32], y: &[i64]) -> u32 {
     acc.rem_euclid(Q32_P as i128) as u32
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ultra_bridge_linear_grid(
     ntt: &PartialNtt64Q32,
     st: &UltraStageParams,
@@ -855,7 +881,6 @@ pub(crate) fn build_ultra_bridge_linear_grid(
     l_grid
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_ultra_bridge_linear_at(
     ntt: &PartialNtt64Q32,
     st: &UltraStageParams,
@@ -953,4 +978,3 @@ pub(crate) fn eval_ultra_bridge_linear_at(
 
     term_b.add(term_rest).add(term_bin1)
 }
-

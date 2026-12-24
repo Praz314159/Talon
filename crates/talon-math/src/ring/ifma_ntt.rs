@@ -14,7 +14,7 @@
 //! - **1-prime fold** ($p_0 \approx 2^{50}$): exact signed integer reconstruction up to $\pm 2^{49}$,
 //!   covering exact Stage-0 challenge folding $\sum_{j=0}^{m-1} c_j W_{j,\rho}$ for 32-bit witnesses.
 
-use crate::field::q64::{q_add, q_mul, q_reduce128, q_sub, Q64_P, R128_D};
+use crate::field::q64::{Q64_P, R128_D, q_add, q_mul, q_reduce128, q_sub};
 
 /// Three largest 50-bit primes congruent to $1 \pmod{256}$.
 pub const IFMA_P0: u64 = (1u64 << 50) - 1791; // 1_125_899_906_840_833
@@ -82,7 +82,7 @@ fn shoup_const_52(w: u64, p: u64) -> u64 {
 #[inline(always)]
 pub fn shoup_mul_50(x: u64, w: u64, w_shoup: u64, p: u64) -> u64 {
     let q = (((x as u128) * (w_shoup as u128)) >> 52) as u64;
-    
+
     (x.wrapping_mul(w)).wrapping_sub(q.wrapping_mul(p)) & ((1u64 << 52) - 1)
 }
 
@@ -93,8 +93,9 @@ pub fn reduce_ifma_acc(lo: u64, hi: u64, p: u64, c: u64) -> u64 {
     // Exact: lo + (hi << 52) == (lo & MASK50) + (lo >> 50)*c + hi*(4*c)  (mod p)
     // Using u128 with Crandall fold avoids any division completely!
     const MASK50: u64 = (1u64 << 50) - 1;
-    let t: u128 =
-        (lo & MASK50) as u128 + ((lo >> 50) as u128) * (c as u128) + (hi as u128) * ((4 * c) as u128);
+    let t: u128 = (lo & MASK50) as u128
+        + ((lo >> 50) as u128) * (c as u128)
+        + (hi as u128) * ((4 * c) as u128);
     // t < 2^50 + 2^14*2^15 + 2^62*2^17 < 2^80 -> 2 Crandall folds reduce to < 2*p!
     let t1: u64 = (t as u64 & MASK50) + ((t >> 50) as u64) * c;
     let t2: u64 = (t1 & MASK50) + (t1 >> 50) * c;
@@ -169,7 +170,11 @@ pub fn crt_ifma2_to_q(r0: u64, r1: u64) -> u64 {
     } else {
         r1 + IFMA_P1 - r0_m1
     };
-    let k1 = reduce_u128_crandall50((diff as u128) * (INV_P0_MOD_P1 as u128), IFMA_P1, IFMA_CS[1]);
+    let k1 = reduce_u128_crandall50(
+        (diff as u128) * (INV_P0_MOD_P1 as u128),
+        IFMA_P1,
+        IFMA_CS[1],
+    );
     let x: u128 = (r0 as u128) + (k1 as u128) * (IFMA_P0 as u128);
     if x <= HALF_P0P1 {
         q_reduce128(x)
@@ -190,7 +195,11 @@ pub fn crt_ifma3_to_q(r0: u64, r1: u64, r2: u64) -> u64 {
     } else {
         r1 + IFMA_P1 - r0_m1
     };
-    let k1 = reduce_u128_crandall50((diff1 as u128) * (INV_P0_MOD_P1 as u128), IFMA_P1, IFMA_CS[1]);
+    let k1 = reduce_u128_crandall50(
+        (diff1 as u128) * (INV_P0_MOD_P1 as u128),
+        IFMA_P1,
+        IFMA_CS[1],
+    );
     let x01: u128 = (r0 as u128) + (k1 as u128) * (IFMA_P0 as u128);
 
     let x01_m2 = reduce_u128_crandall50(x01, IFMA_P2, IFMA_CS[2]);
@@ -487,9 +496,9 @@ impl Default for IfmaCrtNtt128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::goldilocks::{gl_add_nc, gl_mul_nc, GOLDILOCKS_P};
+    use crate::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_mul_nc};
     use crate::field::q64::{
-        crt_p1_p2_to_q, p2_add_nc, p2_from_i64, p2_mul_nc, q_from_i64, DualNegacyclicNtt128,
+        DualNegacyclicNtt128, crt_p1_p2_to_q, p2_add_nc, p2_from_i64, p2_mul_nc, q_from_i64,
     };
     use crate::transcript::FastPrng;
 

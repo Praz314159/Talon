@@ -274,4 +274,3 @@ pub fn verify_deg2_q36(
     proof.final_a.absorb_into(label, tr);
     Ok((rs, proof.final_a, proof.final_b))
 }
-
