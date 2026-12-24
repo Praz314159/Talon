@@ -25,7 +25,7 @@ use crate::tree_ajtai::Q64SisNode;
 #[cfg(target_arch = "x86_64")]
 use crate::tree_ajtai::shared_ifma_ntt;
 #[cfg(target_arch = "x86_64")]
-use talon_math::ring::ifma_ntt::{ifma_p_to_centered_i64, reduce_ifma_acc};
+use talon_math::ring::ifma_ntt::ifma_p_to_centered_i64;
 
 /// Sentinel value in [`SparseOneHotWitness::hot_indices`] denoting an all-zero `(c, t)` row.
 pub const ONE_HOT_ABSENT: u16 = u16::MAX;
@@ -811,26 +811,8 @@ pub(crate) fn compute_stage_zs_view(
                 && eff_r >= 4
                 && col.len() == eff_r * R128_D
             {
-                const BLK: usize = 128;
-                let mut buf = vec![0i64; BLK.min(eff_r) * R128_D];
                 let mut out = [Q64Ext::ZERO; R128_D];
-                let mut part = [Q64Ext::ZERO; R128_D];
-                let mut r0 = 0usize;
-                while r0 < eff_r {
-                    let cnt = BLK.min(eff_r - r0);
-                    let src = &col[r0 * R128_D..(r0 + cnt) * R128_D];
-                    let dst = &mut buf[..cnt * R128_D];
-                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                        *d = s as i64;
-                    }
-                    let ok =
-                        ifma.ifma_stage_zs_col_32b(dst, &eq_poly[r0..r0 + cnt], cnt, &mut part);
-                    debug_assert!(ok);
-                    for k in 0..R128_D {
-                        out[k] = out[k].add(part[k]);
-                    }
-                    r0 += cnt;
-                }
+                ifma.ifma_stage_zs_col_i16(col, &eq_poly[..eff_r], eff_r, &mut out);
                 return out;
             }
             let mut acc = [Q64ExtAcc::ZERO; R128_D];
@@ -860,26 +842,8 @@ pub(crate) fn compute_stage_zs_view(
             if let Some(ifma) = Avx512IfmaToken::try_new()
                 && r_i >= 4
             {
-                const BLK: usize = 128;
-                let mut buf = vec![0i64; BLK.min(r_i) * R128_D];
                 let mut out = [Q64Ext::ZERO; R128_D];
-                let mut part = [Q64Ext::ZERO; R128_D];
-                let mut r0 = 0usize;
-                while r0 < r_i {
-                    let cnt = BLK.min(r_i - r0);
-                    let src = &col[r0 * R128_D..(r0 + cnt) * R128_D];
-                    let dst = &mut buf[..cnt * R128_D];
-                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                        *d = s as i64;
-                    }
-                    let ok =
-                        ifma.ifma_stage_zs_col_32b(dst, &eq_poly[r0..r0 + cnt], cnt, &mut part);
-                    debug_assert!(ok);
-                    for k in 0..R128_D {
-                        out[k] = out[k].add(part[k]);
-                    }
-                    r0 += cnt;
-                }
+                ifma.ifma_stage_zs_col_i8(col, &eq_poly, r_i, &mut out);
                 return out;
             }
             let mut acc = [Q64ExtAcc::ZERO; R128_D];
@@ -903,44 +867,9 @@ pub(crate) fn compute_stage_zs_view(
                 if let Some(ifma) = Avx512IfmaToken::try_new()
                     && r_i >= 4
                 {
-                    const BLK: usize = 128;
-                    let len = BLK.min(r_i) * R128_D;
-                    let mut b0 = vec![0i64; len];
-                    let mut b1 = vec![0i64; len];
                     let mut out0 = [Q64Ext::ZERO; R128_D];
                     let mut out1 = [Q64Ext::ZERO; R128_D];
-                    let mut p0 = [Q64Ext::ZERO; R128_D];
-                    let mut p1 = [Q64Ext::ZERO; R128_D];
-                    let mut r0 = 0usize;
-                    while r0 < r_i {
-                        let cnt = BLK.min(r_i - r0);
-                        let sc = cnt * R128_D;
-                        let src = &col[r0 * R128_D..r0 * R128_D + sc];
-                        for i in 0..sc {
-                            let rem = src[i] as i64;
-                            let d0 = (rem as u16) as i16 as i64;
-                            b0[i] = d0;
-                            b1[i] = (rem - d0) >> 16;
-                        }
-                        let ok0 = ifma.ifma_stage_zs_col_32b(
-                            &b0[..sc],
-                            &eq_poly[r0..r0 + cnt],
-                            cnt,
-                            &mut p0,
-                        );
-                        let ok1 = ifma.ifma_stage_zs_col_32b(
-                            &b1[..sc],
-                            &eq_poly[r0..r0 + cnt],
-                            cnt,
-                            &mut p1,
-                        );
-                        debug_assert!(ok0 && ok1);
-                        for k in 0..R128_D {
-                            out0[k] = out0[k].add(p0[k]);
-                            out1[k] = out1[k].add(p1[k]);
-                        }
-                        r0 += cnt;
-                    }
+                    ifma.ifma_stage_zs_col_i32_b16(col, &eq_poly, r_i, &mut out0, &mut out1);
                     return (out0, out1);
                 }
                 let mut acc0 = [Q64ExtAcc::ZERO; R128_D];
@@ -1174,7 +1103,8 @@ pub(crate) fn fold_w_view_to_rows(
 
     let mut w_folded = vec![0i64; r_i * R128_D];
 
-    // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `eff_m <= 2048`)
+    // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (L1D-hot `16`-row bands, single-pass ZMM
+    // `I32B16`/`I16`/`I8` unpack, vectorized Crandall-50 reduction; exact for `|w| < 2^32`, `eff_m <= 2048`)
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma_tok) = Avx512IfmaToken::try_new().filter(|_| (4..=2048).contains(&eff_m)) {
         let ifma = shared_ifma_ntt();
@@ -1192,58 +1122,156 @@ pub(crate) fn fold_w_view_to_rows(
                 cp
             })
             .collect();
-
-        par_for_chunks_mut(&mut w_folded, band_rows * R128_D, |bi, dst_band| {
-            let rho_start = bi * band_rows;
+        let ifma_band = 16usize.min(r_i);
+        par_for_chunks_mut(&mut w_folded, ifma_band * R128_D, |bi, dst_band| {
+            let rho_start = bi * ifma_band;
             let b_len = dst_band.len() / R128_D;
-            let mut acc_lo = vec![[0u64; R128_D]; b_len];
-            let mut acc_hi = vec![[0u64; R128_D]; b_len];
-            let mut acc_mod = vec![[0u64; R128_D]; b_len];
-            let mut x = [0u64; R128_D];
+            let mut acc_lo = [[0u64; R128_D]; 16];
+            let mut acc_hi = [[0u64; R128_D]; 16];
+            let mut acc_mod = [[0u64; R128_D]; 16];
+            let mut x0 = [0u64; R128_D];
+            let mut x1 = [0u64; R128_D];
             let mut w_scratch = [0i64; R128_D];
             let mut ov = false;
 
-            let mut j_start = 0usize;
-            while j_start < eff_m && !ov {
-                let j_end = (j_start + 512).min(eff_m);
-                for lr in 0..b_len {
-                    acc_lo[lr] = [0u64; R128_D];
-                    acc_hi[lr] = [0u64; R128_D];
-                }
-                for &j in &col_order_ref[j_start..j_end] {
-                    let ch = &c_hat[j];
+            if let FlatWitness::I32B16(ws) = w {
+                let half_m = eff_m >> 1;
+                let mut j_start = 0usize;
+                while j_start < half_m {
+                    // Each `j` step accumulates 2 products -> cap at 256 pairs (512 products)!
+                    let j_end = (j_start + 256).min(half_m);
                     for lr in 0..b_len {
-                        let rho_off = (rho_start + lr) * R128_D;
-                        let Some(src) =
-                            poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
-                        else {
-                            continue;
-                        };
-                        let or_mag = ifma_tok.ifma_i64_small_to_p_128(src, &mut x, p0);
-                        if or_mag == 0 {
-                            continue;
+                        acc_lo[lr] = [0u64; R128_D];
+                        acc_hi[lr] = [0u64; R128_D];
+                    }
+                    for j in j_start..j_end {
+                        let ch0 = &c_hat[j];
+                        let ch1 = &c_hat[half_m + j];
+                        let col_base = j * col_scalars;
+                        for lr in 0..b_len {
+                            let rho_off = (rho_start + lr) * R128_D;
+                            let src = &ws[col_base + rho_off..col_base + rho_off + R128_D];
+                            let (o0, o1) =
+                                ifma_tok.ifma_i32_b16_to_p_128(src, &mut x0, &mut x1, p0);
+                            if o0 != 0 {
+                                ifma_tok.ifma_ntt128_fwd(&mut x0, plan0);
+                                ifma_tok.ifma_deferred_mac_128(
+                                    &mut acc_lo[lr],
+                                    &mut acc_hi[lr],
+                                    ch0,
+                                    &x0,
+                                );
+                            }
+                            if o1 != 0 {
+                                ifma_tok.ifma_ntt128_fwd(&mut x1, plan0);
+                                ifma_tok.ifma_deferred_mac_128(
+                                    &mut acc_lo[lr],
+                                    &mut acc_hi[lr],
+                                    ch1,
+                                    &x1,
+                                );
+                            }
                         }
-                        if or_mag >= (1u64 << 32) {
-                            ov = true;
+                    }
+                    for lr in 0..b_len {
+                        ifma_tok.ifma_reduce_acc_add_128(
+                            &acc_lo[lr],
+                            &acc_hi[lr],
+                            &mut acc_mod[lr],
+                            p0,
+                            c0,
+                        );
+                    }
+                    j_start = j_end;
+                }
+            } else {
+                let mut j_start = 0usize;
+                while j_start < eff_m && !ov {
+                    let j_end = (j_start + 512).min(eff_m);
+                    for lr in 0..b_len {
+                        acc_lo[lr] = [0u64; R128_D];
+                        acc_hi[lr] = [0u64; R128_D];
+                    }
+                    for j in j_start..j_end {
+                        let ch = &c_hat[j];
+                        for lr in 0..b_len {
+                            let rho_off = (rho_start + lr) * R128_D;
+                            let or_mag = match w {
+                                FlatWitness::I16(ws) => {
+                                    let lo = j * col_scalars + rho_off;
+                                    if lo >= ws.len() {
+                                        continue;
+                                    }
+                                    if lo + R128_D <= ws.len() {
+                                        ifma_tok.ifma_i16_to_p_128(
+                                            &ws[lo..lo + R128_D],
+                                            &mut x0,
+                                            p0,
+                                        )
+                                    } else {
+                                        let Some(src) = poly_slice_clamped(
+                                            &w,
+                                            j,
+                                            col_scalars,
+                                            m_i,
+                                            rho_off,
+                                            &mut w_scratch,
+                                        ) else {
+                                            continue;
+                                        };
+                                        ifma_tok.ifma_i64_small_to_p_128(src, &mut x0, p0)
+                                    }
+                                }
+                                FlatWitness::I8(ws) => {
+                                    let lo = j * col_scalars + rho_off;
+                                    ifma_tok.ifma_i8_to_p_128(&ws[lo..lo + R128_D], &mut x0, p0)
+                                }
+                                _ => {
+                                    let Some(src) = poly_slice_clamped(
+                                        &w,
+                                        j,
+                                        col_scalars,
+                                        m_i,
+                                        rho_off,
+                                        &mut w_scratch,
+                                    ) else {
+                                        continue;
+                                    };
+                                    ifma_tok.ifma_i64_small_to_p_128(src, &mut x0, p0)
+                                }
+                            };
+                            if or_mag == 0 {
+                                continue;
+                            }
+                            if or_mag >= (1u64 << 32) {
+                                ov = true;
+                                break;
+                            }
+                            ifma_tok.ifma_ntt128_fwd(&mut x0, plan0);
+                            ifma_tok.ifma_deferred_mac_128(
+                                &mut acc_lo[lr],
+                                &mut acc_hi[lr],
+                                ch,
+                                &x0,
+                            );
+                        }
+                        if ov {
                             break;
                         }
-                        ifma_tok.ifma_ntt128_fwd(&mut x, plan0);
-                        ifma_tok.ifma_deferred_mac_128(&mut acc_lo[lr], &mut acc_hi[lr], ch, &x);
                     }
-                    if ov {
-                        break;
-                    }
-                }
-                if !ov {
-                    for lr in 0..b_len {
-                        for k in 0..R128_D {
-                            let r = reduce_ifma_acc(acc_lo[lr][k], acc_hi[lr][k], p0, c0);
-                            let s = acc_mod[lr][k] + r;
-                            acc_mod[lr][k] = if s >= p0 { s - p0 } else { s };
+                    if !ov {
+                        for lr in 0..b_len {
+                            ifma_tok.ifma_reduce_acc_add_128(
+                                &acc_lo[lr],
+                                &acc_hi[lr],
+                                &mut acc_mod[lr],
+                                p0,
+                                c0,
+                            );
                         }
                     }
+                    j_start = j_end;
                 }
-                j_start = j_end;
             }
 
             if ov {

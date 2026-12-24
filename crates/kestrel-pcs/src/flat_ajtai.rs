@@ -3,86 +3,74 @@
 //!
 //! Used across every outer commitment matrix ($\bm A_i, \bm B_i, \bm B_{i,b}, \bm B_{z,i}$)
 //! and `Fanned` tail matrix so every commitment reduces strictly to unstructured flat Module-SIS with:
-//! - **0-byte parameter storage & 0 ms setup** (only a 16-byte SHAKE256-derived SplitMix64 key),
+//! - **0-byte parameter storage & 0 ms setup** (16-byte SHAKE256-derived FIPS-197 AES-128-CTR key),
 //! - **$O(1)$ (`~20 KiB`/thread) streaming commit RAM** for `commit_i64` / `commit_half_i64`,
-//! - **L2-hot `rho`-tiled batch commit** (`flat_commit_many_cols_i64`) amortizing matrix NTTs
-//!   across all $m_i$ columns with zero internal tree merges, and
-//! - **Zero-NTT verifier contraction** (`flat_eval_transpose_at_q64`) using fused 8-wide
-//!   AVX-512 SplitMix64 + lazy-carry accumulation.
+//! - **L2-hot `rho`-tiled batch commit** (`flat_commit_many_cols_view`) amortizing matrix NTTs
+//!   across all $m_i$ columns with register-tiled AVX-512IFMA MAC and zero internal tree merges, and
+//! - **Zero-NTT verifier contraction** (`flat_eval_transpose_at_q64`) using fused VAES-512 + IFMA.
 
+use talon_math::aes128::Aes128Key;
 use talon_math::arch::avx512::{Avx512IfmaToken, Avx512Q64Token};
-#[cfg(target_arch = "x86_64")]
-use talon_math::config::par_for_chunks_mut;
 use talon_math::config::{num_threads, par_map_range};
+#[cfg(target_arch = "x86_64")]
+use talon_math::config::{par_for_chunks_mut, par_scope};
 use talon_math::field::goldilocks::{gl_add_nc, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
-    DualNegacyclicNtt128, Q64_P, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb,
+    DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb,
     crt_p1_p2_to_q, negacyclic_adjoint_poly_q, p2_add_nc, p2_from_i64, p2_mul_nc, q_add, q_canon,
-    q_neg,
 };
 use talon_math::ring::ifma_ntt::IfmaCrtNtt128;
 #[cfg(target_arch = "x86_64")]
-use talon_math::ring::ifma_ntt::{
-    centered_q64_to_ifma_p, crt_ifma2_to_q, crt_ifma3_to_q, reduce_ifma_acc,
-};
+use talon_math::ring::ifma_ntt::centered_q64_to_ifma_p;
 use talon_math::transcript::Shake256;
 
 use crate::tree_ajtai::Q64SisNode;
 
-const SM64_GAMMA: u64 = 0x9e3779b97f4a7c15;
 const FLAT_TILE_POLYS: usize = 64;
+#[cfg(target_arch = "x86_64")]
+const FLAT_IFMA_SUBTILE_POLYS: usize = 128;
 #[cfg(target_arch = "x86_64")]
 const FLAT_DENSE_TILE_POLYS: usize = 256;
 #[cfg(target_arch = "x86_64")]
 const FLAT_MAX_KAPPA: usize = 12;
-#[cfg(target_arch = "x86_64")]
-const FLAT_K_BLK: usize = 7;
 
-/// Compact 16-byte deterministic key generating an unstructured flat uniform matrix
-/// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded SplitMix64 with exact
-/// `< Q64_P` rejection sampling.
+/// Compact deterministic key generating an unstructured flat uniform matrix
+/// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded FIPS-197 AES-128-CTR
+/// with exact `< Q64_P` rejection sampling (VAES-512 / AES-NI / ARMv8-AES / scalar bit-exact).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlatStreamKey {
-    pub k0: u64,
-    pub k1: u64,
+    pub aes: Aes128Key,
 }
 
 impl FlatStreamKey {
     pub fn from_seed(seed: &[u8; 32], domain: u64) -> Self {
         let mut s = Shake256::new();
-        s.absorb(b"KESTREL_FLAT_Q64_V1:");
+        s.absorb(b"KESTREL_FLAT_Q64_AES128_V1:");
         s.absorb(seed);
         s.absorb(&domain.to_le_bytes());
-        let k0 = s.squeeze_u64();
-        let k1 = s.squeeze_u64() | 1;
-        Self { k0, k1 }
+        let mut key_bytes = [0u8; 16];
+        s.squeeze(&mut key_bytes);
+        Self {
+            aes: Aes128Key::new(key_bytes),
+        }
     }
 
-    /// Generate canonical uniform polynomial `M[k, j] in R_q` (`< Q64_P`), bit-exact with
-    /// `talon_math::arch::avx512::x86::q64_flat_stream_comb_avx512`.
+    #[inline]
+    pub fn key_bytes(&self) -> &[u8; 16] {
+        self.aes.key_bytes()
+    }
+
+    #[inline]
+    pub fn rk(&self) -> &[[u8; 16]; 11] {
+        &self.aes.rk
+    }
+
+    /// Generate canonical uniform polynomial `M[k, j] in R_q` (`< Q64_P`), bit-exact across
+    /// VAES-512, AES-NI, ARMv8-AES, and portable FIPS-197 scalar Rust.
     #[inline]
     pub fn gen_poly(&self, k: usize, j: usize) -> [u64; R128_D] {
         let mut out = [0u64; R128_D];
-        if let Some(avx) = Avx512Q64Token::try_new() {
-            avx.q64_flat_gen_poly(self.k0, self.k1, k, j, &mut out);
-            return out;
-        }
-        let base_idx = ((k as u64) << 40) | ((j as u64) << 7);
-        let mut st = self.k0.wrapping_add(base_idx.wrapping_mul(SM64_GAMMA));
-        for c in &mut out {
-            let mut cur = st;
-            *c = loop {
-                let mut z = cur;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                let r = z ^ (z >> 31);
-                if r < Q64_P {
-                    break r;
-                }
-                cur = cur.wrapping_add(self.k1);
-            };
-            st = st.wrapping_add(SM64_GAMMA);
-        }
+        self.aes.gen_poly_q64(k, j, &mut out);
         out
     }
 
@@ -90,15 +78,7 @@ impl FlatStreamKey {
     #[inline]
     pub fn gen_poly_ext(&self, k: usize, j: usize) -> [u64; 2 * R128_D] {
         let mut ext = [0u64; 2 * R128_D];
-        if let Some(avx) = Avx512Q64Token::try_new() {
-            avx.q64_flat_gen_poly_ext(self.k0, self.k1, k, j, &mut ext);
-            return ext;
-        }
-        let raw = self.gen_poly(k, j);
-        for i in 0..R128_D {
-            ext[i] = q_neg(raw[i]);
-            ext[R128_D + i] = raw[i];
-        }
+        self.aes.gen_poly_ext_q64(k, j, &mut ext);
         ext
     }
 }
@@ -330,7 +310,7 @@ fn commit_single_range_i64(
 
         let mut off_j = 0usize;
         while off_j < n_range {
-            let cnt = FLAT_TILE_POLYS.min(n_range - off_j);
+            let cnt = FLAT_IFMA_SUBTILE_POLYS.min(n_range - off_j);
             for r in 0..n_primes {
                 for k in 0..kappa {
                     acc_lo[r][k] = [0u64; R128_D];
@@ -354,8 +334,7 @@ fn commit_single_range_i64(
                 let j_abs = j_lo + off_j + dj;
                 for k in 0..kappa {
                     ifma.q64_flat_gen_poly_ifma(
-                        key.k0,
-                        key.k1,
+                        key.rk(),
                         k,
                         j_abs,
                         &ifma_ntt.plans,
@@ -376,12 +355,13 @@ fn commit_single_range_i64(
                 for r in 0..n_primes {
                     let plan = &ifma_ntt.plans[r];
                     for k in 0..kappa {
-                        for i in 0..R128_D {
-                            let red =
-                                reduce_ifma_acc(acc_lo[r][k][i], acc_hi[r][k][i], plan.p, plan.c);
-                            let s = acc_mod[r][k][i] + red;
-                            acc_mod[r][k][i] = if s >= plan.p { s - plan.p } else { s };
-                        }
+                        ifma.ifma_reduce_acc_add_128(
+                            &acc_lo[r][k],
+                            &acc_hi[r][k],
+                            &mut acc_mod[r][k],
+                            plan.p,
+                            plan.c,
+                        );
                     }
                 }
             }
@@ -396,16 +376,16 @@ fn commit_single_range_i64(
         let mut out = Q64SisNode::zero(kappa);
         if n_primes == 2 {
             for k in 0..kappa {
-                for i in 0..R128_D {
-                    out.polys[k][i] = crt_ifma2_to_q(acc_mod[0][k][i], acc_mod[1][k][i]);
-                }
+                ifma.ifma_crt2_to_q_128(&acc_mod[0][k], &acc_mod[1][k], &mut out.polys[k]);
             }
         } else {
             for k in 0..kappa {
-                for i in 0..R128_D {
-                    out.polys[k][i] =
-                        crt_ifma3_to_q(acc_mod[0][k][i], acc_mod[1][k][i], acc_mod[2][k][i]);
-                }
+                ifma.ifma_crt3_to_q_128(
+                    &acc_mod[0][k],
+                    &acc_mod[1][k],
+                    &acc_mod[2][k],
+                    &mut out.polys[k],
+                );
             }
         }
         return out;
@@ -562,11 +542,10 @@ fn commit_single_range_i16(
         let mut acc_hi = [[[0u64; R128_D]; FLAT_MAX_KAPPA]; 3];
         let mut x_p = [[0u64; R128_D]; 3];
         let mut a_p = [[0u64; R128_D]; 3];
-        let mut w_tmp = [0i64; R128_D];
 
         let mut off_j = 0usize;
         while off_j < n_range {
-            let cnt = FLAT_TILE_POLYS.min(n_range - off_j);
+            let cnt = FLAT_IFMA_SUBTILE_POLYS.min(n_range - off_j);
             for r in 0..n_primes {
                 for k in 0..kappa {
                     acc_lo[r][k] = [0u64; R128_D];
@@ -576,26 +555,21 @@ fn commit_single_range_i16(
             let mut any = false;
             for dj in 0..cnt {
                 let sl = &w_range[(off_j + dj) * R128_D..(off_j + dj + 1) * R128_D];
-                let mut or_bits = 0i16;
-                for i in 0..R128_D {
-                    let v = sl[i];
-                    or_bits |= v;
-                    w_tmp[i] = v as i64;
-                }
-                if or_bits == 0 {
+                let or_mag = ifma.ifma_i16_to_p_128(sl, &mut x_p[0], ifma_ntt.plans[0].p);
+                if or_mag == 0 {
                     continue;
                 }
                 any = true;
-                for r in 0..n_primes {
+                ifma.ifma_ntt128_fwd(&mut x_p[0], &ifma_ntt.plans[0]);
+                for r in 1..n_primes {
                     let plan = &ifma_ntt.plans[r];
-                    ifma.ifma_i64_small_to_p_128(&w_tmp, &mut x_p[r], plan.p);
+                    let _ = ifma.ifma_i16_to_p_128(sl, &mut x_p[r], plan.p);
                     ifma.ifma_ntt128_fwd(&mut x_p[r], plan);
                 }
                 let j_abs = j_lo + off_j + dj;
                 for k in 0..kappa {
                     ifma.q64_flat_gen_poly_ifma(
-                        key.k0,
-                        key.k1,
+                        key.rk(),
                         k,
                         j_abs,
                         &ifma_ntt.plans,
@@ -616,12 +590,13 @@ fn commit_single_range_i16(
                 for r in 0..n_primes {
                     let plan = &ifma_ntt.plans[r];
                     for k in 0..kappa {
-                        for i in 0..R128_D {
-                            let red =
-                                reduce_ifma_acc(acc_lo[r][k][i], acc_hi[r][k][i], plan.p, plan.c);
-                            let s = acc_mod[r][k][i] + red;
-                            acc_mod[r][k][i] = if s >= plan.p { s - plan.p } else { s };
-                        }
+                        ifma.ifma_reduce_acc_add_128(
+                            &acc_lo[r][k],
+                            &acc_hi[r][k],
+                            &mut acc_mod[r][k],
+                            plan.p,
+                            plan.c,
+                        );
                     }
                 }
             }
@@ -636,16 +611,16 @@ fn commit_single_range_i16(
         let mut out = Q64SisNode::zero(kappa);
         if n_primes == 2 {
             for k in 0..kappa {
-                for i in 0..R128_D {
-                    out.polys[k][i] = crt_ifma2_to_q(acc_mod[0][k][i], acc_mod[1][k][i]);
-                }
+                ifma.ifma_crt2_to_q_128(&acc_mod[0][k], &acc_mod[1][k], &mut out.polys[k]);
             }
         } else {
             for k in 0..kappa {
-                for i in 0..R128_D {
-                    out.polys[k][i] =
-                        crt_ifma3_to_q(acc_mod[0][k][i], acc_mod[1][k][i], acc_mod[2][k][i]);
-                }
+                ifma.ifma_crt3_to_q_128(
+                    &acc_mod[0][k],
+                    &acc_mod[1][k],
+                    &acc_mod[2][k],
+                    &mut out.polys[k],
+                );
             }
         }
         return out;
@@ -855,137 +830,173 @@ pub(crate) fn flat_commit_many_cols_view(
         };
         let col_stride = n_primes * kappa;
         let mut acc_mod = vec![[0u64; R128_D]; n_act * col_stride];
+        // Pre-allocate `a_by_prime` ONCE outside the tile loop (eliminating per-tile alloc + serial repack!).
+        let mut a_p0 = vec![[0u64; R128_D]; FLAT_DENSE_TILE_POLYS.min(r_i) * kappa];
+        let mut a_p1 = vec![[0u64; R128_D]; FLAT_DENSE_TILE_POLYS.min(r_i) * kappa];
+        let mut a_p2 = if n_primes == 3 {
+            vec![[0u64; R128_D]; FLAT_DENSE_TILE_POLYS.min(r_i) * kappa]
+        } else {
+            Vec::new()
+        };
         let mut tile_lo = 0usize;
         while tile_lo < r_i {
             let cnt = FLAT_DENSE_TILE_POLYS.min(r_i - tile_lo);
-            // Generate and forward-NTT all `n_primes` of `a_tile` in ONE parallel pass (1x AVX-512 gen_poly!)
-            let a_tile_packed: Vec<[[u64; R128_D]; 3]> = par_map_range(cnt * kappa, |idx| {
-                let dj = idx / kappa;
-                let k = idx % kappa;
-                let mut polys = [[0u64; R128_D]; 3];
-                ifma.q64_flat_gen_poly_ifma(
-                    key.k0,
-                    key.k1,
-                    k,
-                    tile_lo + dj,
-                    &ifma_ntt.plans,
-                    n_primes,
-                    &mut polys,
+            let total_entries = cnt * kappa;
+            // Generate & forward-NTT all `n_primes` DIRECTLY into contiguous `a_p0/a_p1(/a_p2)` in ONE parallel pass!
+            let nt = num_threads().max(1);
+            let ch = total_entries.div_ceil(nt * 2).max(1);
+            if n_primes == 2 {
+                talon_math::config::par_for_2chunks_mut(
+                    &mut a_p0[..total_entries],
+                    &mut a_p1[..total_entries],
+                    ch,
+                    |ci, s0, s1| {
+                        let base = ci * ch;
+                        let mut polys = [[0u64; R128_D]; 3];
+                        for di in 0..s0.len() {
+                            let idx = base + di;
+                            let dj = idx / kappa;
+                            let k = idx % kappa;
+                            ifma.q64_flat_gen_poly_ifma(
+                                key.rk(),
+                                k,
+                                tile_lo + dj,
+                                &ifma_ntt.plans,
+                                2,
+                                &mut polys,
+                            );
+                            s0[di] = polys[0];
+                            s1[di] = polys[1];
+                        }
+                    },
                 );
-                polys
-            });
-            // Repack by prime into contiguous `[r][dj * kappa + k]` so each 64-poly sub-tile is L2-contiguous!
-            let mut a_by_prime: [Vec<[u64; R128_D]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            for r in 0..n_primes {
-                let mut plane = Vec::with_capacity(cnt * kappa);
-                for p in &a_tile_packed {
-                    plane.push(p[r]);
-                }
-                a_by_prime[r] = plane;
+            } else {
+                let mut i0 = a_p0[..total_entries].chunks_mut(ch);
+                let mut i1 = a_p1[..total_entries].chunks_mut(ch);
+                let mut i2 = a_p2[..total_entries].chunks_mut(ch);
+                par_scope(|s| {
+                    let mut ci = 0usize;
+                    while let (Some(s0), Some(s1), Some(s2)) = (i0.next(), i1.next(), i2.next()) {
+                        let base = ci * ch;
+                        ci += 1;
+                        s.spawn(move || {
+                            let mut polys = [[0u64; R128_D]; 3];
+                            for di in 0..s0.len() {
+                                let idx = base + di;
+                                let dj = idx / kappa;
+                                let k = idx % kappa;
+                                ifma.q64_flat_gen_poly_ifma(
+                                    key.rk(),
+                                    k,
+                                    tile_lo + dj,
+                                    &ifma_ntt.plans,
+                                    3,
+                                    &mut polys,
+                                );
+                                s0[di] = polys[0];
+                                s1[di] = polys[1];
+                                s2[di] = polys[2];
+                            }
+                        });
+                    }
+                });
             }
-            drop(a_tile_packed);
 
             let active_ref = &active_cols;
-            let a_ref = &a_by_prime;
-            // Process `nb <= 2` columns per task (`16+` parallel tasks even at `m_i = 32`, and exact
-            // `(low, high)` limb pairing for `FlatWitness::I32B16`) with L1D-hot `k`-blocking
-            // (`acc_lo + acc_hi <= 28 KiB`, fitting cleanly inside Zen 5's `48 KiB` L1D cache!).
+            let a_planes: [&[[u64; R128_D]]; 3] =
+                [&a_p0[..total_entries], &a_p1[..total_entries], &a_p2];
+            let half_cols = n_cols >> 1;
+            // Process `nb <= 2` columns per task with 128-poly L2-hot sub-tiles, fused ZMM witness
+            // unpacking (`I32B16`/`I16`/`I8`/`I64`), and register-tiled `ifma_accum_subtile`!
             par_for_chunks_mut(&mut acc_mod, 2 * col_stride, |chunk_idx, dst_chunk| {
                 let nb = dst_chunk.len() / col_stride;
                 let c_base = chunk_idx * 2;
-                let mut acc_lo = [[[0u64; R128_D]; FLAT_K_BLK]; 2];
-                let mut acc_hi = [[[0u64; R128_D]; FLAT_K_BLK]; 2];
-                let mut x = [0u64; R128_D];
+                let mut x_buf = vec![[[0u64; R128_D]; 2]; FLAT_IFMA_SUBTILE_POLYS.min(cnt)];
+                let mut x_nz = [[false; 2]; FLAT_IFMA_SUBTILE_POLYS];
                 let mut w_scratch = [0i64; R128_D];
-                let mut x_buf: Vec<[[u64; R128_D]; 2]> = if kappa > FLAT_K_BLK {
-                    vec![[[0u64; R128_D]; 2]; FLAT_TILE_POLYS]
-                } else {
-                    Vec::new()
-                };
-                let mut x_nz = [[false; 2]; FLAT_TILE_POLYS];
+
+                let paired_i32 = matches!(w, FlatWitness::I32B16(_))
+                    && nb == 2
+                    && active_ref[c_base] < half_cols
+                    && active_ref[c_base + 1] == active_ref[c_base] + half_cols;
 
                 let mut sub_lo = 0usize;
                 while sub_lo < cnt {
-                    let sub_cnt = FLAT_TILE_POLYS.min(cnt - sub_lo);
-                    // Loop primes INSIDE the 64-poly x 2-col sub-tile so `w` (`<= 128 KiB`) is read from DRAM ONCE!
+                    let sub_cnt = FLAT_IFMA_SUBTILE_POLYS.min(cnt - sub_lo);
                     for r in 0..n_primes {
                         let plan = &ifma_ntt.plans[r];
-                        let a_plane = &a_ref[r];
-                        if kappa <= FLAT_K_BLK {
-                            for b in 0..nb {
-                                for k in 0..kappa {
-                                    acc_lo[b][k] = [0u64; R128_D];
-                                    acc_hi[b][k] = [0u64; R128_D];
-                                }
-                            }
-                            let mut any_sub = false;
+                        let a_plane = &a_planes[r][sub_lo * kappa..];
+                        let mut any_sub = false;
+                        if paired_i32 {
+                            let FlatWitness::I32B16(ws) = w else {
+                                unreachable!()
+                            };
+                            let col_base = active_ref[c_base] * col_scalars;
                             for sdj in 0..sub_cnt {
-                                let dj = sub_lo + sdj;
-                                let a_j = &a_plane[dj * kappa..(dj + 1) * kappa];
-                                let rho_off = (tile_lo + dj) * R128_D;
-                                for b in 0..nb {
-                                    let col_j = active_ref[c_base + b];
-                                    let sl = w.poly_slice(
-                                        col_j,
-                                        col_scalars,
-                                        n_cols,
-                                        rho_off,
-                                        &mut w_scratch,
-                                    );
-                                    let or_mag = ifma.ifma_i64_small_to_p_128(sl, &mut x, plan.p);
-                                    if or_mag == 0 {
-                                        continue;
-                                    }
+                                let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                let src = &ws[col_base + rho_off..col_base + rho_off + R128_D];
+                                let [xb0, xb1] = &mut x_buf[sdj];
+                                let (o0, o1) = ifma.ifma_i32_b16_to_p_128(src, xb0, xb1, plan.p);
+                                if o0 != 0 {
                                     any_sub = true;
-                                    ifma.ifma_ntt128_fwd(&mut x, plan);
-                                    for k in 0..kappa {
-                                        ifma.ifma_deferred_mac_128(
-                                            &mut acc_lo[b][k],
-                                            &mut acc_hi[b][k],
-                                            &a_j[k],
-                                            &x,
-                                        );
-                                    }
+                                    x_nz[sdj][0] = true;
+                                    ifma.ifma_ntt128_fwd(xb0, plan);
+                                } else {
+                                    x_nz[sdj][0] = false;
                                 }
-                            }
-                            if any_sub {
-                                for b in 0..nb {
-                                    let dst_base = b * col_stride + r * kappa;
-                                    for k in 0..kappa {
-                                        let dst = &mut dst_chunk[dst_base + k];
-                                        for i in 0..R128_D {
-                                            let red = reduce_ifma_acc(
-                                                acc_lo[b][k][i],
-                                                acc_hi[b][k][i],
-                                                plan.p,
-                                                plan.c,
-                                            );
-                                            let s = dst[i] + red;
-                                            dst[i] = if s >= plan.p { s - plan.p } else { s };
-                                        }
-                                    }
+                                if o1 != 0 {
+                                    any_sub = true;
+                                    x_nz[sdj][1] = true;
+                                    ifma.ifma_ntt128_fwd(xb1, plan);
+                                } else {
+                                    x_nz[sdj][1] = false;
                                 }
                             }
                         } else {
-                            // `kappa in 8..=12`: forward-NTT once into L2-hot `x_buf`, then sweep
-                            // two L1D-resident `k`-blocks (`<= 6` rows, `<= 24 KiB` accumulators!).
-                            let mut any_sub = false;
                             for sdj in 0..sub_cnt {
                                 let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
                                 for b in 0..nb {
                                     let col_j = active_ref[c_base + b];
-                                    let sl = w.poly_slice(
-                                        col_j,
-                                        col_scalars,
-                                        n_cols,
-                                        rho_off,
-                                        &mut w_scratch,
-                                    );
-                                    let or_mag = ifma.ifma_i64_small_to_p_128(
-                                        sl,
-                                        &mut x_buf[sdj][b],
-                                        plan.p,
-                                    );
+                                    let or_mag = match w {
+                                        FlatWitness::I64(ws) => {
+                                            let off = col_j * col_scalars + rho_off;
+                                            ifma.ifma_i64_small_to_p_128(
+                                                &ws[off..off + R128_D],
+                                                &mut x_buf[sdj][b],
+                                                plan.p,
+                                            )
+                                        }
+                                        FlatWitness::I16(ws) => {
+                                            let off = col_j * col_scalars + rho_off;
+                                            ifma.ifma_i16_to_p_128(
+                                                &ws[off..off + R128_D],
+                                                &mut x_buf[sdj][b],
+                                                plan.p,
+                                            )
+                                        }
+                                        FlatWitness::I8(ws) => {
+                                            let off = col_j * col_scalars + rho_off;
+                                            ifma.ifma_i8_to_p_128(
+                                                &ws[off..off + R128_D],
+                                                &mut x_buf[sdj][b],
+                                                plan.p,
+                                            )
+                                        }
+                                        FlatWitness::I32B16(_) => {
+                                            let sl = w.poly_slice(
+                                                col_j,
+                                                col_scalars,
+                                                n_cols,
+                                                rho_off,
+                                                &mut w_scratch,
+                                            );
+                                            ifma.ifma_i64_small_to_p_128(
+                                                sl,
+                                                &mut x_buf[sdj][b],
+                                                plan.p,
+                                            )
+                                        }
+                                    };
                                     if or_mag != 0 {
                                         any_sub = true;
                                         x_nz[sdj][b] = true;
@@ -995,54 +1006,31 @@ pub(crate) fn flat_commit_many_cols_view(
                                     }
                                 }
                             }
-                            if !any_sub {
-                                continue;
-                            }
-                            let k_step = kappa.div_ceil(2);
-                            let mut k_lo = 0usize;
-                            while k_lo < kappa {
-                                let k_cnt = (kappa - k_lo).min(k_step);
-                                for b in 0..nb {
-                                    for dk in 0..k_cnt {
-                                        acc_lo[b][dk] = [0u64; R128_D];
-                                        acc_hi[b][dk] = [0u64; R128_D];
-                                    }
-                                }
-                                for sdj in 0..sub_cnt {
-                                    let a_base = (sub_lo + sdj) * kappa + k_lo;
-                                    let a_j = &a_plane[a_base..a_base + k_cnt];
-                                    for b in 0..nb {
-                                        if !x_nz[sdj][b] {
-                                            continue;
-                                        }
-                                        let xb = &x_buf[sdj][b];
-                                        for dk in 0..k_cnt {
-                                            ifma.ifma_deferred_mac_128(
-                                                &mut acc_lo[b][dk],
-                                                &mut acc_hi[b][dk],
-                                                &a_j[dk],
-                                                xb,
-                                            );
-                                        }
-                                    }
-                                }
-                                for b in 0..nb {
-                                    let dst_base = b * col_stride + r * kappa + k_lo;
-                                    for dk in 0..k_cnt {
-                                        let dst = &mut dst_chunk[dst_base + dk];
-                                        for i in 0..R128_D {
-                                            let red = reduce_ifma_acc(
-                                                acc_lo[b][dk][i],
-                                                acc_hi[b][dk][i],
-                                                plan.p,
-                                                plan.c,
-                                            );
-                                            let s = dst[i] + red;
-                                            dst[i] = if s >= plan.p { s - plan.p } else { s };
-                                        }
-                                    }
-                                }
-                                k_lo += k_cnt;
+                        }
+                        if any_sub {
+                            if nb == 2 {
+                                let (d0, d1) = dst_chunk.split_at_mut(col_stride);
+                                ifma.ifma_accum_subtile(
+                                    a_plane,
+                                    &x_buf,
+                                    &x_nz,
+                                    sub_cnt,
+                                    kappa,
+                                    plan,
+                                    &mut d0[r * kappa..(r + 1) * kappa],
+                                    Some(&mut d1[r * kappa..(r + 1) * kappa]),
+                                );
+                            } else {
+                                ifma.ifma_accum_subtile(
+                                    a_plane,
+                                    &x_buf,
+                                    &x_nz,
+                                    sub_cnt,
+                                    kappa,
+                                    plan,
+                                    &mut dst_chunk[r * kappa..(r + 1) * kappa],
+                                    None,
+                                );
                             }
                         }
                     }
@@ -1052,7 +1040,7 @@ pub(crate) fn flat_commit_many_cols_view(
             tile_lo += cnt;
         }
 
-        // Single parallel pass for inverse NTT + exact Garner CRT (zero extra barriers!)
+        // Single parallel pass for inverse NTT + vectorized 8-wide Garner CRT!
         let acc_ref = &acc_mod;
         let nodes: Vec<Q64SisNode> = par_map_range(n_act, |ai| {
             let base = ai * col_stride;
@@ -1067,16 +1055,16 @@ pub(crate) fn flat_commit_many_cols_view(
             let mut node = Q64SisNode::zero(kappa);
             if n_primes == 2 {
                 for k in 0..kappa {
-                    for i in 0..R128_D {
-                        node.polys[k][i] = crt_ifma2_to_q(inv_p[0][k][i], inv_p[1][k][i]);
-                    }
+                    ifma.ifma_crt2_to_q_128(&inv_p[0][k], &inv_p[1][k], &mut node.polys[k]);
                 }
             } else {
                 for k in 0..kappa {
-                    for i in 0..R128_D {
-                        node.polys[k][i] =
-                            crt_ifma3_to_q(inv_p[0][k][i], inv_p[1][k][i], inv_p[2][k][i]);
-                    }
+                    ifma.ifma_crt3_to_q_128(
+                        &inv_p[0][k],
+                        &inv_p[1][k],
+                        &inv_p[2][k],
+                        &mut node.polys[k],
+                    );
                 }
             }
             node
@@ -1373,41 +1361,50 @@ pub(crate) fn flat_expand_transpose_masked_into_q64(
                 out_col.fill(Q64Ext::ZERO);
                 return;
             }
-            let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
+            let mut c0_lo = [[0u64; R128_D]; 3];
+            let mut c0_hi = [[0u64; R128_D]; 3];
+            let mut c1_lo = [[0u64; R128_D]; 3];
+            let mut c1_hi = [[0u64; R128_D]; 3];
+            let mut adj_ntt = [[0u64; R128_D]; 3];
             for k in 0..kappa {
-                raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
+                ifma.q64_flat_gen_adj_ifma(key.rk(), k, j, &ifma_ntt.plans, &mut adj_ntt);
+                for r in 0..3 {
+                    ifma.ifma_deferred_mac_128(
+                        &mut c0_lo[r],
+                        &mut c0_hi[r],
+                        &adj_ntt[r],
+                        &a0_ref[r][k],
+                    );
+                    ifma.ifma_deferred_mac_128(
+                        &mut c1_lo[r],
+                        &mut c1_hi[r],
+                        &adj_ntt[r],
+                        &a1_ref[r][k],
+                    );
+                }
             }
             let mut res_c0 = [[0u64; R128_D]; 3];
             let mut res_c1 = [[0u64; R128_D]; 3];
-            let mut m_adj = [0u64; R128_D];
             for r in 0..3 {
                 let plan = &ifma_ntt.plans[r];
-                let mut c0_lo = [0u64; R128_D];
-                let mut c0_hi = [0u64; R128_D];
-                let mut c1_lo = [0u64; R128_D];
-                let mut c1_hi = [0u64; R128_D];
-                for k in 0..kappa {
-                    let adj = &raws[k];
-                    for i in 0..R128_D {
-                        m_adj[i] = centered_q64_to_ifma_p(adj[i], plan.p);
-                    }
-                    ifma.ifma_ntt128_fwd(&mut m_adj, plan);
-                    ifma.ifma_deferred_mac_128(&mut c0_lo, &mut c0_hi, &m_adj, &a0_ref[r][k]);
-                    ifma.ifma_deferred_mac_128(&mut c1_lo, &mut c1_hi, &m_adj, &a1_ref[r][k]);
-                }
-                for i in 0..R128_D {
-                    res_c0[r][i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
-                    res_c1[r][i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
-                }
+                ifma.ifma_reduce_acc_store_128(
+                    &c0_lo[r],
+                    &c0_hi[r],
+                    &mut res_c0[r],
+                    plan.p,
+                    plan.c,
+                );
+                ifma.ifma_reduce_acc_store_128(
+                    &c1_lo[r],
+                    &c1_hi[r],
+                    &mut res_c1[r],
+                    plan.p,
+                    plan.c,
+                );
                 ifma.ifma_ntt128_inv(&mut res_c0[r], plan);
                 ifma.ifma_ntt128_inv(&mut res_c1[r], plan);
             }
-            for i in 0..R128_D {
-                out_col[i] = Q64Ext {
-                    c0: crt_ifma3_to_q(res_c0[0][i], res_c0[1][i], res_c0[2][i]),
-                    c1: crt_ifma3_to_q(res_c1[0][i], res_c1[1][i], res_c1[2][i]),
-                };
-            }
+            ifma.ifma_crt3_to_q64ext_128(&res_c0, &res_c1, out_col);
         };
         if n_polys >= 8 {
             talon_math::config::par_for_chunks_mut(dst, R128_D, fill_col);
@@ -1549,70 +1546,78 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_into_q64(
                 return;
             }
             let do_right = out_r.is_some();
-            let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
+            let mut l0_lo = [[0u64; R128_D]; 3];
+            let mut l0_hi = [[0u64; R128_D]; 3];
+            let mut l1_lo = [[0u64; R128_D]; 3];
+            let mut l1_hi = [[0u64; R128_D]; 3];
+            let mut r0_lo = [[0u64; R128_D]; 3];
+            let mut r0_hi = [[0u64; R128_D]; 3];
+            let mut r1_lo = [[0u64; R128_D]; 3];
+            let mut r1_hi = [[0u64; R128_D]; 3];
+            let mut adj_ntt = [[0u64; R128_D]; 3];
             for k in 0..kappa {
-                raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
+                ifma.q64_flat_gen_adj_ifma(key.rk(), k, j, &ifma_ntt.plans, &mut adj_ntt);
+                for r in 0..3 {
+                    ifma.ifma_deferred_mac_128(
+                        &mut l0_lo[r],
+                        &mut l0_hi[r],
+                        &adj_ntt[r],
+                        &l0_ntt[r][k],
+                    );
+                    ifma.ifma_deferred_mac_128(
+                        &mut l1_lo[r],
+                        &mut l1_hi[r],
+                        &adj_ntt[r],
+                        &l1_ntt[r][k],
+                    );
+                    if do_right {
+                        ifma.ifma_deferred_mac_128(
+                            &mut r0_lo[r],
+                            &mut r0_hi[r],
+                            &adj_ntt[r],
+                            &r0_ntt[r][k],
+                        );
+                        ifma.ifma_deferred_mac_128(
+                            &mut r1_lo[r],
+                            &mut r1_hi[r],
+                            &adj_ntt[r],
+                            &r1_ntt[r][k],
+                        );
+                    }
+                }
             }
             let mut lc0 = [[0u64; R128_D]; 3];
             let mut lc1 = [[0u64; R128_D]; 3];
             let mut rc0 = [[0u64; R128_D]; 3];
             let mut rc1 = [[0u64; R128_D]; 3];
-            let mut m_adj = [0u64; R128_D];
             for r in 0..3 {
                 let plan = &ifma_ntt.plans[r];
-                let (mut l0_lo, mut l0_hi, mut l1_lo, mut l1_hi) = (
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                );
-                let (mut r0_lo, mut r0_hi, mut r1_lo, mut r1_hi) = (
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                    [0u64; R128_D],
-                );
-                for k in 0..kappa {
-                    let adj = &raws[k];
-                    for i in 0..R128_D {
-                        m_adj[i] = centered_q64_to_ifma_p(adj[i], plan.p);
-                    }
-                    ifma.ifma_ntt128_fwd(&mut m_adj, plan);
-                    ifma.ifma_deferred_mac_128(&mut l0_lo, &mut l0_hi, &m_adj, &l0_ntt[r][k]);
-                    ifma.ifma_deferred_mac_128(&mut l1_lo, &mut l1_hi, &m_adj, &l1_ntt[r][k]);
-                    if do_right {
-                        ifma.ifma_deferred_mac_128(&mut r0_lo, &mut r0_hi, &m_adj, &r0_ntt[r][k]);
-                        ifma.ifma_deferred_mac_128(&mut r1_lo, &mut r1_hi, &m_adj, &r1_ntt[r][k]);
-                    }
-                }
-                for i in 0..R128_D {
-                    lc0[r][i] = reduce_ifma_acc(l0_lo[i], l0_hi[i], plan.p, plan.c);
-                    lc1[r][i] = reduce_ifma_acc(l1_lo[i], l1_hi[i], plan.p, plan.c);
-                }
+                ifma.ifma_reduce_acc_store_128(&l0_lo[r], &l0_hi[r], &mut lc0[r], plan.p, plan.c);
+                ifma.ifma_reduce_acc_store_128(&l1_lo[r], &l1_hi[r], &mut lc1[r], plan.p, plan.c);
                 ifma.ifma_ntt128_inv(&mut lc0[r], plan);
                 ifma.ifma_ntt128_inv(&mut lc1[r], plan);
                 if do_right {
-                    for i in 0..R128_D {
-                        rc0[r][i] = reduce_ifma_acc(r0_lo[i], r0_hi[i], plan.p, plan.c);
-                        rc1[r][i] = reduce_ifma_acc(r1_lo[i], r1_hi[i], plan.p, plan.c);
-                    }
+                    ifma.ifma_reduce_acc_store_128(
+                        &r0_lo[r],
+                        &r0_hi[r],
+                        &mut rc0[r],
+                        plan.p,
+                        plan.c,
+                    );
+                    ifma.ifma_reduce_acc_store_128(
+                        &r1_lo[r],
+                        &r1_hi[r],
+                        &mut rc1[r],
+                        plan.p,
+                        plan.c,
+                    );
                     ifma.ifma_ntt128_inv(&mut rc0[r], plan);
                     ifma.ifma_ntt128_inv(&mut rc1[r], plan);
                 }
             }
-            for i in 0..R128_D {
-                out_l[i] = Q64Ext {
-                    c0: crt_ifma3_to_q(lc0[0][i], lc0[1][i], lc0[2][i]),
-                    c1: crt_ifma3_to_q(lc1[0][i], lc1[1][i], lc1[2][i]),
-                };
-            }
+            ifma.ifma_crt3_to_q64ext_128(&lc0, &lc1, out_l);
             if let Some(or) = out_r {
-                for i in 0..R128_D {
-                    or[i] = Q64Ext {
-                        c0: crt_ifma3_to_q(rc0[0][i], rc0[1][i], rc0[2][i]),
-                        c1: crt_ifma3_to_q(rc1[0][i], rc1[1][i], rc1[2][i]),
-                    };
-                }
+                ifma.ifma_crt3_to_q64ext_128(&rc0, &rc1, or);
             }
         };
         if right_polys > 0 {
@@ -1713,7 +1718,7 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_q64(
 
 /// Zero-NTT verifier contraction for flat uniform `A`: computes the `kappa` contracted polynomials
 /// `aks[k][i] = sum_{j=0}^{n_cols-1} eq_poly[j] * A[k, j][i] (mod Q64_P)` in parallel across
-/// `(k, j-chunk)` using fused 8-wide AVX-512 SplitMix64 + lazy-carry accumulation!
+/// `(k, j-chunk)` using fused VAES-512 + AVX-512IFMA accumulation.
 pub(crate) fn flat_contract_rows_q64(
     key: FlatStreamKey,
     kappa: usize,
@@ -1724,11 +1729,11 @@ pub(crate) fn flat_contract_rows_q64(
         let mut out = [Q64Ext::ZERO; R128_D];
         let sl = &eq_poly[j_lo..j_hi];
         if let Some(ifma) = Avx512IfmaToken::try_new() {
-            ifma.q64_flat_stream_comb_ifma(key.k0, key.k1, k, j_lo, sl, &mut out);
+            ifma.q64_flat_stream_comb_ifma(key.rk(), k, j_lo, sl, &mut out);
             return out;
         }
         if let Some(avx) = Avx512Q64Token::try_new().filter(|_| sl.len() <= 65536) {
-            avx.q64_flat_stream_comb(key.k0, key.k1, k, j_lo, sl, &mut out);
+            avx.q64_flat_stream_comb(key.rk(), k, j_lo, sl, &mut out);
             return out;
         }
         let mut acc = [Q64ExtAcc::ZERO; R128_D];
@@ -1820,8 +1825,7 @@ pub(crate) fn flat_contract_rows_masked_q64(
         let mut out = [Q64Ext::ZERO; R128_D];
         if let Some(ifma) = Avx512IfmaToken::try_new() {
             ifma.q64_flat_stream_comb_ifma_masked(
-                key.k0,
-                key.k1,
+                key.rk(),
                 k,
                 g_lo,
                 g_hi - g_lo,
@@ -1837,8 +1841,7 @@ pub(crate) fn flat_contract_rows_masked_q64(
             for g in g_lo..g_hi {
                 let j_lo = g * stride;
                 avx.q64_flat_stream_comb(
-                    key.k0,
-                    key.k1,
+                    key.rk(),
                     k,
                     j_lo,
                     &eq_poly[j_lo..j_lo + active_in_stride],
@@ -2092,8 +2095,7 @@ pub(crate) fn flat_contract_batch_q64(jobs: &[FlatContractJob<'_>]) -> Vec<Vec<[
             Some((act, st)) if act < st => {
                 if let Some(ifma) = ifma_tok {
                     ifma.q64_flat_stream_comb_ifma_masked(
-                        j.key.k0,
-                        j.key.k1,
+                        j.key.rk(),
                         k,
                         lo,
                         hi - lo,
@@ -2107,8 +2109,7 @@ pub(crate) fn flat_contract_batch_q64(jobs: &[FlatContractJob<'_>]) -> Vec<Vec<[
                     for g in lo..hi {
                         let j_lo = g * st;
                         avx.q64_flat_stream_comb(
-                            j.key.k0,
-                            j.key.k1,
+                            j.key.rk(),
                             k,
                             j_lo,
                             &j.eq_poly[j_lo..j_lo + act],
@@ -2140,9 +2141,9 @@ pub(crate) fn flat_contract_batch_q64(jobs: &[FlatContractJob<'_>]) -> Vec<Vec<[
             _ => {
                 let sl = &j.eq_poly[lo..hi];
                 if let Some(ifma) = ifma_tok {
-                    ifma.q64_flat_stream_comb_ifma(j.key.k0, j.key.k1, k, lo, sl, &mut out);
+                    ifma.q64_flat_stream_comb_ifma(j.key.rk(), k, lo, sl, &mut out);
                 } else if let Some(avx) = avx_tok.filter(|_| sl.len() <= 65536) {
-                    avx.q64_flat_stream_comb(j.key.k0, j.key.k1, k, lo, sl, &mut out);
+                    avx.q64_flat_stream_comb(j.key.rk(), k, lo, sl, &mut out);
                 } else {
                     let mut acc = [Q64ExtAcc::ZERO; R128_D];
                     for (dj, &ej) in sl.iter().enumerate() {

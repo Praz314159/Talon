@@ -21,7 +21,7 @@ use talon_math::field::q64::{
 };
 use talon_math::ring::ifma_ntt::IfmaCrtNtt128;
 #[cfg(target_arch = "x86_64")]
-use talon_math::ring::ifma_ntt::{centered_q64_to_ifma_p, crt_ifma3_to_q, reduce_ifma_acc};
+use talon_math::ring::ifma_ntt::centered_q64_to_ifma_p;
 use talon_math::transcript::Transcript;
 
 pub(crate) fn shared_ifma_ntt() -> Arc<IfmaCrtNtt128> {
@@ -510,20 +510,16 @@ impl Q64TreeAjtai {
                     ifma.ifma_deferred_mac_128(&mut c1_lo, &mut c1_hi, &a0, &b1);
                     ifma.ifma_deferred_mac_128(&mut c1_lo, &mut c1_hi, &a1, &b0);
                 }
-                for i in 0..R128_D {
-                    c0_r[r][i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
-                    c1_r[r][i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
-                }
+                ifma.ifma_reduce_acc_store_128(&c0_lo, &c0_hi, &mut c0_r[r], plan.p, plan.c);
+                ifma.ifma_reduce_acc_store_128(&c1_lo, &c1_hi, &mut c1_r[r], plan.p, plan.c);
                 ifma.ifma_ntt128_inv(&mut c0_r[r], plan);
                 ifma.ifma_ntt128_inv(&mut c1_r[r], plan);
             }
+            let mut prods = [Q64Ext::ZERO; R128_D];
+            ifma.ifma_crt3_to_q64ext_128(&c0_r, &c1_r, &mut prods);
             let mut dot = Q64ExtAcc::ZERO;
             for i in 0..R128_D {
-                let prod = Q64Ext {
-                    c0: crt_ifma3_to_q(c0_r[0][i], c0_r[1][i], c0_r[2][i]),
-                    c1: crt_ifma3_to_q(c1_r[0][i], c1_r[1][i], c1_r[2][i]),
-                };
-                dot.add_mul(eq_coeff[i], prod);
+                dot.add_mul(eq_coeff[i], prods[i]);
             }
             return dot.finalize();
         }

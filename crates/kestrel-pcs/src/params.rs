@@ -989,26 +989,21 @@ impl KestrelParams {
             sh.absorb(&l.beta_w.to_le_bytes());
             sh.absorb(&[u8::from(l.y_w_use_2level)]);
             let ka = st.a_tree.flat_stream_key();
-            sh.absorb(&ka.k0.to_le_bytes());
-            sh.absorb(&ka.k1.to_le_bytes());
+            sh.absorb(ka.key_bytes());
             let kb = st.b_tree.flat_stream_key();
-            sh.absorb(&kb.k0.to_le_bytes());
-            sh.absorb(&kb.k1.to_le_bytes());
+            sh.absorb(kb.key_bytes());
             if let Some(bb) = &st.b_tree_b {
                 sh.absorb(&[1]);
                 let kbb = bb.flat_stream_key();
-                sh.absorb(&kbb.k0.to_le_bytes());
-                sh.absorb(&kbb.k1.to_le_bytes());
+                sh.absorb(kbb.key_bytes());
             } else {
                 sh.absorb(&[0]);
             }
             let kz = st.b_z_tree.flat_stream_key();
-            sh.absorb(&kz.k0.to_le_bytes());
-            sh.absorb(&kz.k1.to_le_bytes());
+            sh.absorb(kz.key_bytes());
         }
         let kt = self.tail.tree.flat_stream_key();
-        sh.absorb(&kt.k0.to_le_bytes());
-        sh.absorb(&kt.k1.to_le_bytes());
+        sh.absorb(kt.key_bytes());
         sh.absorb(&(self.tail.arities.len() as u64).to_le_bytes());
         for &a in &self.tail.arities {
             sh.absorb(&(a as u64).to_le_bytes());
@@ -1021,8 +1016,7 @@ impl KestrelParams {
         {
             sh.absorb(&(rk as u64).to_le_bytes());
             let km = m.flat_stream_key();
-            sh.absorb(&km.k0.to_le_bytes());
-            sh.absorb(&km.k1.to_le_bytes());
+            sh.absorb(km.key_bytes());
         }
         sh.absorb(&(self.tail.leaf_polys as u64).to_le_bytes());
         sh.absorb(&self.tail.leaf_beta.to_le_bytes());
