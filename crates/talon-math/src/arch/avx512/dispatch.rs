@@ -68,7 +68,10 @@ impl Avx512Q64Token {
             x86::q64_sparse_leaf_acc_avx512(table, ops, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, table, ops, out);
+        {
+            let _ = (table, ops, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -83,7 +86,10 @@ impl Avx512Q64Token {
             x86::fold_one_hot_i32_avx512(cs_ext, ops, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, cs_ext, ops, out);
+        {
+            let _ = (cs_ext, ops, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -100,7 +106,10 @@ impl Avx512Q64Token {
             x86::q64_flat_gen_poly_avx512(k0, k1, row_k, j, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, k0, k1, row_k, j, out);
+        {
+            let _ = (k0, k1, row_k, j, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -117,7 +126,10 @@ impl Avx512Q64Token {
             x86::q64_flat_gen_poly_ext_avx512(k0, k1, row_k, j, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, k0, k1, row_k, j, out);
+        {
+            let _ = (k0, k1, row_k, j, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -135,7 +147,10 @@ impl Avx512Q64Token {
             x86::q64_flat_stream_comb_avx512(k0, k1, row_k, j_start, eq_slice, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, k0, k1, row_k, j_start, eq_slice, out);
+        {
+            let _ = (k0, k1, row_k, j_start, eq_slice, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -145,7 +160,10 @@ impl Avx512Q64Token {
             x86::gl_mac_slice_avx512(acc, a, b);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, acc, a, b);
+        {
+            let _ = (acc, a, b);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -155,7 +173,10 @@ impl Avx512Q64Token {
             x86::p2_mac_slice_avx512(acc, a, b);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, acc, a, b);
+        {
+            let _ = (acc, a, b);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -176,7 +197,10 @@ impl Avx512Q64Token {
             x86::gl_mul4_slice_avx512(h, e0, e1, e2, e3, o0, o1, o2, o3);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, h, e0, e1, e2, e3, o0, o1, o2, o3);
+        {
+            let _ = (h, e0, e1, e2, e3, o0, o1, o2, o3);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -205,7 +229,10 @@ impl Avx512Q64Token {
             x86::shake256_x8_squeeze(inputs, outputs);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, inputs, outputs);
+        {
+            let _ = (inputs, outputs);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -251,7 +278,10 @@ impl Avx512Q64Token {
             x86::avx512_acc_q32_ext8_poly(vals, lim, eqp, acc);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, vals, lim, eqp, acc);
+        {
+            let _ = (vals, lim, eqp, acc);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -319,7 +349,10 @@ impl Avx512Q64Token {
             x86::q64ext_msb_fold_i64_avx512(lo, hi, dst, r);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, lo, hi, dst, r);
+        {
+            let _ = (lo, hi, dst, r);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -329,7 +362,10 @@ impl Avx512Q64Token {
             x86::q64ext_msb_fold_in_place_avx512(lo, hi, r);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, lo, hi, r);
+        {
+            let _ = (lo, hi, r);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -347,7 +383,10 @@ impl Avx512Q64Token {
             x86::adj_t_8cols_avx512(aext, c0, cs_pos, cs_sgn, out_chunk, ms);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, aext, c0, cs_pos, cs_sgn, out_chunk, ms);
+        {
+            let _ = (aext, c0, cs_pos, cs_sgn, out_chunk, ms);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -364,7 +403,10 @@ impl Avx512Q64Token {
             x86::add_alpha_e_row_weights_avx512(ae_c0, ae_c1, bits, row_w, u);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, ae_c0, ae_c1, bits, row_w, u);
+        {
+            let _ = (ae_c0, ae_c1, bits, row_w, u);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -492,7 +534,10 @@ impl Avx512IfmaToken {
             x86::ifma_ntt128_fwd_avx512(a, plan);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, a, plan);
+        {
+            let _ = (a, plan);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -502,7 +547,10 @@ impl Avx512IfmaToken {
             x86::ifma_ntt128_inv_avx512(a, plan);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, a, plan);
+        {
+            let _ = (a, plan);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -518,7 +566,10 @@ impl Avx512IfmaToken {
             x86::ifma_deferred_mac_128_avx512(acc_lo, acc_hi, a, b);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, acc_lo, acc_hi, a, b);
+        {
+            let _ = (acc_lo, acc_hi, a, b);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -537,7 +588,10 @@ impl Avx512IfmaToken {
             x86::q64_flat_gen_poly_ifma_avx512(k0, k1, row_k, j, plans, n_primes, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, k0, k1, row_k, j, plans, n_primes, out);
+        {
+            let _ = (k0, k1, row_k, j, plans, n_primes, out);
+            match self._never {}
+        }
     }
 
     #[inline]
@@ -555,7 +609,10 @@ impl Avx512IfmaToken {
             x86::q64_flat_stream_comb_ifma_avx512(k0, k1, row_k, j_start, eq_slice, out);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (self._never, k0, k1, row_k, j_start, eq_slice, out);
+        {
+            let _ = (k0, k1, row_k, j_start, eq_slice, out);
+            match self._never {}
+        }
     }
 }
 
