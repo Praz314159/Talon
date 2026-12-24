@@ -14,10 +14,10 @@ use crate::bridge::{
     SparseOneHotWitness, absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
     build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
     compute_stage_zs_view, decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot,
-    fold_and_decompose_w_view, hash_q64_nodes, hash_z_polys_q64,
+    fold_and_decompose_w_view, hash_q64_nodes, hash_z_polys_q64, prove_stage_y_w,
 };
 use crate::flat_ajtai::FlatWitness;
-use crate::gadget::{decompose_i32_poly_b16, reconstruct_w_folded_b8};
+use crate::gadget::decompose_i32_poly_b16;
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
     KestrelTailKnReset, KestrelTailRoundProof,
@@ -482,25 +482,9 @@ fn open_inner_impl(
                 }
             };
 
-        // CRIT-5: when `ell_w > 1`, sample direct linear `Bin1Proj256` on `G_w(w_hat)` AFTER committing `W_{i+1}`!
-        let (bin1_w_state, y_w, y_w_nonce) = if lay.ell_w > 1 {
-            let w_folded = reconstruct_w_folded_b8(&w_hat, lay.r_i, lay.ell_w);
-            let (bw, yw) = Bin1Proj256::sample_and_apply_resampled(
-                &mut tr,
-                b"bin1_w_pi",
-                &w_folded,
-                lay.r_i * R128_D,
-                lay.beta_w,
-            );
-            tr.absorb_bytes(b"bin1_w_nonce", &bw.nonce.to_le_bytes());
-            absorb_kn_y(b"bin1_w_y", &yw, &mut tr);
-            let eta_w = challenge_q64_ext_vec(&mut tr, b"bin1_w_eta", BIN1_OUT);
-            let nonce = bw.nonce;
-            (Some((bw, eta_w)), yw, nonce)
-        } else {
-            (None, Vec::new(), 0u16)
-        };
-        let bin1_w_pair = bin1_w_state.as_ref().map(|(bw, eta)| (bw, eta.as_slice()));
+        // CRIT-5: direct linear `Bin1` projection on `G_w(w_hat)` AFTER committing `W_{i+1}`
+        let (bin1_w_state, y_w, y_w_nonce) = prove_stage_y_w(lay, &w_hat, &mut tr, false);
+        let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_b_right = if split_right_root.is_some() {
@@ -762,25 +746,9 @@ pub(crate) fn open_remaining_stages_and_tail(
                 }
             };
 
-        // CRIT-5: direct linear `Bin1Proj256` on `G_w(w_hat)` when `ell_w > 1`
-        let (bin1_w_state, y_w, y_w_nonce) = if lay.ell_w > 1 {
-            let w_folded = reconstruct_w_folded_b8(&w_hat, lay.r_i, lay.ell_w);
-            let (bw, yw) = Bin1Proj256::sample_and_apply_resampled(
-                &mut tr,
-                b"bin1_w_pi",
-                &w_folded,
-                lay.r_i * R128_D,
-                lay.beta_w,
-            );
-            tr.absorb_bytes(b"bin1_w_nonce", &bw.nonce.to_le_bytes());
-            absorb_kn_y(b"bin1_w_y", &yw, &mut tr);
-            let eta_w = challenge_q64_ext_vec(&mut tr, b"bin1_w_eta", BIN1_OUT);
-            let nonce = bw.nonce;
-            (Some((bw, eta_w)), yw, nonce)
-        } else {
-            (None, Vec::new(), 0u16)
-        };
-        let bin1_w_pair = bin1_w_state.as_ref().map(|(bw, eta)| (bw, eta.as_slice()));
+        // CRIT-5: direct linear `Bin1` projection on `G_w(w_hat)` when `ell_w > 1`
+        let (bin1_w_state, y_w, y_w_nonce) = prove_stage_y_w(lay, &w_hat, &mut tr, false);
+        let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_bz = challenge_q64_ext_vec(&mut tr, b"alpha_bz", lay.kappa_z * R128_D);

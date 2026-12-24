@@ -140,6 +140,9 @@ pub struct KestrelStageLayout {
     pub beta_next: u128,
     /// Enforced L2 norm bound `beta_w` on reconstructed `G_w(w_hat)` when `ell_w > 1` (`0` when `ell_w == 1`).
     pub beta_w: u128,
+    /// Whether `y_w` uses sublinear 2-level `Bin1Proj2Level` (`S_w = 6`, enabled only when it does
+    /// not increase `kappa_a_mat` and `r_i * 128 >= 65_536`).
+    pub y_w_use_2level: bool,
 }
 
 impl KestrelStageLayout {
@@ -285,6 +288,7 @@ impl KestrelStageLayout {
             out_polys,
             beta_next,
             beta_w,
+            y_w_use_2level: false,
         }
     }
 }
@@ -550,11 +554,14 @@ impl KestrelParams {
         while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
             let bw_ov = if st_idx == 0 { stage0_beta_w } else { None };
-            let kappa_a_mat = if ell_w > 1 {
+            let (kappa_a_mat, y_w_2l_ok) = if ell_w > 1 {
                 let bw =
                     bw_ov.unwrap_or_else(|| KestrelStageLayout::default_beta_w(cur_polys, ell_w));
-                let ext_a = 8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (bw as f64);
-                min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq)
+                let ext_a_1l = 8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (bw as f64);
+                let k_1l = min_kappa_q64_from(kappa, ext_a_1l.max(2.0).log2(), min_cl, min_pq);
+                let ext_a_2l = 8.0 * 12.0 * (BIN1_2L_EXTRACTION_FACTOR as f64) * (bw as f64);
+                let k_2l = min_kappa_q64_from(kappa, ext_a_2l.max(2.0).log2(), min_cl, min_pq);
+                (k_1l, k_2l == k_1l)
             } else {
                 let probe =
                     KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa, ell_w, None);
@@ -569,10 +576,14 @@ impl KestrelParams {
                     TailMode::Compact36 => KN_SOUNDNESS_FACTOR as f64,
                 };
                 let ext_a = 8.0 * 12.0 * ef_est * (probe.beta_next as f64);
-                min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq)
+                (
+                    min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq),
+                    false,
+                )
             };
-            let layout =
+            let mut layout =
                 KestrelStageLayout::choose_with_ranks(cur_polys, kappa, kappa_a_mat, ell_w, bw_ov);
+            layout.y_w_use_2level = y_w_2l_ok && (layout.r_i * R128_D >= 65_536);
             if layout.out_polys >= cur_polys {
                 break;
             }
@@ -825,6 +836,7 @@ impl KestrelParams {
             }
             sh.absorb(&l.beta_next.to_le_bytes());
             sh.absorb(&l.beta_w.to_le_bytes());
+            sh.absorb(&[u8::from(l.y_w_use_2level)]);
             let ka = st.a_tree.flat_stream_key();
             sh.absorb(&ka.k0.to_le_bytes());
             sh.absorb(&ka.k1.to_le_bytes());
@@ -942,8 +954,13 @@ impl KestrelParams {
         };
         for (idx, st) in self.stages.iter().enumerate() {
             let ef_next = self.stage_ef_next(idx);
+            let s_w = if st.layout.y_w_use_2level {
+                BIN1_2L_EXTRACTION_FACTOR as f64
+            } else {
+                BIN1_EXTRACTION_FACTOR
+            };
             let ext_a = if st.layout.ell_w > 1 {
-                (8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (st.layout.beta_w as f64)).ceil() as u128
+                (8.0 * 12.0 * s_w * (st.layout.beta_w as f64)).ceil() as u128
             } else {
                 (8.0 * 12.0 * ef_next * (st.layout.beta_next as f64)).ceil() as u128
             };
@@ -972,8 +989,13 @@ impl KestrelParams {
         let mut min_cl = f64::INFINITY;
         for (idx, st) in self.stages.iter().enumerate() {
             let ef_next = self.stage_ef_next(idx);
+            let s_w = if st.layout.y_w_use_2level {
+                BIN1_2L_EXTRACTION_FACTOR as f64
+            } else {
+                BIN1_EXTRACTION_FACTOR
+            };
             let ext_a = if st.layout.ell_w > 1 {
-                8.0 * 12.0 * BIN1_EXTRACTION_FACTOR * (st.layout.beta_w as f64)
+                8.0 * 12.0 * s_w * (st.layout.beta_w as f64)
             } else {
                 8.0 * 12.0 * ef_next * (st.layout.beta_next as f64)
             };

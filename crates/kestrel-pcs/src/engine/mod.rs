@@ -136,6 +136,37 @@ mod tests {
                 "FlatStream commit_many_cols mismatch at col {c}"
             );
         }
+
+        // 6. Masked periodic zero-padding adjoint & verifier MLE (for `b_tree_b` with `kappa_b < kappa_b_pad`)
+        let stride = 32usize;
+        let active_in_stride = 20usize;
+        let mut w_masked = w.clone();
+        for p in 0..128 {
+            if p % stride >= active_in_stride {
+                w_masked[p * R128_D..(p + 1) * R128_D].fill(0);
+            }
+        }
+        let u_masked = flat.commit_i64(&w_masked);
+        let at_masked = flat.expand_transpose_masked_q64(&alpha, active_in_stride, stride);
+        let mut rhs_masked = Q64ExtAcc::ZERO;
+        for i in 0..w_masked.len() {
+            rhs_masked.add_scaled_i64(at_masked[i], w_masked[i]);
+        }
+        assert_eq!(
+            u_masked.dot_q64_ext(&alpha),
+            rhs_masked.finalize(),
+            "FlatStream masked adjoint identity failed"
+        );
+        let mut direct_masked = Q64ExtAcc::ZERO;
+        for i in 0..at_masked.len() {
+            direct_masked.add_mul(at_masked[i], eq[i]);
+        }
+        let fast_masked = flat.eval_transpose_masked_at_q64(&alpha, &r, active_in_stride, stride);
+        assert_eq!(
+            fast_masked,
+            direct_masked.finalize(),
+            "FlatStream masked verifier MLE mismatch"
+        );
     }
 
     #[test]
@@ -713,7 +744,8 @@ mod tests {
     #[test]
     fn test_kestrel_pcs_security_audit_regressions() {
         use crate::bridge::{
-            build_bridge_linear_vec, build_bridge_linear_vec_core, decompose_zs, hash_q64_nodes,
+            Bin1WProj, build_bridge_linear_vec, build_bridge_linear_vec_core, decompose_zs,
+            hash_q64_nodes,
         };
         use crate::error::VerifyError;
         use crate::tail::core_svp_bits_generic;
@@ -907,7 +939,7 @@ mod tests {
                     &alpha_bz,
                     &alpha_a,
                     &alpha_z,
-                    Some((&bw, &eta_w)),
+                    Some(Bin1WProj::Single(&bw, &eta_w)),
                     gamma,
                 ),
                 Some((kn_next, eta_next)) => build_bridge_linear_vec(
@@ -919,7 +951,7 @@ mod tests {
                     &alpha_bz,
                     &alpha_a,
                     &alpha_z,
-                    Some((&bw, &eta_w)),
+                    Some(Bin1WProj::Single(&bw, &eta_w)),
                     kn_next,
                     eta_next,
                     gamma,

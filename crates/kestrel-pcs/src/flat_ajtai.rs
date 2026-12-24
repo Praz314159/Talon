@@ -1058,7 +1058,22 @@ pub(crate) fn flat_expand_transpose_q64(
     n_polys: usize,
     alpha_flat: &[Q64Ext],
 ) -> Vec<Q64Ext> {
+    flat_expand_transpose_masked_q64(key, ntt, ifma_ntt, kappa, n_polys, alpha_flat, None)
+}
+
+/// Expand `A^T alpha` skipping periodic zero-padding columns where `j % stride >= active`
+/// (exact bit-for-bit match to setting those unused padding columns of `A` to zero).
+pub(crate) fn flat_expand_transpose_masked_q64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    n_polys: usize,
+    alpha_flat: &[Q64Ext],
+    mask: Option<(usize, usize)>,
+) -> Vec<Q64Ext> {
     debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
+    let mask_active = mask.filter(|&(act, st)| act < st);
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma) = Avx512IfmaToken::try_new().filter(|_| kappa <= FLAT_MAX_KAPPA) {
         let mut a0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
@@ -1078,6 +1093,11 @@ pub(crate) fn flat_expand_transpose_q64(
         let a0_ref = &a0_ntt;
         let a1_ref = &a1_ntt;
         let eval_col = |j: usize| -> [Q64Ext; R128_D] {
+            if let Some((act, st)) = mask_active
+                && (j % st) >= act
+            {
+                return [Q64Ext::ZERO; R128_D];
+            }
             let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
             for k in 0..kappa {
                 raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
@@ -1138,6 +1158,11 @@ pub(crate) fn flat_expand_transpose_q64(
         .collect();
     let alpha_ref = &alpha_ntt;
     let eval_col = |j: usize| -> [Q64Ext; R128_D] {
+        if let Some((act, st)) = mask_active
+            && (j % st) >= act
+        {
+            return [Q64Ext::ZERO; R128_D];
+        }
         let mut acc = [[0u64; R128_D]; 8];
         for k in 0..kappa {
             let adj = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
@@ -1169,8 +1194,32 @@ pub(crate) fn flat_expand_transpose_split_q64(
     alpha_left: &[Q64Ext],
     alpha_right: &[Q64Ext],
 ) -> Vec<Q64Ext> {
+    flat_expand_transpose_split_masked_q64(
+        key,
+        ntt,
+        ifma_ntt,
+        kappa,
+        half_polys,
+        alpha_left,
+        alpha_right,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flat_expand_transpose_split_masked_q64(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    half_polys: usize,
+    alpha_left: &[Q64Ext],
+    alpha_right: &[Q64Ext],
+    mask: Option<(usize, usize)>,
+) -> Vec<Q64Ext> {
     debug_assert_eq!(alpha_left.len(), kappa * R128_D);
     debug_assert_eq!(alpha_right.len(), kappa * R128_D);
+    let mask_active = mask.filter(|&(act, st)| act < st);
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma) = Avx512IfmaToken::try_new().filter(|_| kappa <= FLAT_MAX_KAPPA) {
         let mut l0_ntt = vec![vec![[0u64; R128_D]; kappa]; 3];
@@ -1194,6 +1243,11 @@ pub(crate) fn flat_expand_transpose_split_q64(
             }
         }
         let eval_pair = |j: usize| -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
+            if let Some((act, st)) = mask_active
+                && (j % st) >= act
+            {
+                return ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
+            }
             let mut raws = [[0u64; R128_D]; FLAT_MAX_KAPPA];
             for k in 0..kappa {
                 raws[k] = negacyclic_adjoint_poly_q(&key.gen_poly(k, j));
@@ -1283,6 +1337,11 @@ pub(crate) fn flat_expand_transpose_split_q64(
         })
         .collect();
     let eval_pair = |j: usize| -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
+        if let Some((act, st)) = mask_active
+            && (j % st) >= act
+        {
+            return ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
+        }
         let mut acc_l = [[0u64; R128_D]; 8];
         let mut acc_r = [[0u64; R128_D]; 8];
         for k in 0..kappa {
@@ -1401,6 +1460,116 @@ pub(crate) fn flat_contract_rows_q64(
     }
 }
 
+/// Zero-NTT verifier contraction skipping periodic zero-padding columns where `j % stride >= active`.
+pub(crate) fn flat_contract_rows_masked_q64(
+    key: FlatStreamKey,
+    kappa: usize,
+    eq_poly: &[Q64Ext],
+    active_in_stride: usize,
+    stride: usize,
+) -> Vec<[Q64Ext; R128_D]> {
+    if active_in_stride >= stride {
+        return flat_contract_rows_q64(key, kappa, eq_poly);
+    }
+    let n_cols = eq_poly.len();
+    debug_assert_eq!(n_cols % stride, 0);
+    let n_groups = n_cols / stride;
+    let contract_groups = |k: usize, g_lo: usize, g_hi: usize| -> [Q64Ext; R128_D] {
+        let mut out = [Q64Ext::ZERO; R128_D];
+        if let Some(ifma) = Avx512IfmaToken::try_new() {
+            let mut tmp = [Q64Ext::ZERO; R128_D];
+            for g in g_lo..g_hi {
+                let j_lo = g * stride;
+                ifma.q64_flat_stream_comb_ifma(
+                    key.k0,
+                    key.k1,
+                    k,
+                    j_lo,
+                    &eq_poly[j_lo..j_lo + active_in_stride],
+                    &mut tmp,
+                );
+                for i in 0..R128_D {
+                    out[i] = out[i].add(tmp[i]);
+                }
+            }
+            return out;
+        }
+        if let Some(avx) = Avx512Q64Token::try_new().filter(|_| active_in_stride <= 65536) {
+            let mut tmp = [Q64Ext::ZERO; R128_D];
+            for g in g_lo..g_hi {
+                let j_lo = g * stride;
+                avx.q64_flat_stream_comb(
+                    key.k0,
+                    key.k1,
+                    k,
+                    j_lo,
+                    &eq_poly[j_lo..j_lo + active_in_stride],
+                    &mut tmp,
+                );
+                for i in 0..R128_D {
+                    out[i] = out[i].add(tmp[i]);
+                }
+            }
+            return out;
+        }
+        let mut acc = [Q64ExtAcc::ZERO; R128_D];
+        for g in g_lo..g_hi {
+            let j_lo = g * stride;
+            for (dj, &ej) in eq_poly[j_lo..j_lo + active_in_stride].iter().enumerate() {
+                if ej.c0 == 0 && ej.c1 == 0 {
+                    continue;
+                }
+                let raw = key.gen_poly(k, j_lo + dj);
+                for i in 0..R128_D {
+                    acc[i].add_scaled_u64(ej, raw[i]);
+                }
+            }
+        }
+        for i in 0..R128_D {
+            out[i] = acc[i].finalize();
+        }
+        out
+    };
+
+    let nt = num_threads().max(1);
+    let n_chunks = if n_groups >= 8 && nt > 1 {
+        ((nt * 2).div_ceil(kappa))
+            .clamp(1, 8)
+            .min(n_groups / 4)
+            .max(1)
+    } else {
+        1
+    };
+    let total_tasks = kappa * n_chunks;
+    let grp_chunk = n_groups.div_ceil(n_chunks);
+    if total_tasks >= 2 && n_groups >= 4 && nt > 1 {
+        let partials: Vec<[Q64Ext; R128_D]> = par_map_range(total_tasks, |tid| {
+            let k = tid / n_chunks;
+            let ci = tid % n_chunks;
+            let g_lo = ci * grp_chunk;
+            if g_lo >= n_groups {
+                return [Q64Ext::ZERO; R128_D];
+            }
+            let g_hi = (g_lo + grp_chunk).min(n_groups);
+            contract_groups(k, g_lo, g_hi)
+        });
+        let mut aks = vec![[Q64Ext::ZERO; R128_D]; kappa];
+        for k in 0..kappa {
+            for ci in 0..n_chunks {
+                let pt = &partials[k * n_chunks + ci];
+                for i in 0..R128_D {
+                    aks[k][i] = aks[k][i].add(pt[i]);
+                }
+            }
+        }
+        aks
+    } else {
+        (0..kappa)
+            .map(|k| contract_groups(k, 0, n_groups))
+            .collect()
+    }
+}
+
 /// Prepare `(aks, cur, eq_coeff)` for flat verifier MLE `(A^T alpha)~(r)`.
 pub(crate) fn flat_eval_transpose_parts(
     key: FlatStreamKey,
@@ -1408,6 +1577,18 @@ pub(crate) fn flat_eval_transpose_parts(
     n_polys: usize,
     alpha_flat: &[Q64Ext],
     r: &[Q64Ext],
+) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
+    flat_eval_transpose_masked_parts(key, kappa, n_polys, alpha_flat, r, None)
+}
+
+/// Prepare `(aks, cur, eq_coeff)` for flat verifier MLE skipping periodic zero-padding columns.
+pub(crate) fn flat_eval_transpose_masked_parts(
+    key: FlatStreamKey,
+    kappa: usize,
+    n_polys: usize,
+    alpha_flat: &[Q64Ext],
+    r: &[Q64Ext],
+    mask: Option<(usize, usize)>,
 ) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
     let log_n = n_polys.trailing_zeros() as usize;
     debug_assert_eq!(alpha_flat.len(), kappa * R128_D);
@@ -1419,7 +1600,10 @@ pub(crate) fn flat_eval_transpose_parts(
     for k in 0..kappa {
         cur[k].copy_from_slice(&alpha_flat[k * R128_D..(k + 1) * R128_D]);
     }
-    let aks = flat_contract_rows_q64(key, kappa, &eq_poly);
+    let aks = match mask {
+        Some((act, st)) if act < st => flat_contract_rows_masked_q64(key, kappa, &eq_poly, act, st),
+        _ => flat_contract_rows_q64(key, kappa, &eq_poly),
+    };
     (aks, cur, eq_coeff)
 }
 
@@ -1431,6 +1615,18 @@ pub(crate) fn flat_eval_transpose_split_parts(
     alpha_left: &[Q64Ext],
     alpha_right: &[Q64Ext],
     r: &[Q64Ext],
+) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
+    flat_eval_transpose_split_masked_parts(key, kappa, n_polys, alpha_left, alpha_right, r, None)
+}
+
+pub(crate) fn flat_eval_transpose_split_masked_parts(
+    key: FlatStreamKey,
+    kappa: usize,
+    n_polys: usize,
+    alpha_left: &[Q64Ext],
+    alpha_right: &[Q64Ext],
+    r: &[Q64Ext],
+    mask: Option<(usize, usize)>,
 ) -> (Vec<[Q64Ext; R128_D]>, Vec<[Q64Ext; R128_D]>, Vec<Q64Ext>) {
     let log_n = n_polys.trailing_zeros() as usize;
     debug_assert!(n_polys >= 2);
@@ -1451,6 +1647,9 @@ pub(crate) fn flat_eval_transpose_split_parts(
     }
     let eq_coeff = build_eq_table_q64_lsb(&r[..R128_LOG_D]);
     let eq_poly = build_eq_table_q64_lsb(&r[R128_LOG_D..r.len() - 1]);
-    let aks = flat_contract_rows_q64(key, kappa, &eq_poly);
+    let aks = match mask {
+        Some((act, st)) if act < st => flat_contract_rows_masked_q64(key, kappa, &eq_poly, act, st),
+        _ => flat_contract_rows_q64(key, kappa, &eq_poly),
+    };
     (aks, cur, eq_coeff)
 }

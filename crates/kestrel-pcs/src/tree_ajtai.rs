@@ -5,8 +5,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::flat_ajtai::{
     FlatStreamKey, FlatWitness, flat_commit_many_cols_i64, flat_commit_many_cols_view,
-    flat_commit_single_i64, flat_eval_transpose_parts, flat_eval_transpose_split_parts,
-    flat_expand_transpose_q64, flat_expand_transpose_split_q64,
+    flat_commit_single_i64, flat_eval_transpose_masked_parts, flat_eval_transpose_parts,
+    flat_eval_transpose_split_masked_parts, flat_eval_transpose_split_parts,
+    flat_expand_transpose_masked_q64, flat_expand_transpose_q64,
+    flat_expand_transpose_split_masked_q64, flat_expand_transpose_split_q64,
 };
 #[cfg(target_arch = "x86_64")]
 use talon_math::arch::avx512::Avx512IfmaToken;
@@ -273,6 +275,45 @@ impl Q64TreeAjtai {
         )
     }
 
+    /// Masked transpose expansion skipping periodic zero-padding columns `j % stride >= active`.
+    pub(crate) fn expand_transpose_masked_q64(
+        &self,
+        alpha_flat: &[Q64Ext],
+        active_in_stride: usize,
+        stride: usize,
+    ) -> Vec<Q64Ext> {
+        flat_expand_transpose_masked_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys,
+            alpha_flat,
+            Some((active_in_stride, stride)),
+        )
+    }
+
+    /// Masked split-root transpose expansion skipping periodic zero-padding columns `j % stride >= active`.
+    pub(crate) fn expand_transpose_split_masked_q64(
+        &self,
+        alpha_left: &[Q64Ext],
+        alpha_right: &[Q64Ext],
+        active_in_stride: usize,
+        stride: usize,
+    ) -> Vec<Q64Ext> {
+        assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+        flat_expand_transpose_split_masked_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys / 2,
+            alpha_left,
+            alpha_right,
+            Some((active_in_stride, stride)),
+        )
+    }
+
     /// Fused Dual-NTT leaf contraction across all `kappa` rows:
     /// computes `sum_{k=0}^{kappa-1} <aks[k] * eq_coeff mod (Y^128+1), cur[k]>`.
     fn eval_leaf_ntt_dot(
@@ -489,6 +530,47 @@ impl Q64TreeAjtai {
             alpha_left,
             alpha_right,
             r,
+        );
+        self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
+    }
+
+    /// Masked verifier MLE skipping periodic zero-padding columns `j % stride >= active`.
+    pub(crate) fn eval_transpose_masked_at_q64(
+        &self,
+        alpha_flat: &[Q64Ext],
+        r: &[Q64Ext],
+        active_in_stride: usize,
+        stride: usize,
+    ) -> Q64Ext {
+        let (aks, cur, eq_coeff) = flat_eval_transpose_masked_parts(
+            self.flat_stream,
+            self.kappa,
+            self.n_polys,
+            alpha_flat,
+            r,
+            Some((active_in_stride, stride)),
+        );
+        self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
+    }
+
+    /// Masked split-root verifier MLE skipping periodic zero-padding columns `j % stride >= active`.
+    pub(crate) fn eval_transpose_split_masked_at_q64(
+        &self,
+        alpha_left: &[Q64Ext],
+        alpha_right: &[Q64Ext],
+        r: &[Q64Ext],
+        active_in_stride: usize,
+        stride: usize,
+    ) -> Q64Ext {
+        assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+        let (aks, cur, eq_coeff) = flat_eval_transpose_split_masked_parts(
+            self.flat_stream,
+            self.kappa,
+            self.n_polys,
+            alpha_left,
+            alpha_right,
+            r,
+            Some((active_in_stride, stride)),
         );
         self.eval_leaf_ntt_dot(&aks, &cur, &eq_coeff)
     }

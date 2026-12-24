@@ -5,18 +5,22 @@ use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_rang
 use talon_math::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
     Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
-    build_eq_table_q64_lsb, eval_eq_q64_lsb, q_add, q_reduce128,
+    build_eq_table_q64_lsb, challenge_q64_ext_vec, eval_eq_q64_lsb, q_add, q_reduce128,
 };
-use talon_math::projections::bin1::{Bin1Proj2Level, Bin1Proj256};
-use talon_math::projections::kane_nelson::KnProjection;
+use talon_math::projections::bin1::{
+    BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256,
+};
+use talon_math::projections::kane_nelson::{KnProjection, absorb_kn_y};
 use talon_math::transcript::{Shake256, Transcript};
 
+use crate::error::VerifyError;
 use crate::flat_ajtai::FlatWitness;
 use crate::gadget::{
-    B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, decompose_i64_b8, eval_eq_bits_q64,
-    eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
+    B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, check_bin1_norm, decompose_i64_b8,
+    eval_eq_bits_q64, eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
+    reconstruct_w_folded_b8,
 };
-use crate::params::KestrelStageParams;
+use crate::params::{KestrelStageLayout, KestrelStageParams};
 use crate::tree_ajtai::Q64SisNode;
 #[cfg(target_arch = "x86_64")]
 use crate::tree_ajtai::shared_ifma_ntt;
@@ -1120,6 +1124,160 @@ pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
     z_hat
 }
 
+/// Direct linear `Bin1` projection certifying `||G_w(w_hat)||_2 <= S_w * beta_w` (CRIT-5),
+/// choosing 1-level `Bin1Proj256` (`S_w = 2.5`) or sublinear 2-level `Bin1Proj2Level` (`S_w = 6`).
+pub(crate) enum Bin1WState {
+    Single(Bin1Proj256, Vec<Q64Ext>),
+    TwoLevel(Box<Bin1Proj2Level>, Vec<Q64Ext>),
+}
+
+/// Borrowed view of [`Bin1WState`] passed into bridge linear builders and verifiers.
+#[derive(Clone, Copy)]
+pub(crate) enum Bin1WProj<'a> {
+    Single(&'a Bin1Proj256, &'a [Q64Ext]),
+    TwoLevel(&'a Bin1Proj2Level, &'a [Q64Ext]),
+}
+
+impl Bin1WState {
+    #[inline]
+    pub(crate) fn as_proj(&self) -> Bin1WProj<'_> {
+        match self {
+            Self::Single(bw, eta) => Bin1WProj::Single(bw, eta),
+            Self::TwoLevel(b2, eta) => Bin1WProj::TwoLevel(b2, eta),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eta(&self) -> &[Q64Ext] {
+        match self {
+            Self::Single(_, eta) | Self::TwoLevel(_, eta) => eta,
+        }
+    }
+}
+
+/// Prover helper: sample & apply `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
+pub(crate) fn prove_stage_y_w(
+    lay: &KestrelStageLayout,
+    w_hat: &[i64],
+    tr: &mut Transcript,
+    is_aux: bool,
+) -> (Option<Bin1WState>, Vec<i64>, u16) {
+    if lay.ell_w <= 1 {
+        return (None, Vec::new(), 0u16);
+    }
+    let w_folded = reconstruct_w_folded_b8(w_hat, lay.r_i, lay.ell_w);
+    let len = lay.r_i * R128_D;
+    let (lbl_y, lbl_eta) = if is_aux {
+        (b"aux_bin1_w_y".as_slice(), b"aux_bin1_w_eta".as_slice())
+    } else {
+        (b"bin1_w_y".as_slice(), b"bin1_w_eta".as_slice())
+    };
+    if lay.y_w_use_2level {
+        let (lbl_pi, lbl_nonce) = if is_aux {
+            (
+                b"aux_bin1_w_2l_pi".as_slice(),
+                b"aux_bin1_w_2l_nonce".as_slice(),
+            )
+        } else {
+            (b"bin1_w_2l_pi".as_slice(), b"bin1_w_2l_nonce".as_slice())
+        };
+        let (b2, yw) =
+            Bin1Proj2Level::sample_and_apply_resampled(tr, lbl_pi, &w_folded, len, len, lay.beta_w);
+        let nonce = b2.nonce;
+        tr.absorb_bytes(lbl_nonce, &nonce.to_le_bytes());
+        absorb_kn_y(lbl_y, &yw, tr);
+        let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
+        (Some(Bin1WState::TwoLevel(Box::new(b2), eta_w)), yw, nonce)
+    } else {
+        let (lbl_pi, lbl_nonce) = if is_aux {
+            (b"aux_bin1_w_pi".as_slice(), b"aux_bin1_w_nonce".as_slice())
+        } else {
+            (b"bin1_w_pi".as_slice(), b"bin1_w_nonce".as_slice())
+        };
+        let (bw, yw) =
+            Bin1Proj256::sample_and_apply_resampled(tr, lbl_pi, &w_folded, len, lay.beta_w);
+        let nonce = bw.nonce;
+        tr.absorb_bytes(lbl_nonce, &nonce.to_le_bytes());
+        absorb_kn_y(lbl_y, &yw, tr);
+        let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
+        (Some(Bin1WState::Single(bw, eta_w)), yw, nonce)
+    }
+}
+
+/// Verifier helper: validate & reconstruct `Pi_w` for `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
+pub(crate) fn verify_stage_y_w(
+    lay: &KestrelStageLayout,
+    y_w: &[i64],
+    y_w_nonce: u16,
+    tr: &mut Transcript,
+    is_aux: bool,
+) -> Result<Option<Bin1WState>, VerifyError> {
+    if lay.ell_w <= 1 {
+        if !y_w.is_empty() || y_w_nonce != 0 {
+            return Err(VerifyError::CommitmentMismatch(
+                "kestrel_reset: unexpected stage y_w for ell_w == 1",
+            ));
+        }
+        return Ok(None);
+    }
+    if y_w.len() != BIN1_OUT {
+        return Err(VerifyError::CommitmentMismatch(
+            "kestrel_reset: stage y_w length mismatch",
+        ));
+    }
+    let len = lay.r_i * R128_D;
+    let (lbl_y, lbl_eta) = if is_aux {
+        (b"aux_bin1_w_y".as_slice(), b"aux_bin1_w_eta".as_slice())
+    } else {
+        (b"bin1_w_y".as_slice(), b"bin1_w_eta".as_slice())
+    };
+    if lay.y_w_use_2level {
+        let (lbl_pi, lbl_nonce) = if is_aux {
+            (
+                b"aux_bin1_w_2l_pi".as_slice(),
+                b"aux_bin1_w_2l_nonce".as_slice(),
+            )
+        } else {
+            (b"bin1_w_2l_pi".as_slice(), b"bin1_w_2l_nonce".as_slice())
+        };
+        let seed1 = tr.challenge_seed(lbl_pi);
+        let seed2 = tr.challenge_seed(lbl_pi);
+        let b2 = Bin1Proj2Level::try_from_seed_and_nonce(seed1, seed2, y_w_nonce, len, len).ok_or(
+            VerifyError::NormBoundExceeded("kestrel_reset: stage y_w nonce exceeds BIN1_MAX_NONCE"),
+        )?;
+        tr.absorb_bytes(lbl_nonce, &y_w_nonce.to_le_bytes());
+        absorb_kn_y(lbl_y, y_w, tr);
+        check_bin1_norm(
+            y_w,
+            lay.beta_w,
+            BIN1_2L_NORM_SQ_NUM,
+            "kestrel_reset: stage Bin1_w_2L norm bound exceeded",
+        )?;
+        let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
+        Ok(Some(Bin1WState::TwoLevel(Box::new(b2), eta_w)))
+    } else {
+        let (lbl_pi, lbl_nonce) = if is_aux {
+            (b"aux_bin1_w_pi".as_slice(), b"aux_bin1_w_nonce".as_slice())
+        } else {
+            (b"bin1_w_pi".as_slice(), b"bin1_w_nonce".as_slice())
+        };
+        let seed_w = tr.challenge_seed(lbl_pi);
+        let bw = Bin1Proj256::try_from_seed_and_nonce(seed_w, y_w_nonce, len).ok_or(
+            VerifyError::NormBoundExceeded("kestrel_reset: stage y_w nonce exceeds BIN1_MAX_NONCE"),
+        )?;
+        tr.absorb_bytes(lbl_nonce, &y_w_nonce.to_le_bytes());
+        absorb_kn_y(lbl_y, y_w, tr);
+        check_bin1_norm(
+            y_w,
+            lay.beta_w,
+            BIN1_NORM_SQ_NUM,
+            "kestrel_reset: stage Bin1_w norm bound exceeded",
+        )?;
+        let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
+        Ok(Some(Bin1WState::Single(bw, eta_w)))
+    }
+}
+
 /// Build the Stage `i` Bridge linear vector (Terms 0–5: `B`, `A`, `Z`, `claim`, `B_z` at `g4`,
 /// and optional direct `Bin1_w * G_w(w_hat)` at `g5`, excluding `W_{i+1}` Term 6 at `g6`)
 /// over `F_{q^2}^{out_polys * 128}`.
@@ -1132,7 +1290,7 @@ pub(crate) fn build_bridge_linear_vec_core(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     gamma: Q64Ext,
 ) -> Vec<Q64Ext> {
     let lay = &st.layout;
@@ -1156,9 +1314,14 @@ pub(crate) fn build_bridge_linear_vec_core(
     // ---- 1. `w_block`: Term 1 (`g1 * A_i^T alpha_a`) + Term 2 (`g2 * eq(r_poly) (x) alpha_z`) + Term 5 (`g5 * Pi_w^T eta_w`) ----
     let a_t_alpha = st.a_tree.expand_transpose_q64(alpha_a);
     let r_scalars = lay.r_i * R128_D;
-    let pi_w_t: Option<Vec<Q64Ext>> = bin1_w.map(|(bw, eta_w)| {
+    let pi_w_t: Option<Vec<Q64Ext>> = bin1_w.map(|proj| {
         let mut buf = vec![Q64Ext::ZERO; r_scalars];
-        bw.add_scaled_transpose_into_q64(&mut buf, eta_w, g5);
+        match proj {
+            Bin1WProj::Single(bw, eta_w) => bw.add_scaled_transpose_into_q64(&mut buf, eta_w, g5),
+            Bin1WProj::TwoLevel(b2, eta_w) => {
+                b2.add_scaled_transpose_into_q64(&mut buf, eta_w, g5);
+            }
+        }
         buf
     });
     let w_off = lay.w_block.offset * R128_D;
@@ -1213,11 +1376,13 @@ pub(crate) fn build_bridge_linear_vec_core(
         },
     );
 
-    // ---- 2b. Optional `tb_block` (`k = kappa_a..kappa`) ----
+    // ---- 2b. Optional `tb_block` (`k = kappa_a..kappa`, skipping zero-padded `kb >= kappa_b` rows!) ----
     if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
+        let act_b = lay.kappa_b * KR_ELL_G;
+        let stride_b = lay.kappa_b_pad * KR_ELL_G;
         let bb_t_alpha = match alpha_b_right {
-            Some(abr) => bb.expand_transpose_split_q64(alpha_b, abr),
-            None => bb.expand_transpose_q64(alpha_b),
+            Some(abr) => bb.expand_transpose_split_masked_q64(alpha_b, abr, act_b, stride_b),
+            None => bb.expand_transpose_masked_q64(alpha_b, act_b, stride_b),
         };
         let tb_off = tb.offset * R128_D;
         let tb_scalars = tb.size * R128_D;
@@ -1290,7 +1455,7 @@ pub(crate) fn build_bridge_linear_vec(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     kn: &KnProjection,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1324,7 +1489,7 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     bin1: &Bin1Proj2Level,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1359,7 +1524,7 @@ pub(crate) fn eval_bridge_linear_at_core(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     gamma: Q64Ext,
 ) -> Q64Ext {
     let lay = &st.layout;
@@ -1412,7 +1577,12 @@ pub(crate) fn eval_bridge_linear_at_core(
 
         let (a_eval, pw_eval_opt) = par_join(
             || st.a_tree.eval_transpose_at_q64(alpha_a, &r_a),
-            || bin1_w.map(|(bw, eta_w)| bw.eval_transpose_at_q64(eta_w, &r_a)),
+            || {
+                bin1_w.map(|proj| match proj {
+                    Bin1WProj::Single(bw, eta_w) => bw.eval_transpose_at_q64(eta_w, &r_a),
+                    Bin1WProj::TwoLevel(b2, eta_w) => b2.eval_transpose_at_q64(eta_w, &r_a),
+                })
+            },
         );
 
         let eq_rho = eval_eq_q64_lsb(r_cur_poly, r_rho);
@@ -1475,9 +1645,11 @@ pub(crate) fn eval_bridge_linear_at_core(
         let mut r_b = Vec::with_capacity(R128_LOG_D + b);
         r_b.extend_from_slice(r_next_coeff);
         r_b.extend_from_slice(&r_next_poly[..b]);
+        let act_b = lay.kappa_b * KR_ELL_G;
+        let stride_b = lay.kappa_b_pad * KR_ELL_G;
         let b_eval = match alpha_b_right {
-            Some(abr) => bb.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
-            None => bb.eval_transpose_at_q64(alpha_b, &r_b),
+            Some(abr) => bb.eval_transpose_split_masked_at_q64(alpha_b, abr, &r_b, act_b, stride_b),
+            None => bb.eval_transpose_masked_at_q64(alpha_b, &r_b, act_b, stride_b),
         };
 
         let eq_k = build_eq_table_q64_lsb(r_k);
@@ -1543,7 +1715,7 @@ pub(crate) fn eval_bridge_linear_at(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     kn: &KnProjection,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
@@ -1582,7 +1754,7 @@ pub(crate) fn eval_bridge_linear_at_bin1_2l(
     alpha_bz: &[Q64Ext],
     alpha_a: &[Q64Ext],
     alpha_z: &[Q64Ext],
-    bin1_w: Option<(&Bin1Proj256, &[Q64Ext])>,
+    bin1_w: Option<Bin1WProj<'_>>,
     bin1: &Bin1Proj2Level,
     eta_next: &[Q64Ext],
     gamma: Q64Ext,

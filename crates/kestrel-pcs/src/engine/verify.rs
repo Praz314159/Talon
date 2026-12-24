@@ -5,15 +5,14 @@ use talon_math::field::q64::{
     Challenge128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D, build_eq_table_q64_lsb, challenge_q64_ext,
     challenge_q64_ext_vec, eval_eq_q64_lsb, verify_deg2_q64,
 };
-use talon_math::projections::bin1::{
-    BIN1_2L_NORM_SQ_NUM, BIN1_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256,
-};
+use talon_math::projections::bin1::{BIN1_2L_NORM_SQ_NUM, BIN1_OUT, Bin1Proj2Level, Bin1Proj256};
 use talon_math::projections::kane_nelson::{KN_OUT, Kn32x32, KnProjection, absorb_kn_y, dot_eta_y};
 use talon_math::transcript::Transcript;
 
 use crate::bridge::{
     absorb_z_polys, eval_bridge_linear_at, eval_bridge_linear_at_bin1_2l,
     eval_bridge_linear_at_core, fold_tail_nodes, fold_tail_zs, hash_q64_nodes, hash_z_polys_q64,
+    verify_stage_y_w,
 };
 use crate::error::VerifyError;
 use crate::gadget::{check_bin1_norm, check_l2_and_linf_bound, is_canon_q64_ext, linf_norm_i64};
@@ -381,38 +380,10 @@ fn verify_inner_impl(
             }
         };
 
-        // CRIT-5: verify direct `Bin1Proj256` on `G_w(w_hat)` when `ell_w > 1`
-        let bin1_w_state = if lay.ell_w > 1 {
-            if st0_proof.y_w.len() != BIN1_OUT {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: stage0 y_w length mismatch",
-                ));
-            }
-            let seed_w = tr.challenge_seed(b"bin1_w_pi");
-            let bw =
-                Bin1Proj256::try_from_seed_and_nonce(seed_w, st0_proof.y_w_nonce, lay.r_i * R128_D)
-                    .ok_or(VerifyError::NormBoundExceeded(
-                        "kestrel_reset: stage0 y_w nonce exceeds BIN1_MAX_NONCE",
-                    ))?;
-            tr.absorb_bytes(b"bin1_w_nonce", &st0_proof.y_w_nonce.to_le_bytes());
-            absorb_kn_y(b"bin1_w_y", &st0_proof.y_w, &mut tr);
-            check_bin1_norm(
-                &st0_proof.y_w,
-                lay.beta_w,
-                BIN1_NORM_SQ_NUM,
-                "kestrel_reset: stage0 Bin1_w norm bound exceeded",
-            )?;
-            let eta_w = challenge_q64_ext_vec(&mut tr, b"bin1_w_eta", BIN1_OUT);
-            Some((bw, eta_w))
-        } else {
-            if !st0_proof.y_w.is_empty() || st0_proof.y_w_nonce != 0 {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: unexpected stage0 y_w for ell_w == 1",
-                ));
-            }
-            None
-        };
-        let bin1_w_pair = bin1_w_state.as_ref().map(|(bw, eta)| (bw, eta.as_slice()));
+        // CRIT-5: verify direct linear `Bin1` projection on `G_w(w_hat)` when `ell_w > 1`
+        let bin1_w_state =
+            verify_stage_y_w(lay, &st0_proof.y_w, st0_proof.y_w_nonce, &mut tr, false)?;
+        let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_b_right = if split_right_root.is_some() {
@@ -441,8 +412,8 @@ fn verify_inner_impl(
         let mut rhs = b_rhs
             .add(g3.mul(cur_claim))
             .add(g4.mul(st0_proof.u_z.dot_q64_ext(&alpha_bz)));
-        if let Some((_, eta_w)) = &bin1_w_state {
-            rhs = rhs.add(g5.mul(dot_eta_y(eta_w, &st0_proof.y_w)));
+        if let Some(s) = &bin1_w_state {
+            rhs = rhs.add(g5.mul(dot_eta_y(s.eta(), &st0_proof.y_w)));
         }
         match &next_proj {
             NextProj::None => {}
@@ -699,38 +670,10 @@ pub(crate) fn verify_remaining_stages_and_tail(
             }
         };
 
-        // CRIT-5: verify direct `Bin1Proj256` on `G_w(w_hat)` when `ell_w > 1`
-        let bin1_w_state = if lay.ell_w > 1 {
-            if st_proof.y_w.len() != BIN1_OUT {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: stage y_w length mismatch",
-                ));
-            }
-            let seed_w = tr.challenge_seed(b"bin1_w_pi");
-            let bw =
-                Bin1Proj256::try_from_seed_and_nonce(seed_w, st_proof.y_w_nonce, lay.r_i * R128_D)
-                    .ok_or(VerifyError::NormBoundExceeded(
-                        "kestrel_reset: stage y_w nonce exceeds BIN1_MAX_NONCE",
-                    ))?;
-            tr.absorb_bytes(b"bin1_w_nonce", &st_proof.y_w_nonce.to_le_bytes());
-            absorb_kn_y(b"bin1_w_y", &st_proof.y_w, &mut tr);
-            check_bin1_norm(
-                &st_proof.y_w,
-                lay.beta_w,
-                BIN1_NORM_SQ_NUM,
-                "kestrel_reset: stage Bin1_w norm bound exceeded",
-            )?;
-            let eta_w = challenge_q64_ext_vec(&mut tr, b"bin1_w_eta", BIN1_OUT);
-            Some((bw, eta_w))
-        } else {
-            if !st_proof.y_w.is_empty() || st_proof.y_w_nonce != 0 {
-                return Err(VerifyError::CommitmentMismatch(
-                    "kestrel_reset: unexpected stage y_w for ell_w == 1",
-                ));
-            }
-            None
-        };
-        let bin1_w_pair = bin1_w_state.as_ref().map(|(bw, eta)| (bw, eta.as_slice()));
+        // CRIT-5: verify direct linear `Bin1` projection on `G_w(w_hat)` when `ell_w > 1`
+        let bin1_w_state =
+            verify_stage_y_w(lay, &st_proof.y_w, st_proof.y_w_nonce, &mut tr, false)?;
+        let bin1_w_pair = bin1_w_state.as_ref().map(|s| s.as_proj());
 
         let alpha_b = challenge_q64_ext_vec(&mut tr, b"alpha_b", lay.kappa * R128_D);
         let alpha_bz = challenge_q64_ext_vec(&mut tr, b"alpha_bz", lay.kappa_z * R128_D);
@@ -747,8 +690,8 @@ pub(crate) fn verify_remaining_stages_and_tail(
             .dot_q64_ext(&alpha_b)
             .add(g3.mul(cur_claim))
             .add(g4.mul(st_proof.u_z.dot_q64_ext(&alpha_bz)));
-        if let Some((_, eta_w)) = &bin1_w_state {
-            rhs = rhs.add(g5.mul(dot_eta_y(eta_w, &st_proof.y_w)));
+        if let Some(s) = &bin1_w_state {
+            rhs = rhs.add(g5.mul(dot_eta_y(s.eta(), &st_proof.y_w)));
         }
         match &next_proj {
             NextProj::None => {}
