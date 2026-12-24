@@ -26,11 +26,13 @@ use peregrine::{
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
-use talon_math::field::f2_162::{F2_162, eval_mle_f2_162_lsb};
+use talon_math::field::f2_162::{F2_162, build_eq_table_f2_162_lsb, eval_mle_f2_162_lsb};
 use talon_math::field::q64::{
     Q64_P, Q64Ext, eval_mle_i8_q64_lsb, eval_mle_i32_q64_lsb, eval_mle_i64_q64_lsb,
 };
-use talon_math::ring::s648::{has_avx512bw, pack_witness_f2_to_s648};
+use talon_math::ring::s648::{
+    has_avx512bw, pack_4_f2_162_to_s648_bytes, unpack_s648_bytes_to_4_f2_162,
+};
 use talon_math::transcript::FastPrng;
 
 struct Cli {
@@ -411,14 +413,51 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
 ) {
     let seed = [0x42u8; 32];
     let params = KestrelBinParams::<KAPPA_S, NP>::setup_with_tail_mode(mu, profile, &seed, tail);
-    let mut prng = FastPrng::from_seed(&seed, 777 + mu as u64);
-    let w1: Vec<F2_162> = (0..params.layout.n_elems)
-        .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
-        .collect();
+    let mut prng = FastPrng::from_seed(&seed, 1777 + mu as u64);
     let r_query: Vec<F2_162> = (0..mu)
         .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
         .collect();
-    let claim = eval_mle_f2_162_lsb(&w1, &r_query);
+    let (w1_opt, w1_pk_opt, claim) = if packed {
+        let mut prng_w = FastPrng::from_seed(&seed, 777 + mu as u64);
+        let n_s = params.layout.n_s;
+        let m_s = params.layout.m_s;
+        let r_s = params.layout.r_s;
+        let mut pk = Vec::with_capacity(n_s);
+        for _ in 0..n_s {
+            let quad = [
+                F2_162::from_limbs(prng_w.next_u64(), prng_w.next_u64(), prng_w.next_u64()),
+                F2_162::from_limbs(prng_w.next_u64(), prng_w.next_u64(), prng_w.next_u64()),
+                F2_162::from_limbs(prng_w.next_u64(), prng_w.next_u64(), prng_w.next_u64()),
+                F2_162::from_limbs(prng_w.next_u64(), prng_w.next_u64(), prng_w.next_u64()),
+            ];
+            pk.push(pack_4_f2_162_to_s648_bytes(&quad));
+        }
+        let eq_row = build_eq_table_f2_162_lsb(&r_query[..2 + params.layout.log_r_s]);
+        let eq_col = build_eq_table_f2_162_lsb(&r_query[2 + params.layout.log_r_s..]);
+        let mut cl = F2_162::ZERO;
+        for (j, &ec) in eq_col.iter().enumerate().take(m_s) {
+            let col = &pk[j * r_s..(j + 1) * r_s];
+            let mut acc = F2_162::ZERO;
+            for (rho, bytes) in col.iter().enumerate() {
+                let q = unpack_s648_bytes_to_4_f2_162(bytes);
+                let base = rho * 4;
+                for u in 0..4 {
+                    if !q[u].is_zero() {
+                        acc = acc.add(q[u].mul(eq_row[base + u]));
+                    }
+                }
+            }
+            cl = cl.add(acc.mul(ec));
+        }
+        (None, Some(pk), cl)
+    } else {
+        let mut prng_w = FastPrng::from_seed(&seed, 777 + mu as u64);
+        let w1: Vec<F2_162> = (0..params.layout.n_elems)
+            .map(|_| F2_162::from_limbs(prng_w.next_u64(), prng_w.next_u64(), prng_w.next_u64()))
+            .collect();
+        let cl = eval_mle_f2_162_lsb(&w1, &r_query);
+        (Some(w1), None, cl)
+    };
 
     let bits = params.total_bits();
     let mb = (bits as f64) / (8.0 * 1e6);
@@ -472,10 +511,10 @@ fn run_bin_case<const KAPPA_S: usize, const NP: usize>(
         );
     };
 
-    run_one(tag, BinaryWitness::F2Slice(&w1));
-    if packed {
-        let w1_pk = pack_witness_f2_to_s648(&w1);
+    if let Some(w1_pk) = w1_pk_opt {
         run_one(&format!("{tag}*"), BinaryWitness::PackedS648(&w1_pk));
+    } else if let Some(w1) = w1_opt {
+        run_one(tag, BinaryWitness::F2Slice(&w1));
     }
 }
 

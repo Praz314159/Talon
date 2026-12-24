@@ -3,10 +3,8 @@
 
 use kestrel_pcs::{KestrelProof, Q64SisNode};
 use talon_math::error::WireError;
-use talon_math::field::f2_162::{F2_162, F2_162_WIRE_BYTES, R162_D};
 use talon_math::field::q64::{Q64Ext, SumcheckProofDeg2Q64};
 use talon_math::projections::bin1::BIN1_OUT;
-use talon_math::ring::s648::S648_D;
 use talon_math::wire::{ByteReader, ByteWriter};
 
 use crate::error::VerifyError;
@@ -14,7 +12,7 @@ use crate::protocol::{KestrelBinCommitment, KestrelBinParams, KestrelBinProof};
 
 const WIRE_MAGIC_BIN_COMMIT: u8 = 0x42; // 'B'
 const WIRE_MAGIC_BIN_PROOF: u8 = 0x46; // 'F'
-const WIRE_VERSION: u8 = 0x02;
+const WIRE_VERSION: u8 = 0x03;
 
 impl KestrelBinCommitment {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -47,21 +45,13 @@ impl KestrelBinCommitment {
 impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
     /// Serialize this opening proof into canonical compact bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = ByteWriter::with_capacity(140 * 1024);
+        let mut w = ByteWriter::with_capacity(96 * 1024);
         w.write_u8(WIRE_MAGIC_BIN_PROOF);
         w.write_u8(WIRE_VERSION);
         w.write_u8(KAPPA_S as u8);
         w.write_u8(NP as u8);
 
-        for &zj in &self.z1 {
-            w.write_bytes(&zj.to_wire_bytes());
-        }
-        for ps in 0..NP {
-            for k in 0..KAPPA_S {
-                w.write_packed_i64_fixed(&self.q_quot[ps][k]);
-            }
-        }
-        w.write_packed_i64_fixed(&self.s_lift);
+        self.u_z.write_to(&mut w);
         self.u_right.write_to(&mut w);
         w.write_bytes(&self.y_t_nonce.to_le_bytes());
         w.write_golomb_rice_i64_fixed(&self.y_t_bin1);
@@ -79,6 +69,7 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         params: &KestrelBinParams<KAPPA_S, NP>,
     ) -> Result<Self, VerifyError> {
         let lay = &params.layout;
+        let kappa_z = params.b_z.kappa;
         let kappa2 = params.stage2.commit_kappa();
         let mut r = ByteReader::new(bytes);
 
@@ -98,25 +89,7 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
             ));
         }
 
-        let mut z1 = Vec::with_capacity(lay.m_s);
-        for _ in 0..lay.m_s {
-            let raw = r.read_bytes(F2_162_WIRE_BYTES)?;
-            let arr: [u8; F2_162_WIRE_BYTES] = raw.try_into().unwrap();
-            z1.push(F2_162::from_wire_bytes(&arr)?);
-        }
-
-        let mut q_quot = [[[0i64; S648_D]; KAPPA_S]; NP];
-        for ps in 0..NP {
-            for k in 0..KAPPA_S {
-                let v = r.read_packed_i64_fixed(S648_D)?;
-                q_quot[ps][k].copy_from_slice(&v);
-            }
-        }
-
-        let s_vec = r.read_packed_i64_fixed(R162_D)?;
-        let mut s_lift = [0i64; R162_D];
-        s_lift.copy_from_slice(&s_vec);
-
+        let u_z = Q64SisNode::read_from(&mut r, kappa_z)?;
         let u_right = Q64SisNode::read_from(&mut r, kappa2)?;
         let tn = r.read_bytes(2)?;
         let y_t_nonce = u16::from_le_bytes([tn[0], tn[1]]);
@@ -130,9 +103,7 @@ impl<const KAPPA_S: usize, const NP: usize> KestrelBinProof<KAPPA_S, NP> {
         r.finish()?;
 
         Ok(Self {
-            z1,
-            q_quot,
-            s_lift,
+            u_z,
             u_right,
             y_t_nonce,
             y_t_bin1,
