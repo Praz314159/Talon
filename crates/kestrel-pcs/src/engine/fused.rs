@@ -267,7 +267,7 @@ pub fn fused_effective_params<'a>(
     let mut stages = Vec::with_capacity(1 + next.stages.len());
     stages.push(st0);
     stages.extend(next.stages.iter().cloned());
-    Some(Cow::Owned(KestrelParams {
+    let mut combined = KestrelParams {
         profile: main_params.profile,
         tail_mode: main_params.tail_mode,
         kn2_threshold: main_params.kn2_threshold,
@@ -280,7 +280,10 @@ pub fn fused_effective_params<'a>(
         compact32_tail: next.compact32_tail.clone(),
         ultra_tail: next.ultra_tail.clone(),
         stage1_kn_beta: None,
-    }))
+        cached_params_digest: [0u8; 32],
+    };
+    combined.refresh_params_digest();
+    Some(Cow::Owned(combined))
 }
 
 /// Deterministically plan aligned non-overlapping slots for auxiliary commitments inside the

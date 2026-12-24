@@ -332,7 +332,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
             eta4_0[3][i] as i64,
         ];
     }
-    let use_nibble = n_scalars <= 262_144;
+    let use_nibble = n_scalars < 2048;
     let nib_luts = if use_nibble {
         Bin1Proj256::build_eta_nibble_luts(&eta_t)
     } else {
@@ -433,11 +433,94 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
         ]
     }
 
+    let mut carry_out_b5 = vec![0usize; if limb_bits == 5 { 2048 } else { 0 }];
+    let (limb_lut5_c0, limb_lut5_c1) = if limb_bits == 5 {
+        let mut c0_luts = vec![[[0i64; ULTRA_LIFTS]; 2048]; 6];
+        let mut c1_luts = vec![[[0i64; ULTRA_LIFTS]; 2048]; 6];
+        for idx in 0..2048usize {
+            let cin = (idx >> 10) as i64;
+            let chunk10 = (idx & 0x3FF) as i64;
+            let v = chunk10 + cin;
+            let d_lo = (v << 59) >> 59;
+            let v1 = (v - d_lo) >> 5;
+            let d_hi = (v1 << 59) >> 59;
+            carry_out_b5[idx] = ((v1 - d_hi) >> 5) as usize;
+            for k in 0..6 {
+                let r0_lo = rho_t[2 * k];
+                let r0_hi = rho_t[2 * k + 1];
+                let r1_lo = rho_t[limbs_per_coord + 2 * k];
+                let r1_hi = rho_t[limbs_per_coord + 2 * k + 1];
+                for b in 0..ULTRA_LIFTS {
+                    c0_luts[k][idx][b] = r0_lo[b] * d_lo + r0_hi[b] * d_hi;
+                    c1_luts[k][idx][b] = r1_lo[b] * d_lo + r1_hi[b] * d_hi;
+                }
+            }
+        }
+        (c0_luts, c1_luts)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let rho_top_c0 = if limb_bits == 5 {
+        rho_t[12]
+    } else {
+        [0; ULTRA_LIFTS]
+    };
+    let rho_top_c1 = if limb_bits == 5 {
+        rho_t[limbs_per_coord + 12]
+    } else {
+        [0; ULTRA_LIFTS]
+    };
+
+    #[inline(always)]
+    fn eval_b5_lut(
+        val_q64: u64,
+        luts: &[[[i64; 4]; 2048]],
+        carry_out: &[usize],
+        rho_top: [i64; 4],
+    ) -> [i64; 4] {
+        let rem: i64 = if val_q64 <= Q64_P / 2 {
+            val_q64 as i64
+        } else {
+            -((Q64_P - val_q64) as i64)
+        };
+        let u = rem as u64;
+        let i0 = (u & 0x3FF) as usize;
+        let a0 = luts[0][i0];
+        let c1 = carry_out[i0];
+        let i1 = (c1 << 10) | (((u >> 10) & 0x3FF) as usize);
+        let a1 = luts[1][i1];
+        let c2 = carry_out[i1];
+        let i2 = (c2 << 10) | (((u >> 20) & 0x3FF) as usize);
+        let a2 = luts[2][i2];
+        let c3 = carry_out[i2];
+        let i3 = (c3 << 10) | (((u >> 30) & 0x3FF) as usize);
+        let a3 = luts[3][i3];
+        let c4 = carry_out[i3];
+        let i4 = (c4 << 10) | (((u >> 40) & 0x3FF) as usize);
+        let a4 = luts[4][i4];
+        let c5 = carry_out[i4];
+        let i5 = (c5 << 10) | (((u >> 50) & 0x3FF) as usize);
+        let a5 = luts[5][i5];
+        let c6 = carry_out[i5] as i64;
+        let d12 = (rem >> 60) + c6;
+        [
+            (a0[0] + a1[0] + a2[0]) + (a3[0] + a4[0] + a5[0]) + rho_top[0] * d12,
+            (a0[1] + a1[1] + a2[1]) + (a3[1] + a4[1] + a5[1]) + rho_top[1] * d12,
+            (a0[2] + a1[2] + a2[2]) + (a3[2] + a4[2] + a5[2]) + rho_top[2] * d12,
+            (a0[3] + a1[3] + a2[3]) + (a3[3] + a4[3] + a5[3]) + rho_top[3] * d12,
+        ]
+    }
+
+    let eq64_lo_c0: [u64; R64_D] = std::array::from_fn(|t| eq64_lo[t].c0);
+    let eq64_lo_c1: [u64; R64_D] = std::array::from_fn(|t| eq64_lo[t].c1);
+
     let eval_range = |p_lo: usize, p_hi: usize| -> Q32Ext8 {
         if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
             let mut poly_acc_u64 = [[[0u64; 8]; ULTRA_LIFTS]; R64_D];
             let mut dot_buf = [[0i64; 4]; 1024];
             let mut tot_buf = [[0i64; 4]; R64_D];
+            let mut phi_c0 = [0u64; R64_D];
+            let mut phi_c1 = [0u64; R64_D];
             let mut d0 = [0i64; 16];
             let mut d1 = [0i64; 16];
             let mut p = p_lo;
@@ -468,12 +551,29 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                     let q64_h = eq64_hi[p + bp];
                     let eqp = eq_active[p + bp];
                     let off = bp * R64_D;
+                    avx.q64ext_mul_scalar_64(
+                        q64_h,
+                        &eq64_lo_c0,
+                        &eq64_lo_c1,
+                        &mut phi_c0,
+                        &mut phi_c1,
+                    );
                     for t in 0..R64_D {
-                        let phi = q64_h.mul(eq64_lo[t]);
                         let b_dot = dot_buf[off + t];
                         tot_buf[t] = if limb_bits == 4 {
-                            let l0 = eval_b4_lut(phi.c0, &limb_lut_c0, &carry_out);
-                            let l1 = eval_b4_lut(phi.c1, &limb_lut_c1, &carry_out);
+                            let l0 = eval_b4_lut(phi_c0[t], &limb_lut_c0, &carry_out);
+                            let l1 = eval_b4_lut(phi_c1[t], &limb_lut_c1, &carry_out);
+                            [
+                                b_dot[0] + l0[0] + l1[0],
+                                b_dot[1] + l0[1] + l1[1],
+                                b_dot[2] + l0[2] + l1[2],
+                                b_dot[3] + l0[3] + l1[3],
+                            ]
+                        } else if limb_bits == 5 {
+                            let l0 =
+                                eval_b5_lut(phi_c0[t], &limb_lut5_c0, &carry_out_b5, rho_top_c0);
+                            let l1 =
+                                eval_b5_lut(phi_c1[t], &limb_lut5_c1, &carry_out_b5, rho_top_c1);
                             [
                                 b_dot[0] + l0[0] + l1[0],
                                 b_dot[1] + l0[1] + l1[1],
@@ -481,8 +581,8 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                                 b_dot[3] + l0[3] + l1[3],
                             ]
                         } else {
-                            decompose_q64_limbs(phi.c0, limb_bits, &mut d0);
-                            decompose_q64_limbs(phi.c1, limb_bits, &mut d1);
+                            decompose_q64_limbs(phi_c0[t], limb_bits, &mut d0);
+                            decompose_q64_limbs(phi_c1[t], limb_bits, &mut d1);
                             let mut acc_l = b_dot;
                             for a in 0..limbs_per_coord {
                                 let v0 = d0[a];
@@ -562,6 +662,15 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                     let tot_v = if limb_bits == 4 {
                         let l0 = eval_b4_lut(phi.c0, &limb_lut_c0, &carry_out);
                         let l1 = eval_b4_lut(phi.c1, &limb_lut_c1, &carry_out);
+                        [
+                            b_dot[0] + l0[0] + l1[0],
+                            b_dot[1] + l0[1] + l1[1],
+                            b_dot[2] + l0[2] + l1[2],
+                            b_dot[3] + l0[3] + l1[3],
+                        ]
+                    } else if limb_bits == 5 {
+                        let l0 = eval_b5_lut(phi.c0, &limb_lut5_c0, &carry_out_b5, rho_top_c0);
+                        let l1 = eval_b5_lut(phi.c1, &limb_lut5_c1, &carry_out_b5, rho_top_c1);
                         [
                             b_dot[0] + l0[0] + l1[0],
                             b_dot[1] + l0[1] + l1[1],
@@ -986,4 +1095,99 @@ pub(crate) fn eval_ultra_bridge_linear_at(
     );
 
     term_b.add(term_bin1).add(term_a_rest).add(term_bw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talon_math::ring::r64_q32::gadget_decompose_q64_b5;
+    use talon_math::transcript::FastPrng;
+
+    #[test]
+    fn test_ultra_limb_bits_5_lut_bit_exact() {
+        let mut prng = FastPrng::from_seed(&[0x55u8; 32], 19);
+        let mut rho_t = [[0i64; ULTRA_LIFTS]; 13];
+        for r in &mut rho_t {
+            for b in r.iter_mut() {
+                *b = (prng.next_u64() % (Q32_P as u64)) as i64;
+            }
+        }
+        let mut carry_out_b5 = vec![0usize; 2048];
+        let mut luts = vec![[[0i64; ULTRA_LIFTS]; 2048]; 6];
+        for idx in 0..2048usize {
+            let cin = (idx >> 10) as i64;
+            let chunk10 = (idx & 0x3FF) as i64;
+            let v = chunk10 + cin;
+            let d_lo = (v << 59) >> 59;
+            let v1 = (v - d_lo) >> 5;
+            let d_hi = (v1 << 59) >> 59;
+            carry_out_b5[idx] = ((v1 - d_hi) >> 5) as usize;
+            for k in 0..6 {
+                for b in 0..ULTRA_LIFTS {
+                    luts[k][idx][b] = rho_t[2 * k][b] * d_lo + rho_t[2 * k + 1][b] * d_hi;
+                }
+            }
+        }
+        let edges = [
+            0u64,
+            1,
+            15,
+            16,
+            31,
+            32,
+            1023,
+            1024,
+            Q64_P / 2,
+            Q64_P / 2 + 1,
+            Q64_P - 1,
+            Q64_P - 16,
+            Q64_P - 1024,
+            (1u64 << 60) - 1,
+            1u64 << 60,
+            Q64_P - (1u64 << 60),
+        ];
+        for idx in 0..5000usize {
+            let val = if idx < edges.len() {
+                edges[idx]
+            } else {
+                prng.next_u64() % Q64_P
+            };
+            let rem: i64 = if val <= Q64_P / 2 {
+                val as i64
+            } else {
+                -((Q64_P - val) as i64)
+            };
+            let u = rem as u64;
+            let i0 = (u & 0x3FF) as usize;
+            let a0 = luts[0][i0];
+            let c1 = carry_out_b5[i0];
+            let i1 = (c1 << 10) | (((u >> 10) & 0x3FF) as usize);
+            let a1 = luts[1][i1];
+            let c2 = carry_out_b5[i1];
+            let i2 = (c2 << 10) | (((u >> 20) & 0x3FF) as usize);
+            let a2 = luts[2][i2];
+            let c3 = carry_out_b5[i2];
+            let i3 = (c3 << 10) | (((u >> 30) & 0x3FF) as usize);
+            let a3 = luts[3][i3];
+            let c4 = carry_out_b5[i3];
+            let i4 = (c4 << 10) | (((u >> 40) & 0x3FF) as usize);
+            let a4 = luts[4][i4];
+            let c5 = carry_out_b5[i4];
+            let i5 = (c5 << 10) | (((u >> 50) & 0x3FF) as usize);
+            let a5 = luts[5][i5];
+            let c6 = carry_out_b5[i5] as i64;
+            let d12 = (rem >> 60) + c6;
+            let got: [i64; ULTRA_LIFTS] = std::array::from_fn(|b| {
+                (a0[b] + a1[b] + a2[b]) + (a3[b] + a4[b] + a5[b]) + rho_t[12][b] * d12
+            });
+            let digs = gadget_decompose_q64_b5(val, Q64_P);
+            let mut exp = [0i64; ULTRA_LIFTS];
+            for a in 0..13 {
+                for b in 0..ULTRA_LIFTS {
+                    exp[b] += rho_t[a][b] * digs[a];
+                }
+            }
+            assert_eq!(got, exp, "eval_b5_lut mismatch for val={val:#x}");
+        }
+    }
 }

@@ -69,6 +69,64 @@ unsafe fn fill_wds_avx512(k0: u64, w_off: u64, start: usize, len: usize, wds: &m
     }
 }
 
+/// Public 8-wide AVX-512 `Bin1Proj256` word generator for precomputing shared `p1` hash words once.
+#[target_feature(enable = "avx512f,avx512dq")]
+pub unsafe fn avx512_bin1_fill_wds(k0: u64, w_off: u64, start: usize, len: usize, wds: &mut [u64]) {
+    unsafe {
+        fill_wds_avx512(k0, w_off, start, len, wds);
+    }
+}
+
+/// AVX-512 + 32 KiB L1-fit 4-LUT half-pass block evaluation from precomputed `wds[8][len]` (`len <= 1024`).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn avx512_bin1_eval_block_dots_l1_from_wds(
+    wds: &[&[u64]; 8],
+    luts: &[[[i64; 4]; 256]],
+    acc: &mut [[i64; 4]],
+) {
+    let len = wds[0].len();
+    debug_assert!(len <= 1024 && acc.len() >= len);
+    unsafe {
+        for slot in &mut acc[..len] {
+            *slot = [0; 4];
+        }
+        for wi in 0..8 {
+            let wd_sl = wds[wi];
+            let l0 = luts[wi * 8].as_ptr();
+            let l1 = luts[wi * 8 + 1].as_ptr();
+            let l2 = luts[wi * 8 + 2].as_ptr();
+            let l3 = luts[wi * 8 + 3].as_ptr();
+            for j in 0..len {
+                let wd = *wd_sl.get_unchecked(j);
+                let v0 = _mm256_loadu_si256(l0.add((wd & 0xFF) as usize) as *const __m256i);
+                let v1 = _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
+                let v2 = _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
+                let v3 = _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
+                let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
+                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
+                let cur = _mm256_loadu_si256(dst);
+                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
+            }
+
+            let l4 = luts[wi * 8 + 4].as_ptr();
+            let l5 = luts[wi * 8 + 5].as_ptr();
+            let l6 = luts[wi * 8 + 6].as_ptr();
+            let l7 = luts[wi * 8 + 7].as_ptr();
+            for j in 0..len {
+                let wd = *wd_sl.get_unchecked(j);
+                let v4 = _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
+                let v5 = _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
+                let v6 = _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
+                let v7 = _mm256_loadu_si256(l7.add((wd >> 56) as usize) as *const __m256i);
+                let sum = _mm256_add_epi64(_mm256_add_epi64(v4, v5), _mm256_add_epi64(v6, v7));
+                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
+                let cur = _mm256_loadu_si256(dst);
+                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
+            }
+        }
+    }
+}
+
 /// AVX-512 + 32 KiB L1-fit 4-LUT half-pass block evaluation of `(J^T eta)[start..start+len]` (`len <= 1024`).
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn avx512_bin1_eval_block_dots_l1(
@@ -177,9 +235,10 @@ pub unsafe fn avx512_bin1_eval_block_dots_nibble_l1(
 }
 
 /// Accumulate one 64-coefficient polynomial (`vals[t][b] * eqp[0..8] mod Q32_P`, where
-/// `Q32_P = 2^32 - 527`) into `acc[64][4][8]` using 8-wide AVX-512 `_mm512_mul_epu32` +
-/// 1-step Crandall fold (`lo + 527 * hi < 2^41.1`, supporting `> 7M` polys in `u64` with zero overflow!).
-#[target_feature(enable = "avx512f")]
+/// `Q32_P = 2^32 - 527`) into `acc[64][4][8]` using branchless 4-lane AVX-512 signed Crandall
+/// reduction + 8-wide `_mm512_mul_epu32` + 1-step Crandall fold (`lo + 527 * hi < 2^41.1`,
+/// supporting `> 7M` polys in `u64` with zero overflow!).
+#[target_feature(enable = "avx512f,avx512vl")]
 pub unsafe fn avx512_acc_q32_ext8_poly(
     vals: &[[i64; 4]],
     lim: usize,
@@ -199,12 +258,34 @@ pub unsafe fn avx512_acc_q32_ext8_poly(
             eqp[0] as i64,
         );
         let mask32 = _mm512_set1_epi64(0xFFFF_FFFFu64 as i64);
-        let v527 = _mm512_set1_epi64(527);
+        let v527 = _mm512_set1_epi64(Q32_C as i64);
+        let zero256 = _mm256_setzero_si256();
+        let mask32_256 = _mm256_set1_epi64x(0xFFFF_FFFFu64 as i64);
+        let v527_256 = _mm256_set1_epi64x(Q32_C as i64);
+        let vp_256 = _mm256_set1_epi64x(Q32_P64 as i64);
+        let mut r4 = [0u64; 4];
+
         for t in 0..lim {
-            let row = *vals.get_unchecked(t);
+            let vv = _mm256_loadu_si256(vals.as_ptr().add(t) as *const __m256i);
+            let is_neg = _mm256_cmplt_epi64_mask(vv, zero256);
+            let av = _mm256_abs_epi64(vv);
+            let t1 = _mm256_add_epi64(
+                _mm256_and_si256(av, mask32_256),
+                _mm256_mul_epu32(_mm256_srli_epi64(av, 32), v527_256),
+            );
+            let r1 = _mm256_add_epi64(
+                _mm256_and_si256(t1, mask32_256),
+                _mm256_mul_epu32(_mm256_srli_epi64(t1, 32), v527_256),
+            );
+            let ge = _mm256_cmpge_epu64_mask(r1, vp_256);
+            let mut rc = _mm256_mask_sub_epi64(r1, ge, r1, vp_256);
+            let nz = _mm256_cmpneq_epi64_mask(rc, zero256);
+            rc = _mm256_mask_sub_epi64(rc, is_neg & nz, vp_256, rc);
+            _mm256_storeu_si256(r4.as_mut_ptr() as *mut __m256i, rc);
+
             let acc_t = acc.get_unchecked_mut(t);
             for b in 0..4 {
-                let vb = _mm512_set1_epi64(q32_from_i64(row[b]) as i64);
+                let vb = _mm512_set1_epi64(r4[b] as i64);
                 let prod = _mm512_mul_epu32(vb, ve);
                 let lo = _mm512_and_si512(prod, mask32);
                 let hi = _mm512_srli_epi64(prod, 32);
@@ -838,25 +919,28 @@ pub unsafe fn avx512_q32ext8_sc_fold_slice(
     }
 }
 
-/// AVX-512 deferred `Q32Ext8` dot product across 8 slots for `Q32TruncatedTreeAjtai::eval_transpose_weights_k0`:
-/// computes `[sum_{j=0}^{len-1} weights[j] * a_row[j][s] for s in 0..8]` with zero `u128` inside the loop!
+/// AVX-512 contiguous SoA deferred `Q32Ext8` dot product across 8 slots for
+/// `Q32TruncatedTreeAjtai::eval_transpose_weights_k0`: `a_row_soa` is laid out as
+/// `[8][row_stride]` so every slot `s` streams contiguously (`32 B` stride, zero cache-line waste!).
 #[target_feature(enable = "avx512f")]
-pub unsafe fn avx512_q32ext8_eval_row_slots(
+pub unsafe fn avx512_q32ext8_eval_row_slots_soa(
     weights: &[Q32Ext8],
-    a_row: &[[Q32Ext8; 8]],
+    a_row_soa: &[Q32Ext8],
+    row_stride: usize,
 ) -> [Q32Ext8; 8] {
-    let len = weights.len().min(a_row.len());
-    debug_assert!(len <= 4_000_000);
+    let len = weights.len().min(row_stride);
+    debug_assert!(a_row_soa.len() >= 8 * row_stride && len <= 4_000_000);
     unsafe {
         let v527 = _mm512_set1_epi64(Q32_C as i64);
         let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
         let mut out = [Q32Ext8::ZERO; 8];
         for s in 0..8 {
+            let a_slot = &a_row_soa[s * row_stride..s * row_stride + len];
             let mut acc = [_mm512_setzero_si512(); 8];
             for j in 0..len {
                 let w = weights.get_unchecked(j);
                 let vb = _mm512_cvtepu32_epi64(_mm256_loadu_si256(
-                    a_row.get_unchecked(j)[s].c.as_ptr() as *const __m256i,
+                    a_slot.get_unchecked(j).c.as_ptr() as *const __m256i,
                 ));
                 for i in 0..8 {
                     let p = _mm512_mul_epu32(_mm512_set1_epi64(w.c[i] as i64), vb);
@@ -879,4 +963,158 @@ pub unsafe fn avx512_q32ext8_eval_row_slots(
         }
         out
     }
+}
+
+/// AVX-512IFMA (`vpmadd52lo/hi`) contiguous SoA `Q32Ext8` dot product across 8 slots:
+/// 2 IFMA instructions per `(j, i)` (3× fewer instructions than non-IFMA Crandall fold!),
+/// flushing into exact `u128` convolution accumulators once every 2048 elements (`< 2^63` max).
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub unsafe fn avx512_ifma_q32ext8_eval_row_slots_soa(
+    weights: &[Q32Ext8],
+    a_row_soa: &[Q32Ext8],
+    row_stride: usize,
+) -> [Q32Ext8; 8] {
+    let len = weights.len().min(row_stride);
+    debug_assert!(a_row_soa.len() >= 8 * row_stride);
+    const FLUSH: usize = 2048;
+    unsafe {
+        let mut out = [Q32Ext8::ZERO; 8];
+        let mut tmp_lo = [0u64; 8];
+        let mut tmp_hi = [0u64; 8];
+        for s in 0..8 {
+            let a_slot = &a_row_soa[s * row_stride..s * row_stride + len];
+            let mut conv = [0u128; 15];
+            let mut off = 0usize;
+            while off < len {
+                let end = (off + FLUSH).min(len);
+                let mut acc_lo = [_mm512_setzero_si512(); 8];
+                let mut acc_hi = [_mm512_setzero_si512(); 8];
+                for j in off..end {
+                    let w = weights.get_unchecked(j);
+                    let vb = _mm512_cvtepu32_epi64(_mm256_loadu_si256(
+                        a_slot.get_unchecked(j).c.as_ptr() as *const __m256i,
+                    ));
+                    for i in 0..8 {
+                        let vw = _mm512_set1_epi64(w.c[i] as i64);
+                        acc_lo[i] = _mm512_madd52lo_epu64(acc_lo[i], vw, vb);
+                        acc_hi[i] = _mm512_madd52hi_epu64(acc_hi[i], vw, vb);
+                    }
+                }
+                for i in 0..8 {
+                    _mm512_storeu_si512(tmp_lo.as_mut_ptr() as *mut __m512i, acc_lo[i]);
+                    _mm512_storeu_si512(tmp_hi.as_mut_ptr() as *mut __m512i, acc_hi[i]);
+                    for k in 0..8 {
+                        conv[i + k] += (tmp_lo[k] as u128) + ((tmp_hi[k] as u128) << 52);
+                    }
+                }
+                off = end;
+            }
+            out[s] = Q32Ext8::reduce_conv15(&conv);
+        }
+        out
+    }
+}
+
+/// AVX-512IFMA 8-slot `R_{64, q_{32}}` NTT row dot product for `Q32TruncatedTreeAjtai::commit_i64`:
+/// bit-exact to `SlotAcc64Q32::mac` across `a_row[0..len]` and `w_ntt[0..len]`.
+#[target_feature(enable = "avx512f,avx512ifma")]
+pub unsafe fn avx512_ifma_q32_slot_dot_row(
+    a_row: &[[u32; 64]],
+    w_ntt: &[[u32; 64]],
+    slot_roots: &[u32; 8],
+) -> [u32; 64] {
+    use crate::ring::r64_q32::{q32_reduce64, q32_reduce128};
+    let len = a_row.len().min(w_ntt.len());
+    const FLUSH: usize = 2048;
+    let mut out = [0u32; 64];
+    let mut tmp_lo = [0u64; 8];
+    let mut tmp_hi = [0u64; 8];
+    unsafe {
+        for s in 0..8 {
+            let slot_off = s * 8;
+            let mut conv = [0u128; 15];
+            let mut off = 0usize;
+            while off < len {
+                let end = (off + FLUSH).min(len);
+                let mut acc_lo = [_mm512_setzero_si512(); 8];
+                let mut acc_hi = [_mm512_setzero_si512(); 8];
+                for j in off..end {
+                    let a_ptr = a_row.get_unchecked(j).as_ptr().add(slot_off);
+                    let b_ptr = w_ntt.get_unchecked(j).as_ptr().add(slot_off);
+                    let vb = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr as *const __m256i));
+                    for i in 0..8 {
+                        let va = _mm512_set1_epi64((*a_ptr.add(i)) as i64);
+                        acc_lo[i] = _mm512_madd52lo_epu64(acc_lo[i], va, vb);
+                        acc_hi[i] = _mm512_madd52hi_epu64(acc_hi[i], va, vb);
+                    }
+                }
+                for i in 0..8 {
+                    _mm512_storeu_si512(tmp_lo.as_mut_ptr() as *mut __m512i, acc_lo[i]);
+                    _mm512_storeu_si512(tmp_hi.as_mut_ptr() as *mut __m512i, acc_hi[i]);
+                    for k in 0..8 {
+                        conv[i + k] += (tmp_lo[k] as u128) + ((tmp_hi[k] as u128) << 52);
+                    }
+                }
+                off = end;
+            }
+            let w = slot_roots[s] as u64;
+            for k in 0..7 {
+                let lo_val = q32_reduce128(conv[k]) as u64;
+                let hi_val = q32_reduce128(conv[k + 8]) as u64;
+                out[slot_off + k] = q32_reduce64(lo_val + hi_val * w);
+            }
+            out[slot_off + 7] = q32_reduce128(conv[7]);
+        }
+    }
+    out
+}
+
+/// Non-IFMA AVX-512 8-slot `R_{64, q_{32}}` NTT row dot product fallback.
+#[target_feature(enable = "avx512f")]
+pub unsafe fn avx512_q32_slot_dot_row(
+    a_row: &[[u32; 64]],
+    w_ntt: &[[u32; 64]],
+    slot_roots: &[u32; 8],
+) -> [u32; 64] {
+    use crate::ring::r64_q32::{q32_reduce64, q32_reduce128};
+    let len = a_row.len().min(w_ntt.len());
+    debug_assert!(len <= 4_000_000);
+    let mut out = [0u32; 64];
+    unsafe {
+        let v527 = _mm512_set1_epi64(Q32_C as i64);
+        let mask32 = _mm512_set1_epi64(0xFFFF_FFFF);
+        let mut tmp = [0u64; 8];
+        for s in 0..8 {
+            let slot_off = s * 8;
+            let mut acc = [_mm512_setzero_si512(); 8];
+            for j in 0..len {
+                let a_ptr = a_row.get_unchecked(j).as_ptr().add(slot_off);
+                let b_ptr = w_ntt.get_unchecked(j).as_ptr().add(slot_off);
+                let vb = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr as *const __m256i));
+                for i in 0..8 {
+                    let p = _mm512_mul_epu32(_mm512_set1_epi64((*a_ptr.add(i)) as i64), vb);
+                    let f = _mm512_add_epi64(
+                        _mm512_and_si512(p, mask32),
+                        _mm512_mul_epu32(_mm512_srli_epi64(p, 32), v527),
+                    );
+                    acc[i] = _mm512_add_epi64(acc[i], f);
+                }
+            }
+            let mut conv = [0u128; 15];
+            for i in 0..8 {
+                _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, acc[i]);
+                for k in 0..8 {
+                    conv[i + k] += tmp[k] as u128;
+                }
+            }
+            let w = slot_roots[s] as u64;
+            for k in 0..7 {
+                let lo_val = q32_reduce128(conv[k]) as u64;
+                let hi_val = q32_reduce128(conv[k + 8]) as u64;
+                out[slot_off + k] = q32_reduce64(lo_val + hi_val * w);
+            }
+            out[slot_off + 7] = q32_reduce128(conv[7]);
+        }
+    }
+    out
 }

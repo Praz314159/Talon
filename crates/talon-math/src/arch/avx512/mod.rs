@@ -849,23 +849,155 @@ mod tests {
             );
         }
 
-        let a_row: Vec<[Q32Ext8; 8]> = (0..n_k0)
-            .map(|_| {
-                std::array::from_fn(|_| Q32Ext8 {
+        let mut a_row_soa = vec![Q32Ext8::ZERO; 8 * n_k0];
+        for j in 0..n_k0 {
+            for s in 0..8 {
+                a_row_soa[s * n_k0 + j] = Q32Ext8 {
                     c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P),
-                })
-            })
-            .collect();
-        let got_slots = unsafe { avx512_q32ext8_eval_row_slots(&ak0, &a_row) };
+                };
+            }
+        }
+        let got_slots = unsafe { avx512_q32ext8_eval_row_slots_soa(&ak0, &a_row_soa, n_k0) };
+        let got_slots_ifma = if super::has_avx512_ifma() {
+            Some(unsafe { avx512_ifma_q32ext8_eval_row_slots_soa(&ak0, &a_row_soa, n_k0) })
+        } else {
+            None
+        };
         for s in 0..8 {
             let mut exp = Q32Ext8::ZERO;
             for j in 0..n_k0 {
-                exp = exp.add(ak0[j].mul(a_row[j][s]));
+                exp = exp.add(ak0[j].mul(a_row_soa[s * n_k0 + j]));
             }
             assert_eq!(
                 got_slots[s], exp,
-                "avx512_q32ext8_eval_row_slots mismatch at slot {s}"
+                "avx512_q32ext8_eval_row_slots_soa mismatch at slot {s}"
             );
+            if let Some(gi) = got_slots_ifma {
+                assert_eq!(
+                    gi[s], exp,
+                    "avx512_ifma_q32ext8_eval_row_slots_soa mismatch at slot {s}"
+                );
+            }
+        }
+
+        // 4b. avx512_acc_q32_ext8_poly (including i64::MIN/MAX/negative edges) + q32_slot_dot_row
+        {
+            use crate::ring::r64_q32::{PartialNtt64Q32, Q32_P64, SlotAcc64Q32, q32_from_i64};
+            let mut vals = [[0i64; 4]; 64];
+            for t in 0..64 {
+                for b in 0..4 {
+                    vals[t][b] = prng.next_u64() as i64;
+                }
+            }
+            vals[0] = [0, 1, -1, i64::MIN];
+            vals[1] = [i64::MAX, -(Q32_P64 as i64), Q32_P64 as i64, -(1i64 << 40)];
+            let eqp: [u32; 8] = std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P);
+            let mut acc_avx = [[[0u64; 8]; 4]; 64];
+            unsafe { avx512_acc_q32_ext8_poly(&vals, 64, eqp, &mut acc_avx) };
+            for t in 0..64 {
+                for b in 0..4 {
+                    let vb = q32_from_i64(vals[t][b]) as u64;
+                    for l in 0..8 {
+                        let got = (acc_avx[t][b][l] % Q32_P64) as u32;
+                        let exp = ((vb * (eqp[l] as u64)) % Q32_P64) as u32;
+                        assert_eq!(
+                            got, exp,
+                            "avx512_acc_q32_ext8_poly mismatch at t={t},b={b},l={l}"
+                        );
+                    }
+                }
+            }
+
+            let ntt32 = PartialNtt64Q32::new();
+            let a_slot_rows: Vec<[u32; 64]> = (0..70)
+                .map(|_| std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P))
+                .collect();
+            let w_slot_rows: Vec<[u32; 64]> = (0..70)
+                .map(|_| std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P))
+                .collect();
+            let mut ref_acc = SlotAcc64Q32::default();
+            for j in 0..70 {
+                ref_acc.mac(&a_slot_rows[j], &w_slot_rows[j]);
+            }
+            let exp_dot = ref_acc.finish(&ntt32);
+            let got_dot =
+                unsafe { avx512_q32_slot_dot_row(&a_slot_rows, &w_slot_rows, &ntt32.slot_roots) };
+            assert_eq!(got_dot, exp_dot, "avx512_q32_slot_dot_row mismatch");
+            if super::has_avx512_ifma() {
+                let got_ifma_dot = unsafe {
+                    avx512_ifma_q32_slot_dot_row(&a_slot_rows, &w_slot_rows, &ntt32.slot_roots)
+                };
+                assert_eq!(
+                    got_ifma_dot, exp_dot,
+                    "avx512_ifma_q32_slot_dot_row mismatch"
+                );
+            }
+        }
+
+        // 4c. q64_flat_stream_comb_ifma_masked_avx512 & q64ext_mul_scalar_64_avx512
+        {
+            let stride = 64usize;
+            let active = 48usize;
+            let n_groups = 30usize; // crosses 1024-element chunk (30 * 48 = 1440)!
+            let eq_m: Vec<Q64Ext> = (0..(n_groups + 5) * stride)
+                .map(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+                .collect();
+            let k0_m = prng.next_u64();
+            let k1_m = prng.next_u64() | 1;
+            if super::has_avx512_ifma() {
+                let mut got_m = [Q64Ext::ZERO; R128_D];
+                unsafe {
+                    q64_flat_stream_comb_ifma_masked_avx512(
+                        k0_m, k1_m, 2, 3, n_groups, active, stride, &eq_m, &mut got_m,
+                    );
+                }
+                let mut exp_m = [Q64Ext::ZERO; R128_D];
+                let mut tmp = [Q64Ext::ZERO; R128_D];
+                for g in 3..(3 + n_groups) {
+                    let j_lo = g * stride;
+                    unsafe {
+                        q64_flat_stream_comb_ifma_avx512(
+                            k0_m,
+                            k1_m,
+                            2,
+                            j_lo,
+                            &eq_m[j_lo..j_lo + active],
+                            &mut tmp,
+                        );
+                    }
+                    for i in 0..R128_D {
+                        exp_m[i] = exp_m[i].add(tmp[i]);
+                    }
+                }
+                assert_eq!(
+                    got_m, exp_m,
+                    "q64_flat_stream_comb_ifma_masked_avx512 mismatch"
+                );
+            }
+
+            let s_q = Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            };
+            let src0: [u64; 64] = std::array::from_fn(|_| prng.next_u64() % Q64_P);
+            let src1: [u64; 64] = std::array::from_fn(|_| prng.next_u64() % Q64_P);
+            let mut dst0 = [0u64; 64];
+            let mut dst1 = [0u64; 64];
+            unsafe { q64ext_mul_scalar_64_avx512(s_q, &src0, &src1, &mut dst0, &mut dst1) };
+            for t in 0..64 {
+                let exp = s_q.mul(Q64Ext {
+                    c0: src0[t],
+                    c1: src1[t],
+                });
+                assert_eq!(
+                    (dst0[t], dst1[t]),
+                    (exp.c0, exp.c1),
+                    "q64ext_mul_scalar_64 mismatch at {t}"
+                );
+            }
         }
 
         // 5. Peregrine AVX-512 MSB-fold + Round-0/Round-k eval bit-exactness!

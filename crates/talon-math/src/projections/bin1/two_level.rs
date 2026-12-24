@@ -1,6 +1,6 @@
 //! 2-level composed $\mathrm{Bin}_1^{(2)} = J_2 (I_m \otimes J_1)$ projection (`Bin1Proj2Level`).
 
-use crate::config::{par_for_chunks_mut, par_map_range};
+use crate::config::{num_threads, par_for_chunks_mut, par_map_range, par_scope};
 use crate::field::q64::{Q64Ext, build_eq_table_q64_lsb};
 use crate::projections::bin1::{BIN1_2L_NORM_SQ_NUM, BIN1_MAX_NONCE, BIN1_OUT, Bin1Proj256};
 use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
@@ -253,11 +253,85 @@ impl Bin1Proj2Level {
         let mut alpha_all = vec![Q64Ext::ZERO; self.m_blks * BIN1_OUT];
         self.p2
             .add_scaled_transpose_into_q64(&mut alpha_all, eta, gamma);
-        par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {
-            let alpha_j = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
-            self.p1
-                .add_scaled_transpose_into_q64_serial(blk_dst, alpha_j, Q64Ext::ONE);
-        });
+        if self.n_in < 2048 || self.m_blks <= 1 {
+            par_for_chunks_mut(&mut dst[..total], self.n_in, |j, blk_dst| {
+                let alpha_j = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
+                self.p1
+                    .add_scaled_transpose_into_q64_serial(blk_dst, alpha_j, Q64Ext::ONE);
+            });
+            return;
+        }
+        // Precompute `p1`'s `8 × n_in` hash words ONCE across all `m_blks` blocks (eliminates
+        // `m_blks - 1` redundant passes of SplitMix64 hashing!) and reuse one 512 KiB LUT buffer
+        // per worker thread (eliminates `m_blks` × 512 KiB heap allocation churn!).
+        let wds_p1 = self.p1.precompute_wds(self.n_in);
+        let nt = num_threads().min(self.m_blks).max(1);
+        let blks_per_t = self.m_blks.div_ceil(nt);
+        let n_in = self.n_in;
+        const TILE: usize = 256;
+
+        let process_group = |j_base: usize, dst_grp: &mut [Q64Ext]| {
+            let n_loc = dst_grp.len() / n_in;
+            let mut luts = vec![[[0i64; 4]; 256]; 64];
+            let mut acc = [[0i64; 4]; TILE];
+            for dj in 0..n_loc {
+                let j = j_base + dj;
+                let alpha_j = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
+                let eta_t = Bin1Proj256::split_q64_eta_limbs(alpha_j, Q64Ext::ONE);
+                Bin1Proj256::fill_eta_byte_luts(&eta_t, &mut luts);
+                let blk_dst = &mut dst_grp[dj * n_in..(dj + 1) * n_in];
+                let mut off = 0usize;
+                while off < n_in {
+                    let len = TILE.min(n_in - off);
+                    let wd_slices: [&[u64]; 8] =
+                        std::array::from_fn(|wi| &wds_p1[wi][off..off + len]);
+                    Bin1Proj256::eval_block_dots_l1_from_wds(&wd_slices, &luts, &mut acc);
+                    for x in 0..len {
+                        blk_dst[off + x] =
+                            blk_dst[off + x].add(Bin1Proj256::recombine_q64_from_limbs(acc[x]));
+                    }
+                    off += len;
+                }
+            }
+        };
+
+        if nt > 1 {
+            par_scope(|s| {
+                for (tid, grp_dst) in dst[..total].chunks_mut(blks_per_t * n_in).enumerate() {
+                    let j_base = tid * blks_per_t;
+                    let wds_ref = &wds_p1;
+                    let alpha_ref = &alpha_all;
+                    s.spawn(move || {
+                        let n_loc = grp_dst.len() / n_in;
+                        let mut luts = vec![[[0i64; 4]; 256]; 64];
+                        let mut acc = [[0i64; 4]; TILE];
+                        for dj in 0..n_loc {
+                            let j = j_base + dj;
+                            let alpha_j = &alpha_ref[j * BIN1_OUT..(j + 1) * BIN1_OUT];
+                            let eta_t = Bin1Proj256::split_q64_eta_limbs(alpha_j, Q64Ext::ONE);
+                            Bin1Proj256::fill_eta_byte_luts(&eta_t, &mut luts);
+                            let blk_dst = &mut grp_dst[dj * n_in..(dj + 1) * n_in];
+                            let mut off = 0usize;
+                            while off < n_in {
+                                let len = TILE.min(n_in - off);
+                                let wd_slices: [&[u64]; 8] =
+                                    std::array::from_fn(|wi| &wds_ref[wi][off..off + len]);
+                                Bin1Proj256::eval_block_dots_l1_from_wds(
+                                    &wd_slices, &luts, &mut acc,
+                                );
+                                for x in 0..len {
+                                    blk_dst[off + x] = blk_dst[off + x]
+                                        .add(Bin1Proj256::recombine_q64_from_limbs(acc[x]));
+                                }
+                                off += len;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            process_group(0, &mut dst[..total]);
+        }
     }
 
     pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
@@ -314,5 +388,48 @@ impl Bin1Proj2Level {
             tot = tot.add(weights[q].mul(self.eval_transpose_at_q64(eta, &r_full)));
         }
         tot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::q64::Q64_P;
+    use crate::transcript::FastPrng;
+
+    #[test]
+    fn test_bin1_2level_transpose_precomputed_wds_bit_exact() {
+        let seed1 = [0x11u8; 32];
+        let seed2 = [0x22u8; 32];
+        let active_len = 1usize << 16; // n_in = 4096 (>= 2048), m_blks = 16
+        let proj = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, 0, active_len, active_len);
+        assert!(proj.n_in >= 2048 && proj.m_blks >= 2);
+        let mut prng = FastPrng::from_seed(&[0x33u8; 32], 7);
+        let eta: Vec<Q64Ext> = (0..BIN1_OUT)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let gamma = Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        };
+        let mut got = vec![Q64Ext::ZERO; active_len];
+        proj.add_scaled_transpose_into_q64(&mut got, &eta, gamma);
+
+        let mut alpha_all = vec![Q64Ext::ZERO; proj.m_blks * BIN1_OUT];
+        proj.p2
+            .add_scaled_transpose_into_q64(&mut alpha_all, &eta, gamma);
+        let mut exp = vec![Q64Ext::ZERO; active_len];
+        for j in 0..proj.m_blks {
+            let alpha_j = &alpha_all[j * BIN1_OUT..(j + 1) * BIN1_OUT];
+            proj.p1.add_scaled_transpose_into_q64_serial(
+                &mut exp[j * proj.n_in..(j + 1) * proj.n_in],
+                alpha_j,
+                Q64Ext::ONE,
+            );
+        }
+        assert_eq!(got, exp, "Bin1Proj2Level fast transpose mismatch");
     }
 }

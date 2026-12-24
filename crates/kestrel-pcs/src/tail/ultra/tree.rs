@@ -10,7 +10,7 @@ use talon_math::transcript::Shake256;
 
 use crate::tail::Q32SisNode;
 
-type Q32AjtaiRow = (Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>);
+type Q32AjtaiRow = (Vec<[u32; R64_D]>, Vec<Q32Ext8>);
 
 /// Arbitrary-width flat unstructured Module-SIS commitment matrix over
 /// $R_{64} = \Z_{q_{32}}[X]/(X^{64} + 1)$ (pure flat $\mathsf{MSIS}$, zero Tree-vSIS levels).
@@ -21,8 +21,9 @@ pub struct Q32TruncatedTreeAjtai {
     pub n_polys: usize,
     /// Flat matrix `kappa * n_polys` in 8-slot NTT domain (row-major).
     pub a_ntt: Vec<[u32; R64_D]>,
-    /// Flat matrix `kappa * n_polys` in $\K_0^8$ CRT domain (row-major).
-    pub a_k0: Vec<[Q32Ext8; R64_SLOTS]>,
+    /// Flat matrix `kappa * 8 * n_polys` in $\K_0$ CRT domain in contiguous SoA layout
+    /// `((row * R64_SLOTS + s) * n_polys) + j` (eliminates 256B AoS striding in verifier!).
+    pub a_k0_soa: Vec<Q32Ext8>,
 }
 
 /// Domain-separated SHAKE256 digest binding a sequence of `Q32SisNode` leaf chunk commitments (ROM).
@@ -70,16 +71,16 @@ impl Q32TruncatedTreeAjtai {
         domain_id: u64,
         k: usize,
         n_polys: usize,
-    ) -> (Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>) {
+    ) -> Q32AjtaiRow {
         let mut xof = Shake256::new();
         xof.absorb(b"KESTREL_Q32_TRUNC_ROW_V1:");
         xof.absorb(seed);
         xof.absorb(&domain_id.to_le_bytes());
         xof.absorb(&(k as u64).to_le_bytes());
         let mut row_ntt = Vec::with_capacity(n_polys);
-        let mut row_k0 = Vec::with_capacity(n_polys);
+        let mut row_k0_soa = vec![Q32Ext8::ZERO; R64_SLOTS * n_polys];
         let mut buf = [0u8; R64_D * 4];
-        for _ in 0..n_polys {
+        for j in 0..n_polys {
             xof.squeeze(&mut buf);
             let mut p = [0u32; R64_D];
             for c in 0..R64_D {
@@ -97,9 +98,11 @@ impl Q32TruncatedTreeAjtai {
             ntt.forward(&mut p);
             let k0 = ntt.r64_ntt_to_k0_slots(&p);
             row_ntt.push(p);
-            row_k0.push(k0);
+            for s in 0..R64_SLOTS {
+                row_k0_soa[s * n_polys + j] = k0[s];
+            }
         }
-        (row_ntt, row_k0)
+        (row_ntt, row_k0_soa)
     }
 
     fn gen_row_group_x8(
@@ -144,7 +147,7 @@ impl Q32TruncatedTreeAjtai {
             let bytes = &raw_bufs[l];
             let mut rejected = false;
             let mut row_ntt = Vec::with_capacity(n_polys);
-            let mut row_k0 = Vec::with_capacity(n_polys);
+            let mut row_k0_soa = vec![Q32Ext8::ZERO; R64_SLOTS * n_polys];
             for j in 0..n_polys {
                 let mut p = [0u32; R64_D];
                 let base = j * (R64_D * 4);
@@ -168,7 +171,9 @@ impl Q32TruncatedTreeAjtai {
                 ntt.forward(&mut p);
                 let k0 = ntt.r64_ntt_to_k0_slots(&p);
                 row_ntt.push(p);
-                row_k0.push(k0);
+                for s in 0..R64_SLOTS {
+                    row_k0_soa[s * n_polys + j] = k0[s];
+                }
             }
             if rejected {
                 // Rare (~0.8%) rejection sampling event: exact scalar fallback preserves bit-exactness.
@@ -180,7 +185,7 @@ impl Q32TruncatedTreeAjtai {
                     n_polys,
                 ));
             } else {
-                out.push((row_ntt, row_k0));
+                out.push((row_ntt, row_k0_soa));
             }
         }
         out
@@ -234,24 +239,29 @@ impl Q32TruncatedTreeAjtai {
             };
             let mut mats: Vec<Q32AjtaiRow> = specs
                 .iter()
-                .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
+                .map(|&(_, k, np)| {
+                    (
+                        Vec::with_capacity(k * np),
+                        Vec::with_capacity(k * R64_SLOTS * np),
+                    )
+                })
                 .collect();
             for (mi, rows) in groups {
-                let (ref mut a_ntt, ref mut a_k0) = mats[mi];
+                let (ref mut a_ntt, ref mut a_k0_soa) = mats[mi];
                 for (mut rn, mut rk) in rows {
                     a_ntt.append(&mut rn);
-                    a_k0.append(&mut rk);
+                    a_k0_soa.append(&mut rk);
                 }
             }
             return specs
                 .iter()
                 .zip(mats)
-                .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
+                .map(|(&(_, kappa, n_polys), (a_ntt, a_k0_soa))| Self {
                     ntt: Arc::clone(ntt),
                     kappa,
                     n_polys,
                     a_ntt,
-                    a_k0,
+                    a_k0_soa,
                 })
                 .collect();
         }
@@ -273,7 +283,12 @@ impl Q32TruncatedTreeAjtai {
         };
         let mut mats: Vec<Q32AjtaiRow> = specs
             .iter()
-            .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
+            .map(|&(_, k, np)| {
+                (
+                    Vec::with_capacity(k * np),
+                    Vec::with_capacity(k * R64_SLOTS * np),
+                )
+            })
             .collect();
         for (mi, (mut rn, mut rk)) in rows {
             mats[mi].0.append(&mut rn);
@@ -282,12 +297,12 @@ impl Q32TruncatedTreeAjtai {
         specs
             .iter()
             .zip(mats)
-            .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
+            .map(|(&(_, kappa, n_polys), (a_ntt, a_k0_soa))| Self {
                 ntt: Arc::clone(ntt),
                 kappa,
                 n_polys,
                 a_ntt,
-                a_k0,
+                a_k0_soa,
             })
             .collect()
     }
@@ -326,13 +341,22 @@ impl Q32TruncatedTreeAjtai {
 
         let np = self.n_polys;
         let k = self.kappa;
+        let ifma_tok = talon_math::arch::avx512::Avx512IfmaToken::try_new();
+        let avx_tok = talon_math::arch::avx512::Avx512Q64Token::try_new();
         let commit_row = |row: usize| -> [u32; R64_D] {
-            let mut acc = SlotAcc64Q32::default();
             let base = row * np;
-            for j in 0..active_p {
-                acc.mac(&self.a_ntt[base + j], &w_ntt[j]);
-            }
-            let mut poly = acc.finish(&self.ntt);
+            let a_row = &self.a_ntt[base..base + active_p];
+            let mut poly = if let Some(ifma) = ifma_tok {
+                ifma.q32_slot_dot_row(a_row, &w_ntt, &self.ntt.slot_roots)
+            } else if let Some(avx) = avx_tok.filter(|_| active_p <= 4_000_000) {
+                avx.q32_slot_dot_row(a_row, &w_ntt, &self.ntt.slot_roots)
+            } else {
+                let mut acc = SlotAcc64Q32::default();
+                for j in 0..active_p {
+                    acc.mac(&a_row[j], &w_ntt[j]);
+                }
+                acc.finish(&self.ntt)
+            };
             self.ntt.inverse(&mut poly);
             poly
         };
@@ -352,9 +376,9 @@ impl Q32TruncatedTreeAjtai {
         let calc_col = |j: usize| -> [Q32Ext8; R64_SLOTS] {
             let mut out = [Q32Ext8::ZERO; R64_SLOTS];
             for row in 0..k {
-                let a = &self.a_k0[row * np + j];
+                let rbase = row * R64_SLOTS * np;
                 for s in 0..R64_SLOTS {
-                    out[s] = out[s].add(alpha[row][s].mul(a[s]));
+                    out[s] = out[s].add(alpha[row][s].mul(self.a_k0_soa[rbase + s * np + j]));
                 }
             }
             out
@@ -380,27 +404,36 @@ impl Q32TruncatedTreeAjtai {
         }
         let k = self.kappa;
         let np = self.n_polys;
+        let ifma_tok = talon_math::arch::avx512::Avx512IfmaToken::try_new();
+        let avx_tok = talon_math::arch::avx512::Avx512Q64Token::try_new();
 
         let eval_row = |row: usize| -> Q32Ext8 {
-            let base = row * np;
+            let rbase = row * R64_SLOTS * np;
+            let row_soa = &self.a_k0_soa[rbase..rbase + R64_SLOTS * np];
             let al_r = &alpha[row];
-            if let Some(avx) =
-                talon_math::arch::avx512::Avx512Q64Token::try_new().filter(|_| len <= 4_000_000)
-            {
-                let dots =
-                    avx.q32ext8_eval_row_slots(&weights[..len], &self.a_k0[base..base + len]);
+            if let Some(ifma) = ifma_tok {
+                let dots = ifma.q32ext8_eval_row_slots_soa(&weights[..len], row_soa, np);
                 let mut row_tot = Q32Ext8::ZERO;
                 for s in 0..R64_SLOTS {
                     row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dots[s]));
                 }
                 return row_tot;
             }
-            let mut acc = [[0u128; 15]; R64_SLOTS];
-            for j in 0..len {
-                let w = weights[j];
-                let a_slots = &self.a_k0[base + j];
+            if let Some(avx) = avx_tok.filter(|_| len <= 4_000_000) {
+                let dots = avx.q32ext8_eval_row_slots_soa(&weights[..len], row_soa, np);
+                let mut row_tot = Q32Ext8::ZERO;
                 for s in 0..R64_SLOTS {
-                    let b = a_slots[s];
+                    row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dots[s]));
+                }
+                return row_tot;
+            }
+            let mut row_tot = Q32Ext8::ZERO;
+            for s in 0..R64_SLOTS {
+                let a_slot = &row_soa[s * np..s * np + len];
+                let mut acc = [0u128; 15];
+                for j in 0..len {
+                    let w = weights[j];
+                    let b = a_slot[j];
                     let b0 = b.c[0] as u64;
                     let b1 = b.c[1] as u64;
                     let b2 = b.c[2] as u64;
@@ -409,23 +442,19 @@ impl Q32TruncatedTreeAjtai {
                     let b5 = b.c[5] as u64;
                     let b6 = b.c[6] as u64;
                     let b7 = b.c[7] as u64;
-                    let dst = &mut acc[s];
                     for i in 0..8 {
                         let ai = w.c[i] as u64;
-                        dst[i] += (ai * b0) as u128;
-                        dst[i + 1] += (ai * b1) as u128;
-                        dst[i + 2] += (ai * b2) as u128;
-                        dst[i + 3] += (ai * b3) as u128;
-                        dst[i + 4] += (ai * b4) as u128;
-                        dst[i + 5] += (ai * b5) as u128;
-                        dst[i + 6] += (ai * b6) as u128;
-                        dst[i + 7] += (ai * b7) as u128;
+                        acc[i] += (ai * b0) as u128;
+                        acc[i + 1] += (ai * b1) as u128;
+                        acc[i + 2] += (ai * b2) as u128;
+                        acc[i + 3] += (ai * b3) as u128;
+                        acc[i + 4] += (ai * b4) as u128;
+                        acc[i + 5] += (ai * b5) as u128;
+                        acc[i + 6] += (ai * b6) as u128;
+                        acc[i + 7] += (ai * b7) as u128;
                     }
                 }
-            }
-            let mut row_tot = Q32Ext8::ZERO;
-            for s in 0..R64_SLOTS {
-                let dot = Q32Ext8::reduce_conv15(&acc[s]);
+                let dot = Q32Ext8::reduce_conv15(&acc);
                 row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dot));
             }
             row_tot
@@ -465,10 +494,13 @@ mod tests {
             assert_eq!(mat.kappa, kappa);
             assert_eq!(mat.n_polys, np);
             for k in 0..kappa {
-                let (exp_ntt, exp_k0) =
+                let (exp_ntt, exp_k0_soa) =
                     Q32TruncatedTreeAjtai::gen_row_scalar(&ntt, &seed, dom, k, np);
                 assert_eq!(&mat.a_ntt[k * np..(k + 1) * np], exp_ntt.as_slice());
-                assert_eq!(&mat.a_k0[k * np..(k + 1) * np], exp_k0.as_slice());
+                assert_eq!(
+                    &mat.a_k0_soa[k * R64_SLOTS * np..(k + 1) * R64_SLOTS * np],
+                    exp_k0_soa.as_slice()
+                );
             }
         }
     }

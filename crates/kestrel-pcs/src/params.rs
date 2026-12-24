@@ -426,6 +426,8 @@ pub struct KestrelParams {
     pub ultra_tail: Option<UltraTailParams>,
     /// Optional Stage-1 Deferred KN bound (`Some(beta_1)` enables $\Pi_{\mathrm{reset}}^{(1)}$).
     pub stage1_kn_beta: Option<u128>,
+    /// Cached 32-byte SHAKE256 digest binding the full public parameter set (MED-1).
+    pub(crate) cached_params_digest: [u8; 32],
 }
 
 impl KestrelParams {
@@ -918,7 +920,7 @@ impl KestrelParams {
             leaf_bits,
         };
 
-        Self {
+        let mut this = Self {
             profile,
             tail_mode,
             kn2_threshold,
@@ -931,11 +933,23 @@ impl KestrelParams {
             compact32_tail,
             ultra_tail,
             stage1_kn_beta,
-        }
+            cached_params_digest: [0u8; 32],
+        };
+        this.cached_params_digest = this.compute_params_digest();
+        this
     }
 
     /// Deterministic 32-byte SHAKE256 digest binding the full public parameter set (MED-1).
+    #[inline]
     pub fn params_digest(&self) -> [u8; 32] {
+        self.cached_params_digest
+    }
+
+    pub(crate) fn refresh_params_digest(&mut self) {
+        self.cached_params_digest = self.compute_params_digest();
+    }
+
+    fn compute_params_digest(&self) -> [u8; 32] {
         let mut sh = Shake256::new();
         sh.absorb(b"KESTREL_PARAMS_V2:");
         sh.absorb(&(self.profile.kappa() as u64).to_le_bytes());

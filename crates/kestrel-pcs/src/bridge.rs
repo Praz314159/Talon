@@ -14,7 +14,7 @@ use talon_math::projections::kane_nelson::{KnProjection, absorb_kn_y};
 use talon_math::transcript::{Shake256, Transcript};
 
 use crate::error::VerifyError;
-use crate::flat_ajtai::FlatWitness;
+use crate::flat_ajtai::{FlatContractJob, FlatWitness, flat_contract_batch_q64};
 use crate::gadget::{
     B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, check_bin1_norm, decompose_i64_b8,
     eval_eq_bits_q64, eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
@@ -1663,240 +1663,397 @@ pub(crate) fn eval_bridge_linear_at_core(
         eval_combined_c_adj_weights(&eq_j[..lay.active_m], target)
     };
 
-    let eval_w_block = || -> Q64Ext {
-        let b = lay.w_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.w_block.offset >> b);
-        let r_rho = &r_next_poly[..log_r];
-        let r_limb = &r_next_poly[log_r..b];
-        let limb_w = eval_gadget_weight_q64(r_limb, lay.ell_w);
+    // Prepare all Stage-i flat Ajtai contraction eq_poly tables & alpha cur vectors up front,
+    // then dispatch ALL 4 matrices (`a_tree`, `b_tree`, `b_tree_b`, `b_z_tree`) inside ONE
+    // unified work-balanced Rayon batch alongside `bin1_w` (eliminating nested par_join stalls!).
+    let split_alpha_rows = |kappa: usize, alpha_flat: &[Q64Ext]| -> Vec<[Q64Ext; R128_D]> {
+        let mut cur = vec![[Q64Ext::ZERO; R128_D]; kappa];
+        for k in 0..kappa {
+            cur[k].copy_from_slice(&alpha_flat[k * R128_D..(k + 1) * R128_D]);
+        }
+        cur
+    };
+    let split_alpha_lr =
+        |kappa: usize, al: &[Q64Ext], ar: &[Q64Ext], top_bit: Q64Ext| -> Vec<[Q64Ext; R128_D]> {
+            let one_minus = Q64Ext::ONE.sub(top_bit);
+            let mut cur = vec![[Q64Ext::ZERO; R128_D]; kappa];
+            for k in 0..kappa {
+                let base = k * R128_D;
+                for i in 0..R128_D {
+                    cur[k][i] = al[base + i].mul(one_minus).add(ar[base + i].mul(top_bit));
+                }
+            }
+            cur
+        };
 
-        let mut r_a = Vec::with_capacity(R128_LOG_D + log_r);
-        r_a.extend_from_slice(r_next_coeff);
-        r_a.extend_from_slice(r_rho);
+    // 1. W-block prep
+    let b_w = lay.w_block.log_size;
+    let blk_eq_w = eval_eq_bits_q64(&r_next_poly[b_w..], lay.w_block.offset >> b_w);
+    let r_rho = &r_next_poly[..log_r];
+    let r_limb = &r_next_poly[log_r..b_w];
+    let limb_w = eval_gadget_weight_q64(r_limb, lay.ell_w);
+    let eq_poly_a = build_eq_table_q64_lsb(r_rho);
+    let cur_a = split_alpha_rows(st.a_tree.kappa, alpha_a);
 
-        let (a_eval, pw_eval_opt) = par_join(
-            || st.a_tree.eval_transpose_at_q64(alpha_a, &r_a),
-            || {
-                bin1_w.map(|proj| match proj {
-                    Bin1WProj::Single(bw, eta_w) => bw.eval_transpose_at_q64(eta_w, &r_a),
-                    Bin1WProj::TwoLevel(b2, eta_w) => b2.eval_transpose_at_q64(eta_w, &r_a),
-                })
-            },
-        );
+    // 2. T-block prep
+    let r_l_t = &r_next_poly[..KR_LOG_ELL_G];
+    let log_ka = lay.kappa_a.trailing_zeros() as usize;
+    let r_k_t = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_ka];
+    let eq_k_t = build_eq_table_q64_lsb(r_k_t);
+    let mut alpha_a_comb_t = [Q64Ext::ZERO; R128_D];
+    for k in 0..lay.kappa_a {
+        let ek = eq_k_t[k];
+        for i in 0..R128_D {
+            alpha_a_comb_t[i] = alpha_a_comb_t[i].add(alpha_a[k * R128_D + i].mul(ek));
+        }
+    }
+    let gad_l_t = eval_gadget_weight_q64(r_l_t, KR_ELL_G);
+    let (t_col_eq, t_eq_poly, t_split_half, t_blk_eq, t_cur_l, t_cur_r) = if lay.active_m < lay.m_i
+    {
+        let unit = lay.kappa_a * KR_ELL_G;
+        let (col_eq, poly_eq) =
+            build_block_col_eq(r_next_poly, lay.t_block.offset, unit, lay.active_m);
+        match alpha_b_right {
+            Some(abr) => {
+                let half_p = (lay.m_i / 2) * unit;
+                (
+                    Some(col_eq),
+                    poly_eq,
+                    Some(half_p),
+                    Q64Ext::ONE,
+                    split_alpha_rows(st.b_tree.kappa, alpha_b),
+                    Some(split_alpha_rows(st.b_tree.kappa, abr)),
+                )
+            }
+            None => (
+                Some(col_eq),
+                poly_eq,
+                None,
+                Q64Ext::ONE,
+                split_alpha_rows(st.b_tree.kappa, alpha_b),
+                None,
+            ),
+        }
+    } else {
+        let b = lay.t_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
+        match alpha_b_right {
+            Some(abr) => (
+                None,
+                build_eq_table_q64_lsb(&r_next_poly[..b - 1]),
+                None,
+                blk_eq,
+                split_alpha_lr(st.b_tree.kappa, alpha_b, abr, r_next_poly[b - 1]),
+                None,
+            ),
+            None => (
+                None,
+                build_eq_table_q64_lsb(&r_next_poly[..b]),
+                None,
+                blk_eq,
+                split_alpha_rows(st.b_tree.kappa, alpha_b),
+                None,
+            ),
+        }
+    };
 
+    // 3. TB-block prep
+    let mut alpha_a_comb_tb = [Q64Ext::ZERO; R128_D];
+    let (tb_info, tb_eq_poly, tb_cur_l, tb_cur_r) =
+        if let Some((tb, bb)) = lay.tb_block.zip(st.b_tree_b.as_ref()) {
+            let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
+            let r_k_tb = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
+            let eq_k_tb = build_eq_table_q64_lsb(r_k_tb);
+            for kb in 0..lay.kappa_b {
+                let k = lay.kappa_a + kb;
+                let ek = eq_k_tb[kb];
+                for i in 0..R128_D {
+                    alpha_a_comb_tb[i] = alpha_a_comb_tb[i].add(alpha_a[k * R128_D + i].mul(ek));
+                }
+            }
+            let act_b = lay.kappa_b * KR_ELL_G;
+            let stride_b = lay.kappa_b_pad * KR_ELL_G;
+            let mask = Some((act_b, stride_b));
+            if lay.active_m < lay.m_i {
+                let (col_eq, poly_eq) =
+                    build_block_col_eq(r_next_poly, tb.offset, stride_b, lay.active_m);
+                match alpha_b_right {
+                    Some(abr) => {
+                        let half_p = (lay.m_i / 2) * stride_b;
+                        (
+                            Some((
+                                bb,
+                                Some(col_eq),
+                                Some(half_p),
+                                Q64Ext::ONE,
+                                mask,
+                                tb.log_size,
+                            )),
+                            poly_eq,
+                            split_alpha_rows(bb.kappa, alpha_b),
+                            Some(split_alpha_rows(bb.kappa, abr)),
+                        )
+                    }
+                    None => (
+                        Some((bb, Some(col_eq), None, Q64Ext::ONE, mask, tb.log_size)),
+                        poly_eq,
+                        split_alpha_rows(bb.kappa, alpha_b),
+                        None,
+                    ),
+                }
+            } else {
+                let b = tb.log_size;
+                let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
+                match alpha_b_right {
+                    Some(abr) => (
+                        Some((bb, None, None, blk_eq, mask, b)),
+                        build_eq_table_q64_lsb(&r_next_poly[..b - 1]),
+                        split_alpha_lr(bb.kappa, alpha_b, abr, r_next_poly[b - 1]),
+                        None,
+                    ),
+                    None => (
+                        Some((bb, None, None, blk_eq, mask, b)),
+                        build_eq_table_q64_lsb(&r_next_poly[..b]),
+                        split_alpha_rows(bb.kappa, alpha_b),
+                        None,
+                    ),
+                }
+            }
+        } else {
+            (None, Vec::new(), Vec::new(), None)
+        };
+
+    // 4. Z-block prep
+    let (z_col_eq, z_eq_poly, z_blk_eq, z_cur) = if lay.active_m < lay.m_i {
+        let unit = 2 * KR_ELL_G;
+        let (col_eq, poly_eq) =
+            build_block_col_eq(r_next_poly, lay.z_block.offset, unit, lay.active_m);
+        let cur = if !alpha_bz.is_empty() {
+            Some(split_alpha_rows(st.b_z_tree.kappa, alpha_bz))
+        } else {
+            None
+        };
+        (Some(col_eq), poly_eq, Q64Ext::ONE, cur)
+    } else {
+        let b = lay.z_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
+        let (poly_eq, cur) = if !alpha_bz.is_empty() {
+            (
+                build_eq_table_q64_lsb(&r_next_poly[..b]),
+                Some(split_alpha_rows(st.b_z_tree.kappa, alpha_bz)),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        (None, poly_eq, blk_eq, cur)
+    };
+
+    // Build ONE unified flat contraction job list covering all active Stage-i matrices!
+    let mut jobs: Vec<FlatContractJob<'_>> = Vec::with_capacity(6);
+    let idx_a = jobs.len();
+    jobs.push(FlatContractJob {
+        key: st.a_tree.flat_stream_key(),
+        kappa: st.a_tree.kappa,
+        eq_poly: &eq_poly_a,
+        mask: None,
+    });
+    let (idx_tl, idx_tr) = match t_split_half {
+        Some(hp) => {
+            let il = jobs.len();
+            jobs.push(FlatContractJob {
+                key: st.b_tree.flat_stream_key(),
+                kappa: st.b_tree.kappa,
+                eq_poly: &t_eq_poly[..hp],
+                mask: None,
+            });
+            let ir = jobs.len();
+            jobs.push(FlatContractJob {
+                key: st.b_tree.flat_stream_key(),
+                kappa: st.b_tree.kappa,
+                eq_poly: &t_eq_poly[hp..],
+                mask: None,
+            });
+            (il, Some(ir))
+        }
+        None => {
+            let il = jobs.len();
+            jobs.push(FlatContractJob {
+                key: st.b_tree.flat_stream_key(),
+                kappa: st.b_tree.kappa,
+                eq_poly: &t_eq_poly,
+                mask: None,
+            });
+            (il, None)
+        }
+    };
+    let (idx_tbl, idx_tbr) = if let Some((bb, _, split_hp, _, mask, _)) = &tb_info {
+        match *split_hp {
+            Some(hp) => {
+                let il = jobs.len();
+                jobs.push(FlatContractJob {
+                    key: bb.flat_stream_key(),
+                    kappa: bb.kappa,
+                    eq_poly: &tb_eq_poly[..hp],
+                    mask: *mask,
+                });
+                let ir = jobs.len();
+                jobs.push(FlatContractJob {
+                    key: bb.flat_stream_key(),
+                    kappa: bb.kappa,
+                    eq_poly: &tb_eq_poly[hp..],
+                    mask: *mask,
+                });
+                (Some(il), Some(ir))
+            }
+            None => {
+                let il = jobs.len();
+                jobs.push(FlatContractJob {
+                    key: bb.flat_stream_key(),
+                    kappa: bb.kappa,
+                    eq_poly: &tb_eq_poly,
+                    mask: *mask,
+                });
+                (Some(il), None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let idx_bz = if z_cur.is_some() {
+        let iz = jobs.len();
+        jobs.push(FlatContractJob {
+            key: st.b_z_tree.flat_stream_key(),
+            kappa: st.b_z_tree.kappa,
+            eq_poly: &z_eq_poly,
+            mask: None,
+        });
+        Some(iz)
+    } else {
+        None
+    };
+
+    let mut r_a_full = Vec::with_capacity(R128_LOG_D + log_r);
+    r_a_full.extend_from_slice(r_next_coeff);
+    r_a_full.extend_from_slice(r_rho);
+
+    let (batch_aks, pw_eval_opt) = par_join(
+        || flat_contract_batch_q64(&jobs),
+        || {
+            bin1_w.map(|proj| match proj {
+                Bin1WProj::Single(bw, eta_w) => bw.eval_transpose_at_q64(eta_w, &r_a_full),
+                Bin1WProj::TwoLevel(b2, eta_w) => b2.eval_transpose_at_q64(eta_w, &r_a_full),
+            })
+        },
+    );
+
+    // Combine leaf NTT dots & algebraic corrections for W, T, TB, Z blocks in parallel!
+    let finish_w = || -> Q64Ext {
+        let a_eval = st
+            .a_tree
+            .eval_leaf_ntt_dot(&batch_aks[idx_a], &cur_a, &eq_next_coeff);
         let eq_rho = eval_eq_q64_lsb(r_cur_poly, r_rho);
         let mut az_dot = Q64ExtAcc::ZERO;
         for i in 0..R128_D {
             az_dot.add_mul(eq_next_coeff[i], alpha_z[i]);
         }
-        let z_eval = eq_rho.mul(az_dot.finalize());
-
-        let mut inner = g1.mul(a_eval).add(g2.mul(z_eval));
+        let z_eval_w = eq_rho.mul(az_dot.finalize());
+        let mut inner_w = g1.mul(a_eval).add(g2.mul(z_eval_w));
         if let Some(pw_eval) = pw_eval_opt {
-            inner = inner.add(g5.mul(pw_eval));
+            inner_w = inner_w.add(g5.mul(pw_eval));
         }
-        blk_eq.mul(limb_w).mul(inner)
+        blk_eq_w.mul(limb_w).mul(inner_w)
     };
-
-    let eval_t_block = || -> Q64Ext {
-        let r_l = &r_next_poly[..KR_LOG_ELL_G];
-        let log_ka = lay.kappa_a.trailing_zeros() as usize;
-        let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_ka];
-        let eq_k = build_eq_table_q64_lsb(r_k);
-        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
-        for k in 0..lay.kappa_a {
-            let ek = eq_k[k];
-            for i in 0..R128_D {
-                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
-            }
+    let finish_t = || -> Q64Ext {
+        let mut b_eval_t =
+            st.b_tree
+                .eval_leaf_ntt_dot(&batch_aks[idx_tl], &t_cur_l, &eq_next_coeff);
+        if let (Some(ir), Some(cur_r)) = (idx_tr, t_cur_r.as_ref()) {
+            b_eval_t = b_eval_t.add(st.b_tree.eval_leaf_ntt_dot(
+                &batch_aks[ir],
+                cur_r,
+                &eq_next_coeff,
+            ));
         }
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-
-        if lay.active_m < lay.m_i {
-            let unit = lay.kappa_a * KR_ELL_G;
-            let (col_eq, poly_eq) =
-                build_block_col_eq(r_next_poly, lay.t_block.offset, unit, lay.active_m);
-            let b_eval = match alpha_b_right {
-                Some(abr) => {
-                    let half_p = (lay.m_i / 2) * unit;
-                    let (bl, br) = par_join(
-                        || {
-                            st.b_tree.eval_transpose_with_eq_q64(
-                                alpha_b,
-                                &poly_eq[..half_p],
-                                &eq_next_coeff,
-                                None,
-                            )
-                        },
-                        || {
-                            st.b_tree.eval_transpose_with_eq_q64(
-                                abr,
-                                &poly_eq[half_p..],
-                                &eq_next_coeff,
-                                None,
-                            )
-                        },
-                    );
-                    bl.add(br)
-                }
+        let c_a_eval_t = match t_col_eq.as_ref() {
+            Some(ce) => eval_combined_c_adj_weights(ce, &alpha_a_comb_t),
+            None => {
+                let b = lay.t_block.log_size;
+                let r_j = &r_next_poly[KR_LOG_ELL_G + log_ka..b];
+                debug_assert_eq!(r_j.len(), log_m);
+                eval_combined_c_adj(r_j, &alpha_a_comb_t)
+            }
+        };
+        t_blk_eq.mul(b_eval_t.sub(g1.mul(gad_l_t).mul(c_a_eval_t)))
+    };
+    let finish_tb = || -> Q64Ext {
+        if let Some((bb, col_eq_opt, _, blk_eq, _, b_tb)) = &tb_info {
+            let mut b_eval_tb =
+                bb.eval_leaf_ntt_dot(&batch_aks[idx_tbl.unwrap()], &tb_cur_l, &eq_next_coeff);
+            if let (Some(ir), Some(cur_r)) = (idx_tbr, tb_cur_r.as_ref()) {
+                b_eval_tb =
+                    b_eval_tb.add(bb.eval_leaf_ntt_dot(&batch_aks[ir], cur_r, &eq_next_coeff));
+            }
+            let c_a_eval_tb = match col_eq_opt.as_ref() {
+                Some(ce) => eval_combined_c_adj_weights(ce, &alpha_a_comb_tb),
                 None => {
-                    st.b_tree
-                        .eval_transpose_with_eq_q64(alpha_b, &poly_eq, &eq_next_coeff, None)
+                    let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
+                    let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..*b_tb];
+                    debug_assert_eq!(r_j.len(), log_m);
+                    eval_combined_c_adj(r_j, &alpha_a_comb_tb)
                 }
             };
-            let c_a_eval = eval_combined_c_adj_weights(&col_eq, &alpha_a_comb);
-            return b_eval.sub(g1.mul(gad_l).mul(c_a_eval));
-        }
-
-        let b = lay.t_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.t_block.offset >> b);
-        let r_j = &r_next_poly[KR_LOG_ELL_G + log_ka..b];
-        debug_assert_eq!(r_j.len(), log_m);
-
-        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
-        r_b.extend_from_slice(r_next_coeff);
-        r_b.extend_from_slice(&r_next_poly[..b]);
-        let b_eval = match alpha_b_right {
-            Some(abr) => st.b_tree.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
-            None => st.b_tree.eval_transpose_at_q64(alpha_b, &r_b),
-        };
-        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
-        blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
-    };
-
-    let eval_tb_block = || -> Q64Ext {
-        let Some((tb, bb)) = lay.tb_block.zip(st.b_tree_b.as_ref()) else {
-            return Q64Ext::ZERO;
-        };
-        let r_l = &r_next_poly[..KR_LOG_ELL_G];
-        let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
-        let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
-        let eq_k = build_eq_table_q64_lsb(r_k);
-        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
-        for kb in 0..lay.kappa_b {
-            let k = lay.kappa_a + kb;
-            let ek = eq_k[kb];
-            for i in 0..R128_D {
-                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
-            }
-        }
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-        let act_b = lay.kappa_b * KR_ELL_G;
-        let stride_b = lay.kappa_b_pad * KR_ELL_G;
-
-        if lay.active_m < lay.m_i {
-            let (col_eq, poly_eq) =
-                build_block_col_eq(r_next_poly, tb.offset, stride_b, lay.active_m);
-            let mask = Some((act_b, stride_b));
-            let b_eval = match alpha_b_right {
-                Some(abr) => {
-                    let half_p = (lay.m_i / 2) * stride_b;
-                    let (bl, br) = par_join(
-                        || {
-                            bb.eval_transpose_with_eq_q64(
-                                alpha_b,
-                                &poly_eq[..half_p],
-                                &eq_next_coeff,
-                                mask,
-                            )
-                        },
-                        || {
-                            bb.eval_transpose_with_eq_q64(
-                                abr,
-                                &poly_eq[half_p..],
-                                &eq_next_coeff,
-                                mask,
-                            )
-                        },
-                    );
-                    bl.add(br)
-                }
-                None => bb.eval_transpose_with_eq_q64(alpha_b, &poly_eq, &eq_next_coeff, mask),
-            };
-            let c_a_eval = eval_combined_c_adj_weights(&col_eq, &alpha_a_comb);
-            return b_eval.sub(g1.mul(gad_l).mul(c_a_eval));
-        }
-
-        let b = tb.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
-        let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
-        debug_assert_eq!(r_j.len(), log_m);
-
-        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
-        r_b.extend_from_slice(r_next_coeff);
-        r_b.extend_from_slice(&r_next_poly[..b]);
-        let b_eval = match alpha_b_right {
-            Some(abr) => bb.eval_transpose_split_masked_at_q64(alpha_b, abr, &r_b, act_b, stride_b),
-            None => bb.eval_transpose_masked_at_q64(alpha_b, &r_b, act_b, stride_b),
-        };
-        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
-        blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
-    };
-
-    let eval_z_block = || -> Q64Ext {
-        let r_l = &r_next_poly[..KR_LOG_ELL_G];
-        let r_s = r_next_poly[KR_LOG_ELL_G];
-        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-        let u_ext = Q64Ext { c0: 0, c1: 1 };
-        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
-
-        if lay.active_m < lay.m_i {
-            let unit = 2 * KR_ELL_G;
-            let (col_eq, poly_eq) =
-                build_block_col_eq(r_next_poly, lay.z_block.offset, unit, lay.active_m);
-            let bz_eval = if !alpha_bz.is_empty() {
-                st.b_z_tree
-                    .eval_transpose_with_eq_q64(alpha_bz, &poly_eq, &eq_next_coeff, None)
-            } else {
-                Q64Ext::ZERO
-            };
-            let c_z_eval = eval_combined_c_adj_weights(&col_eq, alpha_z);
-            let eq_cur_col = build_eq_table_q64_lsb(r_cur_col);
-            let mut col_dot = Q64ExtAcc::ZERO;
-            for j in 0..lay.active_m {
-                col_dot.add_mul(eq_cur_col[j], col_eq[j]);
-            }
-            let t4_eval = col_dot
-                .finalize()
-                .mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
-            return g4.mul(bz_eval).add(
-                gad_l
-                    .mul(s_weight)
-                    .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
-            );
-        }
-
-        let b = lay.z_block.log_size;
-        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
-        let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
-        debug_assert_eq!(r_j.len(), log_m);
-
-        let bz_eval = if !alpha_bz.is_empty() {
-            let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
-            r_bz.extend_from_slice(r_next_coeff);
-            r_bz.extend_from_slice(&r_next_poly[..b]);
-            st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz)
+            blk_eq.mul(b_eval_tb.sub(g1.mul(gad_l_t).mul(c_a_eval_tb)))
         } else {
             Q64Ext::ZERO
+        }
+    };
+    let finish_z = || -> Q64Ext {
+        let r_s = r_next_poly[KR_LOG_ELL_G];
+        let u_ext = Q64Ext { c0: 0, c1: 1 };
+        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
+        let bz_eval = match (idx_bz, z_cur.as_ref()) {
+            (Some(iz), Some(cz)) => {
+                st.b_z_tree
+                    .eval_leaf_ntt_dot(&batch_aks[iz], cz, &eq_next_coeff)
+            }
+            _ => Q64Ext::ZERO,
         };
-
-        let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
-        let t4_eval =
-            eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
-
-        blk_eq.mul(
+        let (c_z_eval, t4_eval) = match z_col_eq.as_ref() {
+            Some(ce) => {
+                let cz = eval_combined_c_adj_weights(ce, alpha_z);
+                let eq_cur_col = build_eq_table_q64_lsb(r_cur_col);
+                let mut col_dot = Q64ExtAcc::ZERO;
+                for j in 0..lay.active_m {
+                    col_dot.add_mul(eq_cur_col[j], ce[j]);
+                }
+                let t4 = col_dot
+                    .finalize()
+                    .mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
+                (cz, t4)
+            }
+            None => {
+                let b = lay.z_block.log_size;
+                let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
+                debug_assert_eq!(r_j.len(), log_m);
+                let cz = eval_combined_c_adj(r_j, alpha_z);
+                let t4 =
+                    eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
+                (cz, t4)
+            }
+        };
+        z_blk_eq.mul(
             g4.mul(bz_eval).add(
-                gad_l
+                gad_l_t
                     .mul(s_weight)
                     .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
             ),
         )
     };
-
     let ((w_c, t_c), (tb_c, z_c)) = par_join(
-        || par_join(eval_w_block, eval_t_block),
-        || par_join(eval_tb_block, eval_z_block),
+        || par_join(finish_w, finish_t),
+        || par_join(finish_tb, finish_z),
     );
+
     w_c.add(t_c).add(tb_c).add(z_c)
 }
 

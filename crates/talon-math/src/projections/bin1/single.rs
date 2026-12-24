@@ -161,11 +161,10 @@ impl Bin1Proj256 {
         out
     }
 
-    /// Build 64 precomputed 4-row (8-bit) lookup tables for `eta` (`8` byte-LUTs per `u64` word).
-    /// Each word's `8` LUTs total `8 * 256 * 32B = 64 KiB` (fits cleanly in L1D when traversed word-outer!).
-    /// Total build cost: `64 * 256` vector adds (~15 µs).
-    fn build_eta_byte_luts(eta: &[[i64; 4]; BIN1_OUT]) -> Vec<[[i64; 4]; 256]> {
-        let mut luts = vec![[[0i64; 4]; 256]; 64];
+    /// Populate 64 precomputed 4-row (8-bit) lookup tables in-place (zero heap allocation).
+    pub(crate) fn fill_eta_byte_luts(eta: &[[i64; 4]; BIN1_OUT], luts: &mut [[[i64; 4]; 256]]) {
+        debug_assert_eq!(luts.len(), 64);
+        let sgn = [0i64, 1, -1, 0];
         for g in 0..64 {
             let e0 = eta[g * 4];
             let e1 = eta[g * 4 + 1];
@@ -173,7 +172,6 @@ impl Bin1Proj256 {
             let e3 = eta[g * 4 + 3];
             let mut t01 = [[0i64; 4]; 16];
             let mut t23 = [[0i64; 4]; 16];
-            let sgn = [0i64, 1, -1, 0];
             for lo in 0..16 {
                 let s0 = sgn[lo & 3];
                 let s1 = sgn[(lo >> 2) & 3];
@@ -192,7 +190,115 @@ impl Bin1Proj256 {
                 }
             }
         }
+    }
+
+    /// Build 64 precomputed 4-row (8-bit) lookup tables for `eta` (`8` byte-LUTs per `u64` word).
+    /// Each word's `8` LUTs total `8 * 256 * 32B = 64 KiB` (fits cleanly in L1D when traversed word-outer!).
+    /// Total build cost: `64 * 256` vector adds (~15 µs).
+    fn build_eta_byte_luts(eta: &[[i64; 4]; BIN1_OUT]) -> Vec<[[i64; 4]; 256]> {
+        let mut luts = vec![[[0i64; 4]; 256]; 64];
+        Self::fill_eta_byte_luts(eta, &mut luts);
         luts
+    }
+
+    /// Precompute all `8 × n` `mix64` hash words for `p1` once (amortized across all `m_blks` blocks
+    /// in `Bin1Proj2Level::add_scaled_transpose_into_q64`).
+    pub(crate) fn precompute_wds(&self, n: usize) -> [Vec<u64>; 8] {
+        let (k0, k1) = self.keys();
+        let step = k1 | 1;
+        let fill_word = |wi: usize| -> Vec<u64> {
+            let w_off = (wi as u64).wrapping_mul(step);
+            let mut out = vec![0u64; n];
+            let run_chunk = |base: usize, slice: &mut [u64]| {
+                #[cfg(target_arch = "x86_64")]
+                if crate::arch::avx512::has_avx512_q64() {
+                    unsafe {
+                        crate::arch::avx512::x86::avx512_bin1_fill_wds(
+                            k0,
+                            w_off,
+                            base,
+                            slice.len(),
+                            slice,
+                        );
+                    }
+                    return;
+                }
+                for (j, slot) in slice.iter_mut().enumerate() {
+                    let x = (base + j) as u64;
+                    let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
+                    *slot = Self::mix64(cur);
+                }
+            };
+            if n >= 8192 && num_threads() > 1 {
+                let blk = n.div_ceil(num_threads()).max(1024);
+                par_for_chunks_mut(&mut out, blk, |cid, slice| run_chunk(cid * blk, slice));
+            } else {
+                run_chunk(0, &mut out);
+            }
+            out
+        };
+        if n >= 4096 && num_threads() > 1 {
+            let mut v = par_map_range(8, fill_word);
+            let mut it = v.drain(..);
+            std::array::from_fn(|_| it.next().unwrap())
+        } else {
+            std::array::from_fn(fill_word)
+        }
+    }
+
+    /// Evaluate `(J^T eta)` block dots from precomputed `wds[8][len]` (`len <= 1024`) with zero hashing.
+    #[inline]
+    pub(crate) fn eval_block_dots_l1_from_wds(
+        wds: &[&[u64]; 8],
+        luts: &[[[i64; 4]; 256]],
+        acc: &mut [[i64; 4]],
+    ) {
+        let len = wds[0].len();
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() && len <= 1024 {
+            unsafe {
+                crate::arch::avx512::x86::avx512_bin1_eval_block_dots_l1_from_wds(wds, luts, acc);
+            }
+            return;
+        }
+        for slot in &mut acc[..len] {
+            *slot = [0; 4];
+        }
+        for wi in 0..8 {
+            let wd_sl = wds[wi];
+            let l0 = &luts[wi * 8];
+            let l1 = &luts[wi * 8 + 1];
+            let l2 = &luts[wi * 8 + 2];
+            let l3 = &luts[wi * 8 + 3];
+            for j in 0..len {
+                let wd = wd_sl[j];
+                let a0 = l0[(wd & 0xFF) as usize];
+                let a1 = l1[((wd >> 8) & 0xFF) as usize];
+                let a2 = l2[((wd >> 16) & 0xFF) as usize];
+                let a3 = l3[((wd >> 24) & 0xFF) as usize];
+                let dst = &mut acc[j];
+                dst[0] += a0[0] + a1[0] + a2[0] + a3[0];
+                dst[1] += a0[1] + a1[1] + a2[1] + a3[1];
+                dst[2] += a0[2] + a1[2] + a2[2] + a3[2];
+                dst[3] += a0[3] + a1[3] + a2[3] + a3[3];
+            }
+            let l4 = &luts[wi * 8 + 4];
+            let l5 = &luts[wi * 8 + 5];
+            let l6 = &luts[wi * 8 + 6];
+            let l7 = &luts[wi * 8 + 7];
+            for j in 0..len {
+                let wd = wd_sl[j];
+                let a4 = l4[((wd >> 32) & 0xFF) as usize];
+                let a5 = l5[((wd >> 40) & 0xFF) as usize];
+                let a6 = l6[((wd >> 48) & 0xFF) as usize];
+                let a7 = l7[(wd >> 56) as usize];
+                let dst = &mut acc[j];
+                dst[0] += a4[0] + a5[0] + a6[0] + a7[0];
+                dst[1] += a4[1] + a5[1] + a6[1] + a7[1];
+                dst[2] += a4[2] + a5[2] + a6[2] + a7[2];
+                dst[3] += a4[3] + a5[3] + a6[3] + a7[3];
+            }
+        }
     }
 
     /// Precompute 128 2-row (4-bit, 16-entry) nibble LUTs (`64 KiB` total — 100% L1D-resident!).
@@ -548,7 +654,7 @@ impl Bin1Proj256 {
     }
 
     #[inline(always)]
-    fn split_q64_eta_limbs(eta: &[Q64Ext], gamma: Q64Ext) -> [[i64; 4]; BIN1_OUT] {
+    pub(crate) fn split_q64_eta_limbs(eta: &[Q64Ext], gamma: Q64Ext) -> [[i64; 4]; BIN1_OUT] {
         let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
             let g = eta[i].mul(gamma);
@@ -563,7 +669,7 @@ impl Bin1Proj256 {
     }
 
     #[inline(always)]
-    fn recombine_q64_from_limbs(s: [i64; 4]) -> Q64Ext {
+    pub(crate) fn recombine_q64_from_limbs(s: [i64; 4]) -> Q64Ext {
         let c0_sum = (s[0] as i128) + ((s[1] as i128) << 32);
         let c1_sum = (s[2] as i128) + ((s[3] as i128) << 32);
         Q64Ext {
@@ -868,9 +974,8 @@ impl Bin1Proj256 {
                 eta4[3][i] as i64,
             ];
         }
-        // Use L1-resident 4-bit nibble LUTs (`64 KiB` total, 8× faster build!) for `n_scalars <= 262_144`,
-        // and 8-bit byte LUTs with `TILE = 1024` (16 polys) for `524K+`!
-        let use_nibble = n_scalars <= 262_144;
+        // Use 4-bit nibble LUTs only below 2048 scalars; 8-bit byte LUTs halve YMM loads for 2K+ scalars!
+        let use_nibble = n_scalars < 2048;
         let nib_luts = if use_nibble {
             Self::build_eta_nibble_luts(&eta_t)
         } else {

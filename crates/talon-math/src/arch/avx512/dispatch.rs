@@ -249,18 +249,57 @@ impl Avx512Q64Token {
     }
 
     #[inline]
-    pub fn q32ext8_eval_row_slots(
+    pub fn q32ext8_eval_row_slots_soa(
         self,
         weights: &[Q32Ext8],
-        a_row: &[[Q32Ext8; 8]],
+        a_row_soa: &[Q32Ext8],
+        row_stride: usize,
     ) -> [Q32Ext8; 8] {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            x86::avx512_q32ext8_eval_row_slots(weights, a_row)
+            x86::avx512_q32ext8_eval_row_slots_soa(weights, a_row_soa, row_stride)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (weights, a_row);
+            let _ = (weights, a_row_soa, row_stride);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q32_slot_dot_row(
+        self,
+        a_row: &[[u32; 64]],
+        w_ntt: &[[u32; 64]],
+        slot_roots: &[u32; 8],
+    ) -> [u32; 64] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_q32_slot_dot_row(a_row, w_ntt, slot_roots)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (a_row, w_ntt, slot_roots);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q64ext_mul_scalar_64(
+        self,
+        s: Q64Ext,
+        src_c0: &[u64; 64],
+        src_c1: &[u64; 64],
+        dst_c0: &mut [u64; 64],
+        dst_c1: &mut [u64; 64],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_mul_scalar_64_avx512(s, src_c0, src_c1, dst_c0, dst_c1);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (s, src_c0, src_c1, dst_c0, dst_c1);
             match self._never {}
         }
     }
@@ -611,6 +650,87 @@ impl Avx512IfmaToken {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (k0, k1, row_k, j_start, eq_slice, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn q64_flat_stream_comb_ifma_masked(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        g_start: usize,
+        n_groups: usize,
+        active_in_stride: usize,
+        stride: usize,
+        eq_poly: &[Q64Ext],
+        out: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_stream_comb_ifma_masked_avx512(
+                k0,
+                k1,
+                row_k,
+                g_start,
+                n_groups,
+                active_in_stride,
+                stride,
+                eq_poly,
+                out,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                k0,
+                k1,
+                row_k,
+                g_start,
+                n_groups,
+                active_in_stride,
+                stride,
+                eq_poly,
+                out,
+            );
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q32ext8_eval_row_slots_soa(
+        self,
+        weights: &[Q32Ext8],
+        a_row_soa: &[Q32Ext8],
+        row_stride: usize,
+    ) -> [Q32Ext8; 8] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_ifma_q32ext8_eval_row_slots_soa(weights, a_row_soa, row_stride)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (weights, a_row_soa, row_stride);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q32_slot_dot_row(
+        self,
+        a_row: &[[u32; 64]],
+        w_ntt: &[[u32; 64]],
+        slot_roots: &[u32; 8],
+    ) -> [u32; 64] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_ifma_q32_slot_dot_row(a_row, w_ntt, slot_roots)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (a_row, w_ntt, slot_roots);
             match self._never {}
         }
     }

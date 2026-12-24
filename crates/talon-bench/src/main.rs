@@ -138,7 +138,7 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
         let claim_scaled = claim.mul(c_16);
         let n_sc = 2 * m_len;
         let rms16 = 32768.0f64 / 3.0f64.sqrt();
-        let stage0_beta_w = ((32.0 * (n_sc as f64)).sqrt() * rms16 * 1.15).ceil() as u128;
+        let stage0_beta_w = ((32.0 * (n_sc as f64)).sqrt() * rms16 * 1.10).ceil() as u128;
 
         for mode in [
             TailMode::Fanned,

@@ -1458,8 +1458,8 @@ pub(crate) fn flat_contract_rows_q64(
     let nt = num_threads().max(1);
     let min_chunks = n_cols.div_ceil(65536);
     let desired_chunks = if n_cols >= 512 && nt > 1 {
-        ((nt * 2).div_ceil(kappa))
-            .clamp(1, 8)
+        ((nt * 4).div_ceil(kappa))
+            .clamp(1, 32)
             .min(n_cols / 128)
             .max(min_chunks)
     } else {
@@ -1526,21 +1526,17 @@ pub(crate) fn flat_contract_rows_masked_q64(
     let contract_groups = |k: usize, g_lo: usize, g_hi: usize| -> [Q64Ext; R128_D] {
         let mut out = [Q64Ext::ZERO; R128_D];
         if let Some(ifma) = Avx512IfmaToken::try_new() {
-            let mut tmp = [Q64Ext::ZERO; R128_D];
-            for g in g_lo..g_hi {
-                let j_lo = g * stride;
-                ifma.q64_flat_stream_comb_ifma(
-                    key.k0,
-                    key.k1,
-                    k,
-                    j_lo,
-                    &eq_poly[j_lo..j_lo + active_in_stride],
-                    &mut tmp,
-                );
-                for i in 0..R128_D {
-                    out[i] = out[i].add(tmp[i]);
-                }
-            }
+            ifma.q64_flat_stream_comb_ifma_masked(
+                key.k0,
+                key.k1,
+                k,
+                g_lo,
+                g_hi - g_lo,
+                active_in_stride,
+                stride,
+                eq_poly,
+                &mut out,
+            );
             return out;
         }
         if let Some(avx) = Avx512Q64Token::try_new().filter(|_| active_in_stride <= 65536) {
@@ -1582,8 +1578,8 @@ pub(crate) fn flat_contract_rows_masked_q64(
 
     let nt = num_threads().max(1);
     let n_chunks = if n_groups >= 8 && nt > 1 {
-        ((nt * 2).div_ceil(kappa))
-            .clamp(1, 8)
+        ((nt * 4).div_ceil(kappa))
+            .clamp(1, 32)
             .min(n_groups / 4)
             .max(1)
     } else {
@@ -1701,4 +1697,188 @@ pub(crate) fn flat_eval_transpose_split_masked_parts(
         _ => flat_contract_rows_q64(key, kappa, &eq_poly),
     };
     (aks, cur, eq_coeff)
+}
+
+/// Descriptor for one flat Ajtai matrix contraction inside a unified multi-matrix Rayon batch.
+pub(crate) struct FlatContractJob<'a> {
+    pub key: FlatStreamKey,
+    pub kappa: usize,
+    pub eq_poly: &'a [Q64Ext],
+    pub mask: Option<(usize, usize)>,
+}
+
+/// Execute multiple flat Ajtai verifier contractions (`a_tree`, `b_tree`, `b_tree_b`, `b_z_tree`)
+/// inside ONE unified Rayon `par_map_range` of work-balanced slices (eliminates nested `par_join`
+/// load imbalance across 16 cores!).
+pub(crate) fn flat_contract_batch_q64(jobs: &[FlatContractJob<'_>]) -> Vec<Vec<[Q64Ext; R128_D]>> {
+    let nt = num_threads().max(1);
+    if nt <= 1 {
+        return jobs
+            .iter()
+            .map(|j| match j.mask {
+                Some((act, st)) if act < st => {
+                    flat_contract_rows_masked_q64(j.key, j.kappa, j.eq_poly, act, st)
+                }
+                _ => flat_contract_rows_q64(j.key, j.kappa, j.eq_poly),
+            })
+            .collect();
+    }
+
+    let eff_cols: Vec<usize> = jobs
+        .iter()
+        .map(|j| match j.mask {
+            Some((act, st)) if act < st => (j.eq_poly.len() / st) * act,
+            _ => j.eq_poly.len(),
+        })
+        .collect();
+    let total_work: usize = jobs
+        .iter()
+        .zip(&eff_cols)
+        .map(|(j, &ec)| j.kappa * ec)
+        .sum();
+    if total_work == 0 {
+        return jobs
+            .iter()
+            .map(|j| vec![[Q64Ext::ZERO; R128_D]; j.kappa])
+            .collect();
+    }
+
+    // Target ~4 equal-work tasks per thread across all matrices combined.
+    let target_tasks = (nt * 4).max(16);
+    let target_slice_work = total_work.div_ceil(target_tasks).max(256);
+
+    // (job_idx, row_k, start_idx, end_idx) where start/end are col indices (unmasked) or group indices (masked).
+    let mut tasks: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(target_tasks * 2);
+    for (ji, j) in jobs.iter().enumerate() {
+        let ec = eff_cols[ji];
+        if ec == 0 || j.kappa == 0 {
+            continue;
+        }
+        match j.mask {
+            Some((act, st)) if act < st => {
+                let n_groups = j.eq_poly.len() / st;
+                let n_chunks = ec.div_ceil(target_slice_work).min(n_groups).max(1);
+                let grp_chunk = n_groups.div_ceil(n_chunks);
+                for k in 0..j.kappa {
+                    let mut g = 0usize;
+                    while g < n_groups {
+                        let g_hi = (g + grp_chunk).min(n_groups);
+                        tasks.push((ji, k, g, g_hi));
+                        g = g_hi;
+                    }
+                }
+            }
+            _ => {
+                let n_cols = j.eq_poly.len();
+                let min_chunks = n_cols.div_ceil(65536);
+                let n_chunks = n_cols
+                    .div_ceil(target_slice_work)
+                    .max(min_chunks)
+                    .min(n_cols)
+                    .max(1);
+                let col_chunk = n_cols.div_ceil(n_chunks);
+                for k in 0..j.kappa {
+                    let mut c = 0usize;
+                    while c < n_cols {
+                        let c_hi = (c + col_chunk).min(n_cols);
+                        tasks.push((ji, k, c, c_hi));
+                        c = c_hi;
+                    }
+                }
+            }
+        }
+    }
+
+    let ifma_tok = Avx512IfmaToken::try_new();
+    let avx_tok = Avx512Q64Token::try_new();
+    let partials: Vec<[Q64Ext; R128_D]> = par_map_range(tasks.len(), |tid| {
+        let (ji, k, lo, hi) = tasks[tid];
+        let j = &jobs[ji];
+        let mut out = [Q64Ext::ZERO; R128_D];
+        match j.mask {
+            Some((act, st)) if act < st => {
+                if let Some(ifma) = ifma_tok {
+                    ifma.q64_flat_stream_comb_ifma_masked(
+                        j.key.k0,
+                        j.key.k1,
+                        k,
+                        lo,
+                        hi - lo,
+                        act,
+                        st,
+                        j.eq_poly,
+                        &mut out,
+                    );
+                } else if let Some(avx) = avx_tok.filter(|_| act <= 65536) {
+                    let mut tmp = [Q64Ext::ZERO; R128_D];
+                    for g in lo..hi {
+                        let j_lo = g * st;
+                        avx.q64_flat_stream_comb(
+                            j.key.k0,
+                            j.key.k1,
+                            k,
+                            j_lo,
+                            &j.eq_poly[j_lo..j_lo + act],
+                            &mut tmp,
+                        );
+                        for i in 0..R128_D {
+                            out[i] = out[i].add(tmp[i]);
+                        }
+                    }
+                } else {
+                    let mut acc = [Q64ExtAcc::ZERO; R128_D];
+                    for g in lo..hi {
+                        let j_lo = g * st;
+                        for (dj, &ej) in j.eq_poly[j_lo..j_lo + act].iter().enumerate() {
+                            if ej.c0 == 0 && ej.c1 == 0 {
+                                continue;
+                            }
+                            let raw = j.key.gen_poly(k, j_lo + dj);
+                            for i in 0..R128_D {
+                                acc[i].add_scaled_u64(ej, raw[i]);
+                            }
+                        }
+                    }
+                    for i in 0..R128_D {
+                        out[i] = acc[i].finalize();
+                    }
+                }
+            }
+            _ => {
+                let sl = &j.eq_poly[lo..hi];
+                if let Some(ifma) = ifma_tok {
+                    ifma.q64_flat_stream_comb_ifma(j.key.k0, j.key.k1, k, lo, sl, &mut out);
+                } else if let Some(avx) = avx_tok.filter(|_| sl.len() <= 65536) {
+                    avx.q64_flat_stream_comb(j.key.k0, j.key.k1, k, lo, sl, &mut out);
+                } else {
+                    let mut acc = [Q64ExtAcc::ZERO; R128_D];
+                    for (dj, &ej) in sl.iter().enumerate() {
+                        if ej.c0 == 0 && ej.c1 == 0 {
+                            continue;
+                        }
+                        let raw = j.key.gen_poly(k, lo + dj);
+                        for i in 0..R128_D {
+                            acc[i].add_scaled_u64(ej, raw[i]);
+                        }
+                    }
+                    for i in 0..R128_D {
+                        out[i] = acc[i].finalize();
+                    }
+                }
+            }
+        }
+        out
+    });
+
+    let mut results: Vec<Vec<[Q64Ext; R128_D]>> = jobs
+        .iter()
+        .map(|j| vec![[Q64Ext::ZERO; R128_D]; j.kappa])
+        .collect();
+    for ((ji, k, _, _), pt) in tasks.into_iter().zip(partials) {
+        let dst = &mut results[ji][k];
+        for i in 0..R128_D {
+            dst[i] = dst[i].add(pt[i]);
+        }
+    }
+    results
 }
