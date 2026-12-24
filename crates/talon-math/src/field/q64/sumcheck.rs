@@ -33,18 +33,61 @@ pub fn eval_eq_q64_lsb(r: &[Q64Ext], x: &[Q64Ext]) -> Q64Ext {
     acc
 }
 
-/// Evaluate the MLE of a small-integer vector `w` at LSB-first point `r` over `F_{q^2}`.
-pub fn eval_mle_i64_q64_lsb(w: &[i64], r: &[Q64Ext]) -> Q64Ext {
-    let eq = build_eq_table_q64_lsb(r);
-    assert_eq!(w.len(), eq.len());
-    let mut acc = Q64ExtAcc::ZERO;
-    for i in 0..w.len() {
-        let v = w[i];
-        if v != 0 {
-            acc.add_scaled_i64(eq[i], v);
+fn eval_mle_small_q64_lsb<T: Copy + Sync>(
+    w: &[T],
+    r: &[Q64Ext],
+    to_i64: impl Fn(T) -> i64 + Sync,
+) -> Q64Ext {
+    assert_eq!(w.len(), 1usize << r.len());
+    if r.len() <= 14 {
+        let eq = build_eq_table_q64_lsb(r);
+        let mut acc = Q64ExtAcc::ZERO;
+        for (i, &val) in w.iter().enumerate() {
+            let v = to_i64(val);
+            if v != 0 {
+                acc.add_scaled_i64(eq[i], v);
+            }
         }
+        return acc.finalize();
     }
-    acc.finalize()
+    let lo_vars = r.len() / 2;
+    let lo_len = 1usize << lo_vars;
+    let eq_lo = build_eq_table_q64_lsb(&r[..lo_vars]);
+    let eq_hi = build_eq_table_q64_lsb(&r[lo_vars..]);
+    let partials: Vec<Q64Ext> = crate::config::par_map_range(eq_hi.len(), |hi| {
+        let row = &w[hi * lo_len..(hi + 1) * lo_len];
+        let mut acc = Q64ExtAcc::ZERO;
+        for (lo, &val) in row.iter().enumerate() {
+            let v = to_i64(val);
+            if v != 0 {
+                acc.add_scaled_i64(eq_lo[lo], v);
+            }
+        }
+        acc.finalize().mul(eq_hi[hi])
+    });
+    let mut tot = Q64Ext::ZERO;
+    for p in partials {
+        tot = tot.add(p);
+    }
+    tot
+}
+
+/// Evaluate the MLE of a small-integer vector `w` at LSB-first point `r` over `F_{q^2}`
+/// using a factored `O(sqrt(N))`-memory split (`eq(r_lo) x eq(r_hi)`).
+pub fn eval_mle_i64_q64_lsb(w: &[i64], r: &[Q64Ext]) -> Q64Ext {
+    eval_mle_small_q64_lsb(w, r, |v| v)
+}
+
+/// Evaluate the MLE of a signed 32-bit vector `w` at LSB-first point `r` over `F_{q^2}`
+/// using a factored `O(sqrt(N))`-memory split.
+pub fn eval_mle_i32_q64_lsb(w: &[i32], r: &[Q64Ext]) -> Q64Ext {
+    eval_mle_small_q64_lsb(w, r, |v| v as i64)
+}
+
+/// Evaluate the MLE of a signed 8-bit vector `w` at LSB-first point `r` over `F_{q^2}`
+/// using a factored `O(sqrt(N))`-memory split.
+pub fn eval_mle_i8_q64_lsb(w: &[i8], r: &[Q64Ext]) -> Q64Ext {
+    eval_mle_small_q64_lsb(w, r, |v| v as i64)
 }
 
 #[derive(Clone, Debug)]
