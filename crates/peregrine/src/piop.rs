@@ -351,55 +351,75 @@ pub fn prove_unified_piop_q64(
                     let ht_1 = &ht_ref[b1..b1 + FALCON_N];
 
                     // Pure integer norm sum across all 512 coeffs (+ 4 slack slots of `e`)!
-                    let mut n0: i128 = 0;
-                    let mut n2: i128 = 0;
-                    let mut n3: i128 = 0;
-                    let mut r0 = Q64ExtAcc::ZERO;
-                    let mut r2 = Q64ExtAcc::ZERO;
-                    let mut r3 = Q64ExtAcc::ZERO;
+                    let (mut n0, mut n2, mut n3, r0_fin, r2_fin, r3_fin) = {
+                        #[cfg(target_arch = "x86_64")]
+                        let avx = if talon_math::arch::avx512::has_avx512_q64() {
+                            Some(unsafe {
+                                talon_math::arch::avx512::x86::peregrine_round0_sig_eval_avx512(
+                                    s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef,
+                                    FALCON_Q,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let avx: Option<(i128, i128, i128, Q64Ext, Q64Ext, Q64Ext)> = None;
+                        if let Some(res) = avx {
+                            res
+                        } else {
+                            let mut n0: i128 = 0;
+                            let mut n2: i128 = 0;
+                            let mut n3: i128 = 0;
+                            let mut r0 = Q64ExtAcc::ZERO;
+                            let mut r2 = Q64ExtAcc::ZERO;
+                            let mut r3 = Q64ExtAcc::ZERO;
 
-                    for j in 0..FALCON_N {
-                        let u0 = s1_0[j];
-                        let u1 = s1_1[j];
-                        let du = u1 - u0;
-                        let u2 = u1 + du;
-                        let u3 = u2 + du;
+                            for j in 0..FALCON_N {
+                                let u0 = s1_0[j];
+                                let u1 = s1_1[j];
+                                let du = u1 - u0;
+                                let u2 = u1 + du;
+                                let u3 = u2 + du;
 
-                        let v0 = s2_0[j];
-                        let v1 = s2_1[j];
-                        let dv = v1 - v0;
-                        let v2 = v1 + dv;
-                        let v3 = v2 + dv;
+                                let v0 = s2_0[j];
+                                let v1 = s2_1[j];
+                                let dv = v1 - v0;
+                                let v2 = v1 + dv;
+                                let v3 = v2 + dv;
 
-                        n0 += (u0 * u0 + v0 * v0) as i128;
-                        n2 += (u2 * u2 + v2 * v2) as i128;
-                        n3 += (u3 * u3 + v3 * v3) as i128;
+                                n0 += (u0 * u0 + v0 * v0) as i128;
+                                n2 += (u2 * u2 + v2 * v2) as i128;
+                                n3 += (u3 * u3 + v3 * v3) as i128;
 
-                        // `eq_rcoef[j] * (s1 - 12289 * k)`
-                        let kv0 = k_0[j];
-                        let kv1 = k_1[j];
-                        let dkv = kv1 - kv0;
-                        let kv2 = kv1 + dkv;
-                        let kv3 = kv2 + dkv;
+                                // `eq_rcoef[j] * (s1 - 12289 * k)`
+                                let kv0 = k_0[j];
+                                let kv1 = k_1[j];
+                                let dkv = kv1 - kv0;
+                                let kv2 = kv1 + dkv;
+                                let kv3 = kv2 + dkv;
 
-                        let lin0 = u0 - FALCON_Q * kv0;
-                        let lin2 = u2 - FALCON_Q * kv2;
-                        let lin3 = u3 - FALCON_Q * kv3;
-                        let ec = eq_rcoef[j];
-                        r0.add_scaled_i64(ec, lin0);
-                        r2.add_scaled_i64(ec, lin2);
-                        r3.add_scaled_i64(ec, lin3);
+                                let lin0 = u0 - FALCON_Q * kv0;
+                                let lin2 = u2 - FALCON_Q * kv2;
+                                let lin3 = u3 - FALCON_Q * kv3;
+                                let ec = eq_rcoef[j];
+                                r0.add_scaled_i64(ec, lin0);
+                                r2.add_scaled_i64(ec, lin2);
+                                r3.add_scaled_i64(ec, lin3);
 
-                        // `h_tilde[j] * s2[j]`
-                        let h0 = ht_0[j];
-                        let h1 = ht_1[j];
-                        let dh = h1.sub(h0);
-                        let h2 = h1.add(dh);
-                        let h3 = h2.add(dh);
-                        r0.add_scaled_i64(h0, v0);
-                        r2.add_scaled_i64(h2, v2);
-                        r3.add_scaled_i64(h3, v3);
-                    }
+                                // `h_tilde[j] * s2[j]`
+                                let h0 = ht_0[j];
+                                let h1 = ht_1[j];
+                                let dh = h1.sub(h0);
+                                let h2 = h1.add(dh);
+                                let h3 = h2.add(dh);
+                                r0.add_scaled_i64(h0, v0);
+                                r2.add_scaled_i64(h2, v2);
+                                r3.add_scaled_i64(h3, v3);
+                            }
+                            (n0, n2, n3, r0.finalize(), r2.finalize(), r3.finalize())
+                        }
+                    };
                     // Only first 4 entries of `e` per signature are nonzero!
                     for c in 0..4 {
                         let ev0 = e_0[c];
@@ -414,9 +434,9 @@ pub fn prove_unified_piop_q64(
                     a0.add_scaled_i64(en0, n0 as i64);
                     a2.add_scaled_i64(en2, n2 as i64);
                     a3.add_scaled_i64(en3, n3 as i64);
-                    a0.add_mul(es0, r0.finalize());
-                    a2.add_mul(es2, r2.finalize());
-                    a3.add_mul(es3, r3.finalize());
+                    a0.add_mul(es0, r0_fin);
+                    a2.add_mul(es2, r2_fin);
+                    a3.add_mul(es3, r3_fin);
 
                     if let Some(d_arr) = dense_ref {
                         for (q_idx, w_pair) in [
@@ -484,6 +504,19 @@ pub fn prove_unified_piop_q64(
             for (tid, out_ch) in dst.chunks_mut(ch).enumerate() {
                 let start = tid * ch;
                 s.spawn(move || {
+                    #[cfg(target_arch = "x86_64")]
+                    if talon_math::arch::avx512::has_avx512_q64() && out_ch.len() >= 8 {
+                        let cnt = out_ch.len();
+                        unsafe {
+                            talon_math::arch::avx512::x86::q64ext_msb_fold_i64_avx512(
+                                &src[start..start + cnt],
+                                &src[half + start..half + start + cnt],
+                                out_ch,
+                                r,
+                            );
+                        }
+                        return;
+                    }
                     for (loc, slot) in out_ch.iter_mut().enumerate() {
                         let idx = start + loc;
                         let a = src[idx];
@@ -537,6 +570,15 @@ pub fn prove_unified_piop_q64(
             par_scope(|s| {
                 for (lo_ch, hi_ch) in lo.chunks_mut(ch).zip(hi.chunks(ch)) {
                     s.spawn(move || {
+                        #[cfg(target_arch = "x86_64")]
+                        if talon_math::arch::avx512::has_avx512_q64() && lo_ch.len() >= 8 {
+                            unsafe {
+                                talon_math::arch::avx512::x86::q64ext_msb_fold_in_place_avx512(
+                                    lo_ch, hi_ch, r,
+                                );
+                            }
+                            return;
+                        }
                         for (a, &b) in lo_ch.iter_mut().zip(hi_ch.iter()) {
                             let av = *a;
                             *a = av.add(r.mul(b.sub(av)));
@@ -545,9 +587,22 @@ pub fn prove_unified_piop_q64(
                 }
             });
         } else {
-            for idx in 0..half {
-                let av = buf[idx];
-                buf[idx] = av.add(r.mul(buf[idx + half].sub(av)));
+            let (lo, hi) = buf.split_at_mut(half);
+            #[cfg(target_arch = "x86_64")]
+            if talon_math::arch::avx512::has_avx512_q64() && half >= 8 {
+                unsafe {
+                    talon_math::arch::avx512::x86::q64ext_msb_fold_in_place_avx512(lo, hi, r);
+                }
+            } else {
+                for (a, &b) in lo.iter_mut().zip(hi.iter()) {
+                    let av = *a;
+                    *a = av.add(r.mul(b.sub(av)));
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for (a, &b) in lo.iter_mut().zip(hi.iter()) {
+                let av = *a;
+                *a = av.add(r.mul(b.sub(av)));
             }
         }
         buf.truncate(half);
@@ -614,56 +669,98 @@ pub fn prove_unified_piop_q64(
                         let b0 = i * FALCON_N;
                         let b1 = i2 * FALCON_N;
 
+                        let (n0_512, n2_512, n3_512, r0_fin, r2_fin, r3_fin) = {
+                            #[cfg(target_arch = "x86_64")]
+                            let avx = if talon_math::arch::avx512::has_avx512_q64() {
+                                Some(unsafe {
+                                    talon_math::arch::avx512::x86::peregrine_roundk_sig_eval_avx512(
+                                        &s1_r[b0..b0 + FALCON_N],
+                                        &s1_r[b1..b1 + FALCON_N],
+                                        &s2_r[b0..b0 + FALCON_N],
+                                        &s2_r[b1..b1 + FALCON_N],
+                                        &kv_r[b0..b0 + FALCON_N],
+                                        &kv_r[b1..b1 + FALCON_N],
+                                        &ht_r[b0..b0 + FALCON_N],
+                                        &ht_r[b1..b1 + FALCON_N],
+                                        eq_rcoef,
+                                        FALCON_Q as u64,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let avx: Option<(Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext)> =
+                                None;
+                            if let Some(res) = avx {
+                                res
+                            } else {
+                                let mut n0 = Q64ExtAcc::ZERO;
+                                let mut n2 = Q64ExtAcc::ZERO;
+                                let mut n3 = Q64ExtAcc::ZERO;
+                                let mut r0_acc = Q64ExtAcc::ZERO;
+                                let mut r2_acc = Q64ExtAcc::ZERO;
+                                let mut r3_acc = Q64ExtAcc::ZERO;
+
+                                for j in 0..FALCON_N {
+                                    let u0 = s1_r[b0 + j];
+                                    let u1 = s1_r[b1 + j];
+                                    let du = u1.sub(u0);
+                                    let u2 = u1.add(du);
+                                    let u3 = u2.add(du);
+
+                                    let v0 = s2_r[b0 + j];
+                                    let v1 = s2_r[b1 + j];
+                                    let dv = v1.sub(v0);
+                                    let v2 = v1.add(dv);
+                                    let v3 = v2.add(dv);
+
+                                    n0.add_mul(u0, u0);
+                                    n0.add_mul(v0, v0);
+                                    n2.add_mul(u2, u2);
+                                    n2.add_mul(v2, v2);
+                                    n3.add_mul(u3, u3);
+                                    n3.add_mul(v3, v3);
+
+                                    let k0 = kv_r[b0 + j];
+                                    let k1 = kv_r[b1 + j];
+                                    let dk = k1.sub(k0);
+                                    let k2 = k1.add(dk);
+                                    let k3 = k2.add(dk);
+
+                                    let ec = eq_rcoef[j];
+                                    let lin0 = u0.sub(k0.scale_base(FALCON_Q as u64));
+                                    let lin2 = u2.sub(k2.scale_base(FALCON_Q as u64));
+                                    let lin3 = u3.sub(k3.scale_base(FALCON_Q as u64));
+                                    r0_acc.add_mul(ec, lin0);
+                                    r2_acc.add_mul(ec, lin2);
+                                    r3_acc.add_mul(ec, lin3);
+
+                                    let h0 = ht_r[b0 + j];
+                                    let h1 = ht_r[b1 + j];
+                                    let dh = h1.sub(h0);
+                                    let h2 = h1.add(dh);
+                                    let h3 = h2.add(dh);
+                                    r0_acc.add_mul(h0, v0);
+                                    r2_acc.add_mul(h2, v2);
+                                    r3_acc.add_mul(h3, v3);
+                                }
+                                (
+                                    n0.finalize(),
+                                    n2.finalize(),
+                                    n3.finalize(),
+                                    r0_acc.finalize(),
+                                    r2_acc.finalize(),
+                                    r3_acc.finalize(),
+                                )
+                            }
+                        };
                         let mut n0 = Q64ExtAcc::ZERO;
                         let mut n2 = Q64ExtAcc::ZERO;
                         let mut n3 = Q64ExtAcc::ZERO;
-                        let mut r0_acc = Q64ExtAcc::ZERO;
-                        let mut r2_acc = Q64ExtAcc::ZERO;
-                        let mut r3_acc = Q64ExtAcc::ZERO;
-
-                        for j in 0..FALCON_N {
-                            let u0 = s1_r[b0 + j];
-                            let u1 = s1_r[b1 + j];
-                            let du = u1.sub(u0);
-                            let u2 = u1.add(du);
-                            let u3 = u2.add(du);
-
-                            let v0 = s2_r[b0 + j];
-                            let v1 = s2_r[b1 + j];
-                            let dv = v1.sub(v0);
-                            let v2 = v1.add(dv);
-                            let v3 = v2.add(dv);
-
-                            n0.add_mul(u0, u0);
-                            n0.add_mul(v0, v0);
-                            n2.add_mul(u2, u2);
-                            n2.add_mul(v2, v2);
-                            n3.add_mul(u3, u3);
-                            n3.add_mul(v3, v3);
-
-                            let k0 = kv_r[b0 + j];
-                            let k1 = kv_r[b1 + j];
-                            let dk = k1.sub(k0);
-                            let k2 = k1.add(dk);
-                            let k3 = k2.add(dk);
-
-                            let ec = eq_rcoef[j];
-                            let lin0 = u0.sub(k0.scale_base(FALCON_Q as u64));
-                            let lin2 = u2.sub(k2.scale_base(FALCON_Q as u64));
-                            let lin3 = u3.sub(k3.scale_base(FALCON_Q as u64));
-                            r0_acc.add_mul(ec, lin0);
-                            r2_acc.add_mul(ec, lin2);
-                            r3_acc.add_mul(ec, lin3);
-
-                            let h0 = ht_r[b0 + j];
-                            let h1 = ht_r[b1 + j];
-                            let dh = h1.sub(h0);
-                            let h2 = h1.add(dh);
-                            let h3 = h2.add(dh);
-                            r0_acc.add_mul(h0, v0);
-                            r2_acc.add_mul(h2, v2);
-                            r3_acc.add_mul(h3, v3);
-                        }
+                        n0.add_assign(n0_512);
+                        n2.add_assign(n2_512);
+                        n3.add_assign(n3_512);
                         let eb0 = i * 4;
                         let eb1 = i2 * 4;
                         for c in 0..4 {
@@ -679,9 +776,9 @@ pub fn prove_unified_piop_q64(
                         a0.add_mul(en0, n0.finalize());
                         a2.add_mul(en2, n2.finalize());
                         a3.add_mul(en3, n3.finalize());
-                        a0.add_mul(es0, r0_acc.finalize());
-                        a2.add_mul(es2, r2_acc.finalize());
-                        a3.add_mul(es3, r3_acc.finalize());
+                        a0.add_mul(es0, r0_fin);
+                        a2.add_mul(es2, r2_fin);
+                        a3.add_mul(es3, r3_fin);
 
                         if let Some(d_arr) = d_opt {
                             for (q_idx, w_sl) in [(0usize, s1_r), (1, s2_r), (2, kv_r)] {

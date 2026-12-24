@@ -7,7 +7,7 @@
 //!    via 3-limb 22-bit splitting (max intermediate `512 * 2^44 = 2^53 << p_GL`, zero CRT needed!).
 
 use talon_math::field::goldilocks::{gl_canon, gl_from_i64, gl_mul_nc, GlNttPlan, GOLDILOCKS_P};
-use talon_math::field::q64::{q_add, q_from_i64, q_mul, q_neg, q_reduce128, Q64Ext, Q64_P};
+use talon_math::field::q64::{q_add, q_from_i64, q_neg, q_reduce128, Q64Ext, Q64_P};
 
 use crate::{FALCON_N, FALCON_Q};
 
@@ -112,12 +112,35 @@ pub fn compute_h_tilde_from_hat(
     let mut b1 = [0u64; FALCON_N];
     let mut b2 = [0u64; FALCON_N];
     let mut b3 = [0u64; FALCON_N];
-    for k in 0..FALCON_N {
-        let hk = h_ntt_gl[k];
-        b0[k] = gl_mul_nc(hk, eq_hat[0][k]);
-        b1[k] = gl_mul_nc(hk, eq_hat[1][k]);
-        b2[k] = gl_mul_nc(hk, eq_hat[2][k]);
-        b3[k] = gl_mul_nc(hk, eq_hat[3][k]);
+    #[cfg(target_arch = "x86_64")]
+    let used_avx = if talon_math::arch::avx512::has_avx512_q64() {
+        unsafe {
+            talon_math::arch::avx512::x86::gl_mul4_slice_avx512(
+                h_ntt_gl,
+                &eq_hat[0],
+                &eq_hat[1],
+                &eq_hat[2],
+                &eq_hat[3],
+                &mut b0,
+                &mut b1,
+                &mut b2,
+                &mut b3,
+            );
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let used_avx = false;
+    if !used_avx {
+        for k in 0..FALCON_N {
+            let hk = h_ntt_gl[k];
+            b0[k] = gl_mul_nc(hk, eq_hat[0][k]);
+            b1[k] = gl_mul_nc(hk, eq_hat[1][k]);
+            b2[k] = gl_mul_nc(hk, eq_hat[2][k]);
+            b3[k] = gl_mul_nc(hk, eq_hat[3][k]);
+        }
     }
     ntt.inverse(&mut b0);
     ntt.inverse(&mut b1);
@@ -130,7 +153,9 @@ pub fn compute_h_tilde_from_hat(
         let hi = gl_to_centered_i64(gl_canon(hi_gl));
         let lo_q = q_from_i64(lo);
         let hi_q = q_from_i64(hi);
-        q_add(lo_q, q_mul(hi_q, 1u64 << 32))
+        // Since 2^64 == 59 (mod Q64_P), `hi_q * 2^32 == ((hi_q & 0xFFFF_FFFF) << 32) + 59 * (hi_q >> 32)`.
+        let hi_shift = q_add((hi_q & 0xFFFF_FFFF) << 32, (hi_q >> 32) * 59);
+        q_add(lo_q, hi_shift)
     }
 
     // Apply `negacyclic_reverse` on the fly while writing `out`:
