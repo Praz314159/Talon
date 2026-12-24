@@ -528,10 +528,8 @@ impl KestrelParams {
                     1024usize
                 } else if in_p <= 4096 {
                     2048usize
-                } else if in_p <= 8192 {
-                    4096usize
                 } else {
-                    8192usize
+                    4096usize
                 }
             }
             TailMode::Compact32 => {
