@@ -82,7 +82,7 @@ impl KestrelProfile {
 }
 
 /// Pick minimal rank `k >= 2` over $R_{128, q_{64}}$ meeting `(min_cl, min_pq)` Core-SVP.
-fn min_kappa_q64_z(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
+pub(crate) fn min_kappa_q64_z(log2_beta: f64, min_cl: f64, min_pq: f64) -> usize {
     min_kappa_q64_from(2, log2_beta, min_cl, min_pq)
 }
 

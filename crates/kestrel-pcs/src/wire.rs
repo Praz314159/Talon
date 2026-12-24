@@ -634,12 +634,12 @@ impl KestrelProof {
                     .iter()
                     .enumerate()
                     .map(|(idx, st_p)| StageWireSpec {
-                        kappa_z: st_p.layout.kappa_z,
-                        aux_u_z_kappas: if idx == 0 {
-                            plan.aux_u_z_kappas.clone()
+                        kappa_z: if idx == 0 {
+                            plan.joint_u_z_kappa
                         } else {
-                            Vec::new()
+                            st_p.layout.kappa_z
                         },
+                        aux_u_z_kappas: Vec::new(),
                         next_kappa: main_params
                             .stages
                             .get(idx + 1)
@@ -671,8 +671,8 @@ impl KestrelProof {
                 let kappa = next.profile.kappa();
                 let mut specs = Vec::with_capacity(1 + next.stages.len());
                 specs.push(StageWireSpec {
-                    kappa_z: st0_lay.kappa_z,
-                    aux_u_z_kappas: plan.aux_u_z_kappas.clone(),
+                    kappa_z: plan.joint_u_z_kappa,
+                    aux_u_z_kappas: Vec::new(),
                     next_kappa: next.stages.first().map_or(kappa, |s| s.layout.kappa),
                     has_y_w: st0_lay.ell_w > 1,
                     aux_y_w_count: plan.aux_y_w_count,

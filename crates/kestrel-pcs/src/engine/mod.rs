@@ -1443,4 +1443,196 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_fused_joint_uz_multiple_identical_aux_and_tamper() {
+        use crate::bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
+        use crate::engine::fused::{
+            FusedAuxOpenItem, FusedAuxVerifyItem, open_fused_one_hot_with_seed_ext_inner,
+            plan_fused_stage0, verify_fused_with_seed_ext_inner,
+        };
+        use talon_math::field::q64::Q64_P;
+
+        let seed = [0x61u8; 32];
+        let ext_seed = [0x72u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 0xFA1E);
+
+        // Primary 2^19 one-hot witness + TWO identical-size 2^18 two-tier auxiliaries
+        // verifying that domain-separated `B_{z,main}, B_{z,1}, B_{z,2}` bind all three
+        // into one joint `u_z_joint` with `aux_u_z.is_empty()` and reject tampering.
+        let t_len = 1usize << 11;
+        let k_len = 16usize;
+        let num_cols = 12usize;
+        let main_len = num_cols.next_power_of_two() * t_len * k_len; // 2^19
+        let main_mu = main_len.trailing_zeros() as usize;
+        let aux_len = 1usize << 18;
+        let aux_mu = 18usize;
+
+        let mut hot_indices = vec![vec![ONE_HOT_ABSENT; t_len]; num_cols];
+        for col in &mut hot_indices {
+            for slot in col.iter_mut() {
+                if (prng.next_u64() & 3) != 0 {
+                    *slot = (prng.next_u64() % k_len as u64) as u16;
+                }
+            }
+        }
+        let main_w = SparseOneHotWitness {
+            num_cols,
+            t_len,
+            k_len,
+            hot_indices,
+        };
+        let main_dense = main_w.to_dense_i64(main_len);
+
+        let aux_w1: Vec<i64> = (0..aux_len)
+            .map(|_| (prng.next_u64() % 17) as i64 - 8)
+            .collect();
+        let aux_w2: Vec<i64> = (0..aux_len)
+            .map(|_| (prng.next_u64() % 17) as i64 - 8)
+            .collect();
+
+        let mut tr = Transcript::new(b"fused_joint_uz_test");
+        let r_main = challenge_q64_ext_vec(&mut tr, b"rm", main_mu);
+        let r_aux1 = challenge_q64_ext_vec(&mut tr, b"ra1", aux_mu);
+        let r_aux2 = challenge_q64_ext_vec(&mut tr, b"ra2", aux_mu);
+        let claim_main = eval_mle_i64_q64_lsb(&main_dense, &r_main);
+        let claim_aux1 = eval_mle_i64_q64_lsb(&aux_w1, &r_aux1);
+        let claim_aux2 = eval_mle_i64_q64_lsb(&aux_w2, &r_aux2);
+
+        for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+            let main_params = KestrelParams::setup_with_tail_mode(
+                &seed,
+                main_len,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                tm,
+            );
+            let aux_params = KestrelParams::setup_with_tail_mode(
+                &seed,
+                aux_len,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                tm,
+            );
+            let plan = plan_fused_stage0(&main_params, &[&aux_params, &aux_params])
+                .expect("plan must succeed");
+            assert!(plan.slots.iter().all(|s| s.is_two_tier));
+            let overflow_next = if plan.joint_out_polys > main_params.stages[0].layout.out_polys {
+                Some(KestrelParams::setup_fused_continuation(
+                    &seed,
+                    plan.joint_out_polys,
+                    KestrelProfile::Profile160,
+                    tm,
+                ))
+            } else {
+                None
+            };
+
+            let main_st = commit_one_hot_inner(&main_params, &main_w);
+            let aux_st1 = commit_inner(&aux_params, &aux_w1);
+            let aux_st2 = commit_inner(&aux_params, &aux_w2);
+
+            let proof = open_fused_one_hot_with_seed_ext_inner(
+                &main_params,
+                overflow_next.as_ref(),
+                &main_st,
+                &main_w,
+                &r_main,
+                claim_main,
+                &[
+                    FusedAuxOpenItem {
+                        params: &aux_params,
+                        state: &aux_st1,
+                        witness: &aux_w1,
+                        r_query: &r_aux1,
+                        claim: claim_aux1,
+                    },
+                    FusedAuxOpenItem {
+                        params: &aux_params,
+                        state: &aux_st2,
+                        witness: &aux_w2,
+                        r_query: &r_aux2,
+                        claim: claim_aux2,
+                    },
+                ],
+                &ext_seed,
+            );
+            assert!(
+                proof.stages[0].aux_u_z.is_empty(),
+                "joint u_z must eliminate separate aux_u_z nodes"
+            );
+            assert_eq!(proof.stages[0].u_z.kappa(), plan.joint_u_z_kappa);
+
+            let bytes = proof.to_bytes();
+            let dec =
+                KestrelProof::from_bytes_fused(&bytes, &main_params, &plan, overflow_next.as_ref())
+                    .expect("canonical wire round-trip");
+
+            let verify_items = [
+                FusedAuxVerifyItem {
+                    params: &aux_params,
+                    commitment: &aux_st1.commitment,
+                    r_query: &r_aux1,
+                    claim: claim_aux1,
+                },
+                FusedAuxVerifyItem {
+                    params: &aux_params,
+                    commitment: &aux_st2.commitment,
+                    r_query: &r_aux2,
+                    claim: claim_aux2,
+                },
+            ];
+            verify_fused_with_seed_ext_inner(
+                &main_params,
+                overflow_next.as_ref(),
+                &main_st.commitment,
+                &r_main,
+                claim_main,
+                &verify_items,
+                &dec,
+                &ext_seed,
+            )
+            .expect("honest multi-aux joint-u_z proof must verify");
+
+            // Tampering `u_z_joint` by +1 mod Q64_P must fail verification.
+            let mut bad_uz = dec.clone();
+            let v0 = bad_uz.stages[0].u_z.polys[0][0];
+            bad_uz.stages[0].u_z.polys[0][0] = if v0 + 1 >= Q64_P { 0 } else { v0 + 1 };
+            assert!(
+                verify_fused_with_seed_ext_inner(
+                    &main_params,
+                    overflow_next.as_ref(),
+                    &main_st.commitment,
+                    &r_main,
+                    claim_main,
+                    &verify_items,
+                    &bad_uz,
+                    &ext_seed,
+                )
+                .is_err(),
+                "tampered joint u_z must be rejected"
+            );
+
+            // Re-attaching a spurious aux_u_z node must fail verification.
+            let mut bad_aux_uz = dec.clone();
+            let extra_uz = bad_aux_uz.stages[0].u_z.clone();
+            bad_aux_uz.stages[0].aux_u_z.push(extra_uz);
+            assert!(
+                verify_fused_with_seed_ext_inner(
+                    &main_params,
+                    overflow_next.as_ref(),
+                    &main_st.commitment,
+                    &r_main,
+                    claim_main,
+                    &verify_items,
+                    &bad_aux_uz,
+                    &ext_seed,
+                )
+                .is_err(),
+                "unexpected aux_u_z node must be rejected"
+            );
+        }
+    }
 }

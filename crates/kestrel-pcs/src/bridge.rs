@@ -1409,12 +1409,14 @@ pub(crate) fn build_bridge_linear_vec_core(
         );
     }
 
-    // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + Term 4 (`g4 * B_z^T alpha_bz`) ----
-    let bz_t_alpha = st.b_z_tree.expand_transpose_q64(alpha_bz);
+    // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + optional Term 4 (`g4 * B_z^T alpha_bz`) ----
     let z_off = lay.z_block.offset * R128_D;
     let z_scalars = lay.z_block.size * R128_D;
-    for i in 0..z_scalars {
-        l_vec[z_off + i] = l_vec[z_off + i].add(g4.mul(bz_t_alpha[i]));
+    if !alpha_bz.is_empty() {
+        let bz_t_alpha = st.b_z_tree.expand_transpose_q64(alpha_bz);
+        for i in 0..z_scalars {
+            l_vec[z_off + i] = l_vec[z_off + i].add(g4.mul(bz_t_alpha[i]));
+        }
     }
     let col_z_scalars = 2 * KR_ELL_G * R128_D;
     let neg_g2 = g2.neg();
@@ -1675,10 +1677,14 @@ pub(crate) fn eval_bridge_linear_at_core(
         let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
         debug_assert_eq!(r_j.len(), log_m);
 
-        let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
-        r_bz.extend_from_slice(r_next_coeff);
-        r_bz.extend_from_slice(&r_next_poly[..b]);
-        let bz_eval = st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz);
+        let bz_eval = if !alpha_bz.is_empty() {
+            let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
+            r_bz.extend_from_slice(r_next_coeff);
+            r_bz.extend_from_slice(&r_next_poly[..b]);
+            st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz)
+        } else {
+            Q64Ext::ZERO
+        };
 
         let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
         let u_ext = Q64Ext { c0: 0, c1: 1 };
