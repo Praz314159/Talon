@@ -343,6 +343,102 @@ impl Avx512FalconDotPlan {
         unsafe { self.dot_i16_avx512_ifma(row) }
     }
 
+    /// Safe runtime-dispatched wrapper for 4-row vertically batched [`Self::dot_i16_x4_avx512_ifma`].
+    #[inline]
+    pub fn dot_i16_x4(&self, _tok: super::Avx512IfmaToken, rows: &[[i16; 512]; 4]) -> [Q64Ext; 4] {
+        unsafe { self.dot_i16_x4_avx512_ifma(rows) }
+    }
+
+    /// 4-row vertically batched `<u, rows[0..4]>` in `Q64Ext` sharing every L1D load of `u_lo/u_hi`
+    /// across 4 Falcon rows (`4×` fewer L1D loads of `u`, 24 ZMMs peak, zero spills!).
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    pub unsafe fn dot_i16_x4_avx512_ifma(&self, rows: &[[i16; 512]; 4]) -> [Q64Ext; 4] {
+        unsafe {
+            let v_shift = _mm512_set1_epi64(6144);
+            let z = _mm512_setzero_si512();
+            let (mut a0_lc0, mut a0_hc0, mut a0_lc1, mut a0_hc1) = (z, z, z, z);
+            let (mut a1_lc0, mut a1_hc0, mut a1_lc1, mut a1_hc1) = (z, z, z, z);
+            let (mut a2_lc0, mut a2_hc0, mut a2_lc1, mut a2_hc1) = (z, z, z, z);
+            let (mut a3_lc0, mut a3_hc0, mut a3_lc1, mut a3_hc1) = (z, z, z, z);
+
+            let p0 = rows[0].as_ptr();
+            let p1 = rows[1].as_ptr();
+            let p2 = rows[2].as_ptr();
+            let p3 = rows[3].as_ptr();
+            let p_lc0 = self.u_lo_c0.as_ptr();
+            let p_hc0 = self.u_hi_c0.as_ptr();
+            let p_lc1 = self.u_lo_c1.as_ptr();
+            let p_hc1 = self.u_hi_c1.as_ptr();
+
+            let mut b = 0usize;
+            while b < 512 {
+                let vw0 = _mm512_add_epi64(
+                    _mm512_cvtepi16_epi64(_mm_loadu_si128(p0.add(b) as *const __m128i)),
+                    v_shift,
+                );
+                let vw1 = _mm512_add_epi64(
+                    _mm512_cvtepi16_epi64(_mm_loadu_si128(p1.add(b) as *const __m128i)),
+                    v_shift,
+                );
+                let vw2 = _mm512_add_epi64(
+                    _mm512_cvtepi16_epi64(_mm_loadu_si128(p2.add(b) as *const __m128i)),
+                    v_shift,
+                );
+                let vw3 = _mm512_add_epi64(
+                    _mm512_cvtepi16_epi64(_mm_loadu_si128(p3.add(b) as *const __m128i)),
+                    v_shift,
+                );
+
+                let ulc0 = _mm512_loadu_si512(p_lc0.add(b) as *const __m512i);
+                a0_lc0 = _mm512_madd52lo_epu64(a0_lc0, vw0, ulc0);
+                a1_lc0 = _mm512_madd52lo_epu64(a1_lc0, vw1, ulc0);
+                a2_lc0 = _mm512_madd52lo_epu64(a2_lc0, vw2, ulc0);
+                a3_lc0 = _mm512_madd52lo_epu64(a3_lc0, vw3, ulc0);
+
+                let uhc0 = _mm512_loadu_si512(p_hc0.add(b) as *const __m512i);
+                a0_hc0 = _mm512_madd52lo_epu64(a0_hc0, vw0, uhc0);
+                a1_hc0 = _mm512_madd52lo_epu64(a1_hc0, vw1, uhc0);
+                a2_hc0 = _mm512_madd52lo_epu64(a2_hc0, vw2, uhc0);
+                a3_hc0 = _mm512_madd52lo_epu64(a3_hc0, vw3, uhc0);
+
+                let ulc1 = _mm512_loadu_si512(p_lc1.add(b) as *const __m512i);
+                a0_lc1 = _mm512_madd52lo_epu64(a0_lc1, vw0, ulc1);
+                a1_lc1 = _mm512_madd52lo_epu64(a1_lc1, vw1, ulc1);
+                a2_lc1 = _mm512_madd52lo_epu64(a2_lc1, vw2, ulc1);
+                a3_lc1 = _mm512_madd52lo_epu64(a3_lc1, vw3, ulc1);
+
+                let uhc1 = _mm512_loadu_si512(p_hc1.add(b) as *const __m512i);
+                a0_hc1 = _mm512_madd52lo_epu64(a0_hc1, vw0, uhc1);
+                a1_hc1 = _mm512_madd52lo_epu64(a1_hc1, vw1, uhc1);
+                a2_hc1 = _mm512_madd52lo_epu64(a2_hc1, vw2, uhc1);
+                a3_hc1 = _mm512_madd52lo_epu64(a3_hc1, vw3, uhc1);
+
+                b += 8;
+            }
+
+            macro_rules! fin_row {
+                ($lc0:expr, $hc0:expr, $lc1:expr, $hc1:expr) => {{
+                    let s_lc0 = _mm512_reduce_add_epi64($lc0) as u64;
+                    let s_hc0 = _mm512_reduce_add_epi64($hc0) as u64;
+                    let s_lc1 = _mm512_reduce_add_epi64($lc1) as u64;
+                    let s_hc1 = _mm512_reduce_add_epi64($hc1) as u64;
+                    Q64Ext {
+                        c0: q_reduce128((s_lc0 as u128) + ((s_hc0 as u128) << 32)),
+                        c1: q_reduce128((s_lc1 as u128) + ((s_hc1 as u128) << 32)),
+                    }
+                    .sub(self.shift_offset)
+                }};
+            }
+
+            [
+                fin_row!(a0_lc0, a0_hc0, a0_lc1, a0_hc1),
+                fin_row!(a1_lc0, a1_hc0, a1_lc1, a1_hc1),
+                fin_row!(a2_lc0, a2_hc0, a2_lc1, a2_hc1),
+                fin_row!(a3_lc0, a3_hc0, a3_lc1, a3_hc1),
+            ]
+        }
+    }
+
     /// Compute `<u, row>` in `Q64Ext` for centered Falcon coefficients `row[b] in [-6144, 6144]`
     /// using 256 AVX-512IFMA (`vpmadd52lo`) instructions with zero 52-bit overflow!
     #[target_feature(enable = "avx512f,avx512ifma")]

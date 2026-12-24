@@ -1757,7 +1757,8 @@ pub(crate) fn flat_expand_transpose_split_prefix_masked_q64(
 
 /// Zero-NTT verifier contraction for flat uniform `A`: computes the `kappa` contracted polynomials
 /// `aks[k][i] = sum_{j=0}^{n_cols-1} eq_poly[j] * A[k, j][i] (mod Q64_P)` in parallel across
-/// `(k, j-chunk)` using fused VAES-512 + AVX-512IFMA accumulation.
+/// row pairs `(2p, 2p+1)` and `j`-chunks using 2-row batched VAES-512 + AVX-512IFMA accumulation
+/// (saturating all 4 VAES-512 pipes while sharing `eq_poly` limb splits across paired rows!).
 pub(crate) fn flat_contract_rows_q64(
     key: FlatStreamKey,
     kappa: usize,
@@ -1790,12 +1791,30 @@ pub(crate) fn flat_contract_rows_q64(
         }
         out
     };
+    let contract_pair = |k0: usize,
+                         k1: usize,
+                         j_lo: usize,
+                         j_hi: usize|
+     -> ([Q64Ext; R128_D], [Q64Ext; R128_D]) {
+        let sl = &eq_poly[j_lo..j_hi];
+        if let Some(ifma) = Avx512IfmaToken::try_new() {
+            let mut out0 = [Q64Ext::ZERO; R128_D];
+            let mut out1 = [Q64Ext::ZERO; R128_D];
+            ifma.q64_flat_stream_comb_ifma_2rows(key.rk(), k0, k1, j_lo, sl, &mut out0, &mut out1);
+            return (out0, out1);
+        }
+        (
+            contract_slice(k0, j_lo, j_hi),
+            contract_slice(k1, j_lo, j_hi),
+        )
+    };
 
     // Keep each chunk <= 65536 (for AVX-512 lazy-carry bound) and saturate multi-core verifiers!
     let nt = num_threads().max(1);
+    let n_groups = kappa.div_ceil(2);
     let min_chunks = n_cols.div_ceil(65536);
     let desired_chunks = if n_cols >= 512 && nt > 1 {
-        ((nt * 4).div_ceil(kappa))
+        ((nt * 4).div_ceil(n_groups))
             .clamp(1, 32)
             .min(n_cols / 128)
             .max(min_chunks)
@@ -1803,42 +1822,66 @@ pub(crate) fn flat_contract_rows_q64(
         min_chunks
     };
     let n_chunks = desired_chunks.max(1);
-    let total_tasks = kappa * n_chunks;
+    let total_tasks = n_groups * n_chunks;
     let chunk_len = n_cols.div_ceil(n_chunks);
 
     if total_tasks >= 2 && n_cols >= 64 && nt > 1 {
-        let partials: Vec<[Q64Ext; R128_D]> = par_map_range(total_tasks, |tid| {
-            let k = tid / n_chunks;
-            let ci = tid % n_chunks;
-            let j_lo = ci * chunk_len;
-            if j_lo >= n_cols {
-                return [Q64Ext::ZERO; R128_D];
-            }
-            let j_hi = (j_lo + chunk_len).min(n_cols);
-            contract_slice(k, j_lo, j_hi)
-        });
+        let partials: Vec<([Q64Ext; R128_D], [Q64Ext; R128_D])> =
+            par_map_range(total_tasks, |tid| {
+                let g = tid / n_chunks;
+                let ci = tid % n_chunks;
+                let j_lo = ci * chunk_len;
+                if j_lo >= n_cols {
+                    return ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
+                }
+                let j_hi = (j_lo + chunk_len).min(n_cols);
+                let k0 = 2 * g;
+                let k1 = k0 + 1;
+                if k1 < kappa {
+                    contract_pair(k0, k1, j_lo, j_hi)
+                } else {
+                    (contract_slice(k0, j_lo, j_hi), [Q64Ext::ZERO; R128_D])
+                }
+            });
         let mut aks = vec![[Q64Ext::ZERO; R128_D]; kappa];
-        for k in 0..kappa {
+        for g in 0..n_groups {
+            let k0 = 2 * g;
+            let k1 = k0 + 1;
             for ci in 0..n_chunks {
-                let pt = &partials[k * n_chunks + ci];
+                let (p0, p1) = &partials[g * n_chunks + ci];
                 for i in 0..R128_D {
-                    aks[k][i] = aks[k][i].add(pt[i]);
+                    aks[k0][i] = aks[k0][i].add(p0[i]);
+                }
+                if k1 < kappa {
+                    for i in 0..R128_D {
+                        aks[k1][i] = aks[k1][i].add(p1[i]);
+                    }
                 }
             }
         }
         aks
     } else {
         let mut aks = vec![[Q64Ext::ZERO; R128_D]; kappa];
-        for (k, ak) in aks.iter_mut().enumerate() {
+        for g in 0..n_groups {
+            let k0 = 2 * g;
+            let k1 = k0 + 1;
             for ci in 0..n_chunks {
                 let j_lo = ci * chunk_len;
                 if j_lo >= n_cols {
                     break;
                 }
                 let j_hi = (j_lo + chunk_len).min(n_cols);
-                let pt = contract_slice(k, j_lo, j_hi);
-                for i in 0..R128_D {
-                    ak[i] = ak[i].add(pt[i]);
+                if k1 < kappa {
+                    let (p0, p1) = contract_pair(k0, k1, j_lo, j_hi);
+                    for i in 0..R128_D {
+                        aks[k0][i] = aks[k0][i].add(p0[i]);
+                        aks[k1][i] = aks[k1][i].add(p1[i]);
+                    }
+                } else {
+                    let p0 = contract_slice(k0, j_lo, j_hi);
+                    for i in 0..R128_D {
+                        aks[k0][i] = aks[k0][i].add(p0[i]);
+                    }
                 }
             }
         }

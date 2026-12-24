@@ -1,8 +1,9 @@
 //! Kestrel PCS commitment routines (`commit_inner`, `commit_half_inner`, `commit_one_hot_inner`).
 
 use crate::bridge::{
-    SparseOneHotWitness, commit_2tier_stage, commit_2tier_stage_half, commit_2tier_stage_one_hot,
-    commit_2tier_stage_prefix_view, commit_2tier_stage_view, commit_t_hat_from_col_nodes,
+    SparseOneHotWitness, commit_2tier_stage, commit_2tier_stage_active_i16,
+    commit_2tier_stage_half, commit_2tier_stage_one_hot, commit_2tier_stage_prefix_view,
+    commit_2tier_stage_view, commit_t_hat_from_col_nodes,
 };
 use crate::flat_ajtai::FlatWitness;
 use crate::gadget::decompose_i32_poly_b16;
@@ -144,6 +145,30 @@ pub fn commit_i8_inner(params: &KestrelParams, w_i8: &[i8]) -> KestrelCommitStat
         }
     } else {
         let w: Vec<i64> = w_i8.iter().map(|&x| x as i64).collect();
+        commit_inner(params, &w)
+    }
+}
+
+/// Commit directly to a compact active-prefix signed 16-bit witness `w_i16`
+/// (`w_i16.len() <= params.m_len`, trailing entries implicitly zero) without widening to `i64`.
+pub fn commit_i16_inner(params: &KestrelParams, w_i16: &[i16]) -> KestrelCommitState {
+    assert!(
+        w_i16.len() <= params.m_len,
+        "commit_i16: witness length ({}) exceeds m_len ({})",
+        w_i16.len(),
+        params.m_len
+    );
+    if let Some(st0) = params.stages.first() {
+        let (root, stage0_col_nodes) = commit_2tier_stage_active_i16(st0, w_i16);
+        KestrelCommitState {
+            commitment: KestrelCommitment { root },
+            stage0_col_nodes,
+        }
+    } else {
+        let mut w = vec![0i64; params.m_len];
+        for (dst, &s) in w.iter_mut().zip(w_i16.iter()) {
+            *dst = s as i64;
+        }
         commit_inner(params, &w)
     }
 }

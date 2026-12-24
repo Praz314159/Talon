@@ -661,10 +661,13 @@ fn bit_reverse_128(a: &mut [u64; R128_D]) {
 /// 8-wide AVX-512 Cooley-Tukey Harvey forward negacyclic Goldilocks NTT
 /// (leaves outputs in non-canonical `[0, 2^64)` mod `GOLDILOCKS_P`).
 /// Works for any power-of-2 `n >= 16`, supporting both full (`start_len = n/2, start_step = 1`)
-/// and zero-half (`start_len = n/4, start_step = 2`) entry points!
+/// and zero-half (`start_len = n/4, start_step = 2`) entry points, with register-fused
+/// vectorized `len = 4 -> 2 -> 1` stages!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn gl_ntt_ct_fwd_avx512(a: &mut [u64], tw: &[u64], mut len: usize, mut step: usize) {
+    debug_assert!(a.len() >= 16 && a.len().is_power_of_two() && len >= 4);
     unsafe {
+        let n = a.len();
         let ptr = a.as_mut_ptr();
         let twp = tw.as_ptr();
         while len >= 8 {
@@ -686,98 +689,135 @@ pub unsafe fn gl_ntt_ct_fwd_avx512(a: &mut [u64], tw: &[u64], mut len: usize, mu
             len >>= 1;
             step <<= 1;
         }
-        if len == 4 {
-            for s in 0..step {
-                let w = *twp.add(step + s);
-                let base = 8 * s;
-                for j in 0..4 {
-                    let p0 = ptr.add(base + j);
-                    let p1 = ptr.add(base + 4 + j);
-                    let u = *p0;
-                    let v = gl_mul_nc(*p1, w);
-                    *p0 = gl_add_nc(u, v);
-                    *p1 = gl_sub_nc(u, v);
-                }
-            }
-            len = 2;
-            step <<= 1;
-        }
-        if len == 2 {
-            for s in 0..step {
-                let w = *twp.add(step + s);
-                let base = 4 * s;
-                let u0 = *ptr.add(base);
-                let v0 = gl_mul_nc(*ptr.add(base + 2), w);
-                *ptr.add(base) = gl_add_nc(u0, v0);
-                *ptr.add(base + 2) = gl_sub_nc(u0, v0);
-                let u1 = *ptr.add(base + 1);
-                let v1 = gl_mul_nc(*ptr.add(base + 3), w);
-                *ptr.add(base + 1) = gl_add_nc(u1, v1);
-                *ptr.add(base + 3) = gl_sub_nc(u1, v1);
-            }
-            len = 1;
-            step <<= 1;
-        }
-        if len == 1 {
-            for s in 0..step {
-                let w = *twp.add(step + s);
-                let base = 2 * s;
-                let u = *ptr.add(base);
-                let v = gl_mul_nc(*ptr.add(base + 1), w);
-                *ptr.add(base) = gl_add_nc(u, v);
-                *ptr.add(base + 1) = gl_sub_nc(u, v);
-            }
+        // Register-fused vectorized `len = 4 -> 2 -> 1` on 16-element blocks (2 ZMMs stay live!).
+        debug_assert_eq!(len, 4);
+        let step4 = step;
+        let step2 = step4 << 1;
+        let step1 = step2 << 1;
+        let idx_l2_u = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+        let idx_l2_w = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+        let idx_l2_o0 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let idx_l2_o1 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let idx_dup2 = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+        let idx_l1_u = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_l1_w = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let idx_l1_o0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        let idx_l1_o1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+
+        let n_blocks = n >> 4;
+        for g in 0..n_blocks {
+            let p0 = ptr.add(g << 4);
+            let p1 = p0.add(8);
+            let mut v0 = _mm512_loadu_si512(p0 as *const __m512i);
+            let mut v1 = _mm512_loadu_si512(p1 as *const __m512i);
+
+            // Stage len = 4
+            let w4_0 = *twp.add(step4 + 2 * g) as i64;
+            let w4_1 = *twp.add(step4 + 2 * g + 1) as i64;
+            let vw4 = _mm512_setr_epi64(w4_0, w4_0, w4_0, w4_0, w4_1, w4_1, w4_1, w4_1);
+            let u4 = _mm512_shuffle_i64x2(v0, v1, 0x44);
+            let w4 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+            let prod4 = gl_mul_nc_x8(w4, vw4);
+            let lo4 = gl_add_nc_x8(u4, prod4);
+            let hi4 = gl_sub_nc_x8(u4, prod4);
+            v0 = _mm512_shuffle_i64x2(lo4, hi4, 0x44);
+            v1 = _mm512_shuffle_i64x2(lo4, hi4, 0xEE);
+
+            // Stage len = 2
+            let t2 = _mm256_loadu_si256(twp.add(step2 + 4 * g) as *const __m256i);
+            let vw2 = _mm512_permutexvar_epi64(idx_dup2, _mm512_castsi256_si512(t2));
+            let u2 = _mm512_permutex2var_epi64(v0, idx_l2_u, v1);
+            let w2 = _mm512_permutex2var_epi64(v0, idx_l2_w, v1);
+            let prod2 = gl_mul_nc_x8(w2, vw2);
+            let lo2 = gl_add_nc_x8(u2, prod2);
+            let hi2 = gl_sub_nc_x8(u2, prod2);
+            v0 = _mm512_permutex2var_epi64(lo2, idx_l2_o0, hi2);
+            v1 = _mm512_permutex2var_epi64(lo2, idx_l2_o1, hi2);
+
+            // Stage len = 1
+            let vw1 = _mm512_loadu_si512(twp.add(step1 + 8 * g) as *const __m512i);
+            let u1 = _mm512_permutex2var_epi64(v0, idx_l1_u, v1);
+            let w1 = _mm512_permutex2var_epi64(v0, idx_l1_w, v1);
+            let prod1 = gl_mul_nc_x8(w1, vw1);
+            let lo1 = gl_add_nc_x8(u1, prod1);
+            let hi1 = gl_sub_nc_x8(u1, prod1);
+            v0 = _mm512_permutex2var_epi64(lo1, idx_l1_o0, hi1);
+            v1 = _mm512_permutex2var_epi64(lo1, idx_l1_o1, hi1);
+
+            _mm512_storeu_si512(p0 as *mut __m512i, v0);
+            _mm512_storeu_si512(p1 as *mut __m512i, v1);
         }
     }
 }
 
-/// 8-wide AVX-512 Gentleman-Sande inverse negacyclic Goldilocks NTT (canonical output in `[0, p)`).
+/// Core 8-wide AVX-512 Gentleman-Sande inverse negacyclic Goldilocks NTT with register-fused
+/// vectorized `len = 1 -> 2 -> 4` stages and optional final `n_inv` scaling (canonical output).
+#[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
+unsafe fn gl_ntt_gs_inv_core_avx512(a: &mut [u64], tw: &[u64], n_inv_opt: Option<u64>) {
+    debug_assert!(a.len() >= 16 && a.len().is_power_of_two());
     unsafe {
         let n = a.len();
         let ptr = a.as_mut_ptr();
         let twp = tw.as_ptr();
-        let mut step = n >> 1;
-        // len = 1
-        for s in 0..step {
-            let w = *twp.add(step + s);
-            let base = 2 * s;
-            let u = *ptr.add(base);
-            let v = *ptr.add(base + 1);
-            *ptr.add(base) = gl_add_nc(u, v);
-            *ptr.add(base + 1) = gl_mul_nc(gl_sub_nc(u, v), w);
+        let step1 = n >> 1;
+        let step2 = n >> 2;
+        let step4 = n >> 3;
+
+        let idx_l1_u = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_l1_w = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let idx_l1_o0 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        let idx_l1_o1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+        let idx_l2_u = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+        let idx_l2_w = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+        let idx_l2_o0 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let idx_l2_o1 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let idx_dup2 = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+
+        // Register-fused vectorized `len = 1 -> 2 -> 4` on 16-element blocks.
+        let n_blocks = n >> 4;
+        for g in 0..n_blocks {
+            let p0 = ptr.add(g << 4);
+            let p1 = p0.add(8);
+            let mut v0 = _mm512_loadu_si512(p0 as *const __m512i);
+            let mut v1 = _mm512_loadu_si512(p1 as *const __m512i);
+
+            // Stage len = 1
+            let vw1 = _mm512_loadu_si512(twp.add(step1 + 8 * g) as *const __m512i);
+            let u1 = _mm512_permutex2var_epi64(v0, idx_l1_u, v1);
+            let w1 = _mm512_permutex2var_epi64(v0, idx_l1_w, v1);
+            let lo1 = gl_add_nc_x8(u1, w1);
+            let hi1 = gl_mul_nc_x8(gl_sub_nc_x8(u1, w1), vw1);
+            v0 = _mm512_permutex2var_epi64(lo1, idx_l1_o0, hi1);
+            v1 = _mm512_permutex2var_epi64(lo1, idx_l1_o1, hi1);
+
+            // Stage len = 2
+            let t2 = _mm256_loadu_si256(twp.add(step2 + 4 * g) as *const __m256i);
+            let vw2 = _mm512_permutexvar_epi64(idx_dup2, _mm512_castsi256_si512(t2));
+            let u2 = _mm512_permutex2var_epi64(v0, idx_l2_u, v1);
+            let w2 = _mm512_permutex2var_epi64(v0, idx_l2_w, v1);
+            let lo2 = gl_add_nc_x8(u2, w2);
+            let hi2 = gl_mul_nc_x8(gl_sub_nc_x8(u2, w2), vw2);
+            v0 = _mm512_permutex2var_epi64(lo2, idx_l2_o0, hi2);
+            v1 = _mm512_permutex2var_epi64(lo2, idx_l2_o1, hi2);
+
+            // Stage len = 4
+            let w4_0 = *twp.add(step4 + 2 * g) as i64;
+            let w4_1 = *twp.add(step4 + 2 * g + 1) as i64;
+            let vw4 = _mm512_setr_epi64(w4_0, w4_0, w4_0, w4_0, w4_1, w4_1, w4_1, w4_1);
+            let u4 = _mm512_shuffle_i64x2(v0, v1, 0x44);
+            let w4 = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+            let lo4 = gl_add_nc_x8(u4, w4);
+            let hi4 = gl_mul_nc_x8(gl_sub_nc_x8(u4, w4), vw4);
+            v0 = _mm512_shuffle_i64x2(lo4, hi4, 0x44);
+            v1 = _mm512_shuffle_i64x2(lo4, hi4, 0xEE);
+
+            _mm512_storeu_si512(p0 as *mut __m512i, v0);
+            _mm512_storeu_si512(p1 as *mut __m512i, v1);
         }
-        step >>= 1;
-        // len = 2
-        for s in 0..step {
-            let w = *twp.add(step + s);
-            let base = 4 * s;
-            let u0 = *ptr.add(base);
-            let v0 = *ptr.add(base + 2);
-            *ptr.add(base) = gl_add_nc(u0, v0);
-            *ptr.add(base + 2) = gl_mul_nc(gl_sub_nc(u0, v0), w);
-            let u1 = *ptr.add(base + 1);
-            let v1 = *ptr.add(base + 3);
-            *ptr.add(base + 1) = gl_add_nc(u1, v1);
-            *ptr.add(base + 3) = gl_mul_nc(gl_sub_nc(u1, v1), w);
-        }
-        step >>= 1;
-        // len = 4
-        for s in 0..step {
-            let w = *twp.add(step + s);
-            let base = 8 * s;
-            for j in 0..4 {
-                let p0 = ptr.add(base + j);
-                let p1 = ptr.add(base + 4 + j);
-                let u = *p0;
-                let v = *p1;
-                *p0 = gl_add_nc(u, v);
-                *p1 = gl_mul_nc(gl_sub_nc(u, v), w);
-            }
-        }
+
         let mut len = 8usize;
-        step >>= 1;
+        let mut step = n >> 4;
         while len < n {
             for s in 0..step {
                 let vw = _mm512_set1_epi64(*twp.add(step + s) as i64);
@@ -796,15 +836,37 @@ pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
             len <<= 1;
             step >>= 1;
         }
-        let vn = _mm512_set1_epi64(n_inv as i64);
-        let mut i = 0usize;
-        while i < n {
-            let p = ptr.add(i);
-            let v = _mm512_loadu_si512(p as *const __m512i);
-            _mm512_storeu_si512(p as *mut __m512i, gl_canon_x8(gl_mul_nc_x8(v, vn)));
-            i += 8;
+        if let Some(n_inv) = n_inv_opt {
+            let vn = _mm512_set1_epi64(n_inv as i64);
+            let mut i = 0usize;
+            while i < n {
+                let p = ptr.add(i);
+                let v = _mm512_loadu_si512(p as *const __m512i);
+                _mm512_storeu_si512(p as *mut __m512i, gl_canon_x8(gl_mul_nc_x8(v, vn)));
+                i += 8;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < n {
+                let p = ptr.add(i);
+                let v = _mm512_loadu_si512(p as *const __m512i);
+                _mm512_storeu_si512(p as *mut __m512i, gl_canon_x8(v));
+                i += 8;
+            }
         }
     }
+}
+
+/// 8-wide AVX-512 Gentleman-Sande inverse negacyclic Goldilocks NTT (canonical output in `[0, p)`).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn gl_ntt_gs_inv_avx512(a: &mut [u64], tw: &[u64], n_inv: u64) {
+    unsafe { gl_ntt_gs_inv_core_avx512(a, tw, Some(n_inv)) }
+}
+
+/// 8-wide AVX-512 unscaled Gentleman-Sande inverse negacyclic Goldilocks NTT (canonical output in `[0, p)`).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn gl_ntt_gs_inv_unscaled_avx512(a: &mut [u64], tw: &[u64]) {
+    unsafe { gl_ntt_gs_inv_core_avx512(a, tw, None) }
 }
 
 #[inline]

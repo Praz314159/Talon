@@ -361,6 +361,72 @@ impl Avx512Q64Token {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn peregrine_round0_sig_eval_i16_k_split(
+        self,
+        s1_0: &[i16],
+        s1_1: &[i16],
+        s2_0: &[i16],
+        s2_1: &[i16],
+        klo_0: &[i16],
+        klo_1: &[i16],
+        khi_0: &[i16],
+        khi_1: &[i16],
+        ht_0: &[Q64Ext],
+        ht_1: &[Q64Ext],
+        eq_rcoef: &[Q64Ext],
+    ) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::peregrine_round0_sig_eval_i16_k_split_avx512(
+                s1_0, s1_1, s2_0, s2_1, klo_0, klo_1, khi_0, khi_1, ht_0, ht_1, eq_rcoef,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                s1_0, s1_1, s2_0, s2_1, klo_0, klo_1, khi_0, khi_1, ht_0, ht_1, eq_rcoef,
+            );
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q64ext_msb_fold_i16(self, lo: &[i16], hi: &[i16], dst: &mut [Q64Ext], r: Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_msb_fold_i16_avx512(lo, hi, dst, r);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (lo, hi, dst, r);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn q64ext_msb_fold_k_split_i16(
+        self,
+        klo_0: &[i16],
+        klo_1: &[i16],
+        khi_0: &[i16],
+        khi_1: &[i16],
+        dst: &mut [Q64Ext],
+        r: Q64Ext,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_msb_fold_k_split_i16_avx512(klo_0, klo_1, khi_0, khi_1, dst, r);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (klo_0, klo_1, khi_0, khi_1, dst, r);
+            match self._never {}
+        }
+    }
+
+    #[inline]
     pub fn q64ext_msb_fold_i64(self, lo: &[i64], hi: &[i64], dst: &mut [Q64Ext], r: Q64Ext) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -914,6 +980,38 @@ impl Avx512IfmaToken {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (rk, row_k, j_start, eq_slice, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn q64_flat_stream_comb_ifma_2rows(
+        self,
+        rk: &[[u8; 16]; 11],
+        row_k0: usize,
+        row_k1: usize,
+        j_start: usize,
+        eq_slice: &[Q64Ext],
+        out0: &mut [Q64Ext; R128_D],
+        out1: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx512_ifma_vaes() {
+                unsafe {
+                    x86::q64_flat_stream_comb_ifma_2rows_vaes512(
+                        rk, row_k0, row_k1, j_start, eq_slice, out0, out1,
+                    );
+                }
+                return;
+            }
+            self.q64_flat_stream_comb_ifma(rk, row_k0, j_start, eq_slice, out0);
+            self.q64_flat_stream_comb_ifma(rk, row_k1, j_start, eq_slice, out1);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (rk, row_k0, row_k1, j_start, eq_slice, out0, out1);
             match self._never {}
         }
     }

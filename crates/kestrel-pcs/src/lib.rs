@@ -74,6 +74,12 @@ pub fn commit_i8(params: &KestrelParams, w_i8: &[i8], cfg: &ProverConfig) -> Kes
     with_threads(cfg.threads, || engine::commit_i8_inner(params, w_i8))
 }
 
+/// Commit directly to a compact active-prefix signed 16-bit witness `w_i16`
+/// (`w_i16.len() <= params.m_len`, trailing entries implicitly zero) without widening to `i64`.
+pub fn commit_i16(params: &KestrelParams, w_i16: &[i16], cfg: &ProverConfig) -> KestrelCommitState {
+    with_threads(cfg.threads, || engine::commit_i16_inner(params, w_i16))
+}
+
 /// Merge two independently computed half-commitments into the exact single [`KestrelCommitState`]
 /// identical to [`commit`] on `[w_left || w_right]`.
 pub fn combine_half_states(
@@ -184,6 +190,36 @@ pub fn open_i8_with_seed(
 ) -> KestrelProof {
     with_threads(cfg.threads, || {
         engine::open_i8_with_seed_inner(params, state, w_i8, r, claim, Some(seed))
+    })
+}
+
+/// Open a compact active-prefix signed 16-bit witness `w_i16` (`w_i16.len() <= params.m_len`)
+/// without widening into `Vec<i64>`.
+pub fn open_i16(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i16: &[i16],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i16_inner(params, state, w_i16, r, claim)
+    })
+}
+
+/// Open a compact active-prefix signed 16-bit witness `w_i16` with an external 32-byte Fiat-Shamir bridge seed.
+pub fn open_i16_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i16: &[i16],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i16_with_seed_inner(params, state, w_i16, r, claim, Some(seed))
     })
 }
 
@@ -750,6 +786,69 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn compact_stage1_active_and_i16_commit_open_bit_exact() {
+        let seed = [0x5Au8; 32];
+        let ext_seed = [0xA5u8; 32];
+        let m_len = 1usize << 22; // 2^22 -> 2 outer stages in Fanned, 1-2 in Tucked
+        let active_sc = 5 * (1usize << 19); // 5/8 active prefix (like Peregrine K-split!)
+        let mut w_i16 = vec![0i16; active_sc];
+        let mut w_i64 = vec![0i64; m_len];
+        for i in 0..active_sc {
+            let v = (((i * 37 + 13) % 257) as i64 - 128) as i16;
+            w_i16[i] = v;
+            w_i64[i] = v as i64;
+        }
+        let r: Vec<Q64Ext> = (0..22)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 19) * 1_000_003,
+                c1: (i as u64 + 43) * 999_983,
+            })
+            .collect();
+        let claim = eval_mle_i64_q64_lsb(&w_i64, &r);
+        let cfg = ProverConfig::default();
+
+        for mode in [TailMode::Fanned, TailMode::Tucked] {
+            let params = KestrelParams::setup_compact_with_active(
+                &seed,
+                m_len,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                mode,
+                None,
+                Some(active_sc),
+            );
+            if mode == TailMode::Fanned {
+                assert!(params.stages.len() >= 2);
+                assert!(
+                    params.stages[1].layout.active_m < params.stages[1].layout.m_i,
+                    "Stage 1 must propagate active_in_polys shrink!"
+                );
+            }
+            let st_i16 = commit_i16(&params, &w_i16, &cfg);
+            let st_i64 = commit(&params, &w_i64, &cfg);
+            assert_eq!(
+                st_i16.commitment.to_bytes(),
+                st_i64.commitment.to_bytes(),
+                "commit_i16 must be bit-exact with commit on zero-padded i64 ({mode:?})"
+            );
+            let proof = open_i16_with_seed(&params, &st_i16, &w_i16, &r, claim, &ext_seed, &cfg);
+            let wire = proof.to_bytes();
+            let dec = KestrelProof::from_bytes(&wire, &params).expect("wire decode");
+            verify_with_seed(
+                &params,
+                &st_i16.commitment,
+                &r,
+                claim,
+                &dec,
+                &ext_seed,
+                &cfg,
+            )
+            .unwrap_or_else(|e| panic!("compact_stage1 verify failed ({mode:?}): {e:?}"));
         }
     }
 }

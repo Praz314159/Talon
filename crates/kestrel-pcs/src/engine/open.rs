@@ -502,8 +502,63 @@ pub fn open_i8_with_seed_inner(
     )
 }
 
+/// Open a compact active-prefix signed 16-bit witness `w_i16` (`w_i16.len() <= params.m_len`,
+/// trailing entries implicitly zero) without widening into `Vec<i64>`.
+pub fn open_i16_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i16: &[i16],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+) -> KestrelProof {
+    open_i16_with_seed_inner(params, state, w_i16, r_query, claim, None)
+}
+
+/// Open a compact active-prefix signed 16-bit witness `w_i16` with an optional 32-byte external
+/// Fiat-Shamir bridge seed.
+pub fn open_i16_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i16: &[i16],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    assert!(
+        w_i16.len() <= params.m_len,
+        "open_i16: witness length ({}) exceeds m_len ({})",
+        w_i16.len(),
+        params.m_len
+    );
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let mut w = vec![0i64; params.m_len];
+        for (dst, &s) in w.iter_mut().zip(w_i16.iter()) {
+            *dst = s as i64;
+        }
+        return open_inner_impl(
+            params,
+            state,
+            None,
+            Stage0Source::Dense(&w),
+            r_query,
+            claim,
+            extra_seed,
+        );
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::DenseI16(w_i16),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
 enum Stage0Source<'a> {
     Dense(&'a [i64]),
+    DenseI16(&'a [i16]),
     DenseI8(&'a [i8]),
     DenseI32B16(&'a [i32]),
     OneHot(&'a SparseOneHotWitness),
@@ -525,6 +580,7 @@ fn open_inner_impl(
 ) -> KestrelProof {
     match source {
         Stage0Source::Dense(w) => assert_eq!(w.len(), params.m_len),
+        Stage0Source::DenseI16(w) => assert!(w.len() <= params.m_len),
         Stage0Source::DenseI8(w) => assert_eq!(w.len(), params.m_len),
         Stage0Source::DenseI32B16(w) => assert_eq!(w.len() * 2, params.m_len),
         Stage0Source::OneHot(_) | Stage0Source::SplitView { .. } => {}
@@ -552,7 +608,8 @@ fn open_inner_impl(
     let (stage1_y, stage1_sc) = if let Some(_beta1) = params.stage1_kn_beta {
         let w = match source {
             Stage0Source::Dense(w) => w,
-            Stage0Source::DenseI8(_)
+            Stage0Source::DenseI16(_)
+            | Stage0Source::DenseI8(_)
             | Stage0Source::DenseI32B16(_)
             | Stage0Source::OneHot(_)
             | Stage0Source::SplitView { .. } => {
@@ -602,6 +659,17 @@ fn open_inner_impl(
                 }
                 compute_stage_zs(&w[..act_sc], lay.r_i, lay.active_m, r_poly)
             }
+            Stage0Source::DenseI16(w) => {
+                if w.len() > act_sc {
+                    assert!(
+                        w[act_sc..].iter().all(|&x| x == 0),
+                        "open: i16 witness has non-zero entry beyond Stage-0 active_m ({})",
+                        lay.active_m
+                    );
+                }
+                let eff = &w[..w.len().min(act_sc)];
+                compute_stage_zs_view(FlatWitness::I16(eff), lay.r_i, lay.active_m, r_poly)
+            }
             Stage0Source::DenseI8(w) => {
                 if lay.active_m < lay.m_i {
                     assert!(
@@ -641,6 +709,13 @@ fn open_inner_impl(
         let w_folded = match &source {
             Stage0Source::Dense(w) => fold_w_view_to_rows(
                 FlatWitness::I64(&w[..act_sc]),
+                lay.r_i,
+                lay.active_m,
+                &cs,
+                &st0.a_tree.ntt,
+            ),
+            Stage0Source::DenseI16(w) => fold_w_view_to_rows(
+                FlatWitness::I16(&w[..w.len().min(act_sc)]),
                 lay.r_i,
                 lay.active_m,
                 &cs,
@@ -893,6 +968,13 @@ fn open_inner_impl(
         Some(v) => v,
         None => CompactWitness::I64(match source {
             Stage0Source::Dense(w) => w.to_vec(),
+            Stage0Source::DenseI16(w) => {
+                let mut out = vec![0i64; params.m_len];
+                for (d, &s) in out.iter_mut().zip(w.iter()) {
+                    *d = s as i64;
+                }
+                out
+            }
             Stage0Source::DenseI8(w) => w.iter().map(|&x| x as i64).collect(),
             Stage0Source::DenseI32B16(w) => decompose_i32_poly_b16(w),
             Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
@@ -943,18 +1025,18 @@ pub(crate) fn open_remaining_stages_and_tail(
         let r_poly = &cur_r[R128_LOG_D..R128_LOG_D + log_r];
 
         // CRIT-1: commit & absorb `u_z = B_z * z_hat` STRICTLY BEFORE sampling `fold_c`!
-        let zs = compute_stage_zs_view(cur_w.as_flat_witness(), lay.r_i, lay.m_i, r_poly);
+        let zs = compute_stage_zs_view(cur_w.as_flat_witness(), lay.r_i, lay.active_m, r_poly);
         let z_hat = decompose_zs_i16(&zs);
         drop(zs);
         let u_z = st.b_z_tree.commit_i16(&z_hat);
         u_z.absorb_into(b"u_z", &mut tr);
 
-        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i);
+        let cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.active_m);
 
         let w_folded = fold_w_view_to_rows(
             cur_w.as_flat_witness(),
             lay.r_i,
-            lay.m_i,
+            lay.active_m,
             &cs,
             &st.a_tree.ntt,
         );

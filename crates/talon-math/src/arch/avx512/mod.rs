@@ -1538,6 +1538,138 @@ mod tests {
             ),
             "peregrine_roundk_sig_eval mismatch"
         );
+
+        // 6. Step 7 Wave-3 kernels: fused GlNttPlan AVX-512 len=4/2/1 + unscaled inv,
+        //    2-row batched VAES+IFMA flat stream comb, 4-row Falcon dot, i16 k-split PIOP!
+        {
+            use crate::field::goldilocks::{GlNttPlan, gl_mul};
+            for &n in &[16usize, 64, 512] {
+                let plan = GlNttPlan::new(n);
+                let a: Vec<u64> = (0..n).map(|_| prng.next_u64() % GOLDILOCKS_P).collect();
+                let b: Vec<u64> = (0..n).map(|_| prng.next_u64() % GOLDILOCKS_P).collect();
+                let mut fa = a.clone();
+                let mut fb = b.clone();
+                plan.forward(&mut fa);
+                plan.forward(&mut fb);
+                let mut prod = vec![0u64; n];
+                for i in 0..n {
+                    prod[i] = gl_mul(gl_mul(fa[i], plan.n_inv), fb[i]);
+                }
+                plan.inverse_unscaled(&mut prod);
+                let exp = plan.negacyclic_mul(&a, &b);
+                assert_eq!(prod, exp, "GlNttPlan inverse_unscaled mismatch n={n}");
+            }
+
+            if super::has_avx512_ifma_vaes() {
+                let aes = crate::aes128::Aes128Key::new([0x5Cu8; 16]);
+                let mut eq_2r: Vec<Q64Ext> = (0..1031)
+                    .map(|i| {
+                        if i % 17 == 0 {
+                            Q64Ext::ZERO
+                        } else {
+                            rand_q(&mut prng)
+                        }
+                    })
+                    .collect();
+                eq_2r[0] = Q64Ext::ZERO;
+                let (mut g0, mut g1) = ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
+                let (mut e0, mut e1) = ([Q64Ext::ZERO; R128_D], [Q64Ext::ZERO; R128_D]);
+                unsafe {
+                    q64_flat_stream_comb_ifma_2rows_vaes512(
+                        &aes.rk, 1, 4, 7, &eq_2r, &mut g0, &mut g1,
+                    );
+                    q64_flat_stream_comb_ifma_vaes512(&aes.rk, 1, 7, &eq_2r, &mut e0);
+                    q64_flat_stream_comb_ifma_vaes512(&aes.rk, 4, 7, &eq_2r, &mut e1);
+                }
+                assert_eq!(g0, e0, "2rows comb row0 mismatch");
+                assert_eq!(g1, e1, "2rows comb row1 mismatch");
+            }
+
+            if super::has_avx512_ifma() {
+                let u: [Q64Ext; 512] = std::array::from_fn(|_| rand_q(&mut prng));
+                let rows4: [[i16; 512]; 4] = std::array::from_fn(|_| {
+                    std::array::from_fn(|_| ((prng.next_u64() % 12289) as i16) - 6144)
+                });
+                let plan = Avx512FalconDotPlan::new(&u);
+                let got4 = unsafe { plan.dot_i16_x4_avx512_ifma(&rows4) };
+                for r in 0..4 {
+                    let exp = unsafe { plan.dot_i16_avx512_ifma(&rows4[r]) };
+                    assert_eq!(
+                        got4[r], exp,
+                        "Avx512FalconDotPlan dot_i16_x4 mismatch r={r}"
+                    );
+                }
+            }
+
+            let s1_0_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 11669) as i16) - 5834)
+                .collect();
+            let s1_1_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 11669) as i16) - 5834)
+                .collect();
+            let s2_0_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 11669) as i16) - 5834)
+                .collect();
+            let s2_1_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 11669) as i16) - 5834)
+                .collect();
+            let klo_0: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 128) as i16) - 64)
+                .collect();
+            let klo_1: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 128) as i16) - 64)
+                .collect();
+            let khi_0: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 601) as i16) - 300)
+                .collect();
+            let khi_1: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 601) as i16) - 300)
+                .collect();
+            let got_ks = unsafe {
+                peregrine_round0_sig_eval_i16_k_split_avx512(
+                    &s1_0_16, &s1_1_16, &s2_0_16, &s2_1_16, &klo_0, &klo_1, &khi_0, &khi_1, &ht0,
+                    &ht1, &eqc,
+                )
+            };
+            let s1_0_w: Vec<i64> = s1_0_16.iter().map(|&v| v as i64).collect();
+            let s1_1_w: Vec<i64> = s1_1_16.iter().map(|&v| v as i64).collect();
+            let s2_0_w: Vec<i64> = s2_0_16.iter().map(|&v| v as i64).collect();
+            let s2_1_w: Vec<i64> = s2_1_16.iter().map(|&v| v as i64).collect();
+            let k_0_w: Vec<i64> = (0..512)
+                .map(|j| (klo_0[j] as i64) + ((khi_0[j] as i64) << 7))
+                .collect();
+            let k_1_w: Vec<i64> = (0..512)
+                .map(|j| (klo_1[j] as i64) + ((khi_1[j] as i64) << 7))
+                .collect();
+            let exp_ks = unsafe {
+                peregrine_round0_sig_eval_avx512(
+                    &s1_0_w, &s1_1_w, &s2_0_w, &s2_1_w, &k_0_w, &k_1_w, &ht0, &ht1, &eqc, 12289,
+                )
+            };
+            assert_eq!(
+                got_ks, exp_ks,
+                "peregrine_round0_sig_eval_i16_k_split mismatch"
+            );
+
+            let mut f_i16 = vec![Q64Ext::ZERO; 512];
+            let mut f_ks = vec![Q64Ext::ZERO; 512];
+            unsafe {
+                q64ext_msb_fold_i16_avx512(&s1_0_16, &s1_1_16, &mut f_i16, r_f);
+                q64ext_msb_fold_k_split_i16_avx512(&klo_0, &klo_1, &khi_0, &khi_1, &mut f_ks, r_f);
+            }
+            for j in 0..512 {
+                assert_eq!(
+                    f_i16[j],
+                    Q64Ext::from_i64(s1_0_w[j]).add(r_f.scale_i64(s1_1_w[j] - s1_0_w[j])),
+                    "q64ext_msb_fold_i16 mismatch at {j}"
+                );
+                assert_eq!(
+                    f_ks[j],
+                    Q64Ext::from_i64(k_0_w[j]).add(r_f.scale_i64(k_1_w[j] - k_0_w[j])),
+                    "q64ext_msb_fold_k_split_i16 mismatch at {j}"
+                );
+            }
+        }
     }
 
     #[test]

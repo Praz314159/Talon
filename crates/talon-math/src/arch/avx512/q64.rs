@@ -75,6 +75,27 @@ pub unsafe fn q64_mul_x8(a: __m512i, b: __m512i) -> __m512i {
     }
 }
 
+/// Fast 8-wide canonical multiply `a * c mod Q64_P` for any small constant `c < 2^16`
+/// (e.g. `FALCON_Q = 12289`): 11 instructions, 3 `vpmuludq`s (half the cost of `q64_mul_x8`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64_mul_small_x8(a: __m512i, vc: __m512i) -> __m512i {
+    unsafe {
+        let v59 = _mm512_set1_epi64(Q64_C as i64);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let lo = _mm512_mul_epu32(a, vc);
+        let hi = _mm512_mul_epu32(_mm512_srli_epi64(a, 32), vc);
+        let hi_hi = _mm512_srli_epi64(hi, 32);
+        let s = _mm512_add_epi64(lo, _mm512_mul_epu32(hi_hi, v59));
+        let hi_lo = _mm512_slli_epi64(hi, 32);
+        let sum = _mm512_add_epi64(s, hi_lo);
+        let c0 = _mm512_cmplt_epu64_mask(sum, s);
+        let sum2 = _mm512_mask_add_epi64(sum, c0, sum, v59);
+        let ge = _mm512_cmpge_epu64_mask(sum2, vq);
+        _mm512_mask_sub_epi64(sum2, ge, sum2, vq)
+    }
+}
+
 /// 8-wide Karatsuba `Q64Ext` multiply in `F_q[u]/(u^2 - 2)` (only 3 `q64_mul_x8`s!).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -2267,6 +2288,240 @@ pub unsafe fn q64_flat_stream_comb_ifma_vaes512(
     }
 }
 
+/// 2-row batched AVX-512IFMA + VAES-512 flat Ajtai verifier contraction: processes rows
+/// `(row_k0, row_k1)` simultaneously with 2-way `j` unrolling so `vaes512_ctr4_q64_x32` keeps all
+/// 4 VAES-512 pipes 100% saturated while sharing `eq_slice` splits across both rows (22 ZMMs peak).
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q64_flat_stream_comb_ifma_2rows_vaes512(
+    rk: &[[u8; 16]; 11],
+    row_k0: usize,
+    row_k1: usize,
+    j_start: usize,
+    eq_slice: &[Q64Ext],
+    out0: &mut [Q64Ext; R128_D],
+    out1: &mut [Q64Ext; R128_D],
+) {
+    const MASK52: u64 = (1u64 << 52) - 1;
+    const MASK24: u64 = (1u64 << 24) - 1;
+    const CHUNK: usize = 1024;
+    unsafe {
+        let vrk = load_vaes512_rks(rk);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let zero = _mm512_setzero_si512();
+        let one = _mm512_set1_epi64(1);
+        let vmask52 = _mm512_set1_epi64(MASK52 as i64);
+        let vmask24 = _mm512_set1_epi64(MASK24 as i64);
+        let v59 = _mm512_set1_epi64(Q64_C as i64);
+        let v3481 = _mm512_set1_epi64((Q64_C * Q64_C) as i64);
+        let vstep_j1 = _mm512_setr_epi64(64, 0, 64, 0, 64, 0, 64, 0);
+        let vstep_j2 = _mm512_setr_epi64(128, 0, 128, 0, 128, 0, 128, 0);
+
+        let mut acc0_c0 = [zero; R128_D / 8];
+        let mut acc0_c1 = [zero; R128_D / 8];
+        let mut acc1_c0 = [zero; R128_D / 8];
+        let mut acc1_c1 = [zero; R128_D / 8];
+
+        macro_rules! fold_ifma_q64_2r {
+            ($s0:expr, $s1:expr, $s2:expr) => {{
+                let s1_lo = _mm512_slli_epi64($s1, 52);
+                let s1_hi = _mm512_srli_epi64($s1, 12);
+                let lo0 = _mm512_add_epi64($s0, s1_lo);
+                let c0 = _mm512_cmplt_epu64_mask(lo0, $s0);
+                let hi0 = _mm512_mask_add_epi64(s1_hi, c0, s1_hi, one);
+
+                let s2_lo = _mm512_and_si512($s2, vmask24);
+                let s2_hi = _mm512_srli_epi64($s2, 24);
+                let p59 = _mm512_mul_epu32(s2_lo, v59);
+                let p59_lo = _mm512_slli_epi64(_mm512_and_si512(p59, vmask24), 40);
+                let p59_hi = _mm512_srli_epi64(p59, 24);
+                let term_hi = _mm512_mul_epu32(s2_hi, v3481);
+
+                let lo1 = _mm512_add_epi64(lo0, p59_lo);
+                let c1 = _mm512_cmplt_epu64_mask(lo1, lo0);
+                let lo2 = _mm512_add_epi64(lo1, term_hi);
+                let c2 = _mm512_cmplt_epu64_mask(lo2, lo1);
+
+                let hi1 = _mm512_add_epi64(hi0, p59_hi);
+                let hi2 = _mm512_mask_add_epi64(hi1, c1, hi1, one);
+                let hi3 = _mm512_mask_add_epi64(hi2, c2, hi2, one);
+                q64_reduce128_x8(lo2, hi3)
+            }};
+        }
+
+        macro_rules! mac_pair_ej {
+            ($va0:expr, $va1:expr, $ej:expr,
+             $a0_s0:ident, $a0_s1:ident, $a0_s2:ident,
+             $a1_s0:ident, $a1_s1:ident, $a1_s2:ident,
+             $b0_s0:ident, $b0_s1:ident, $b0_s2:ident,
+             $b1_s0:ident, $b1_s1:ident, $b1_s2:ident) => {{
+                let e0_lo = _mm512_set1_epi64(($ej.c0 & MASK52) as i64);
+                let e0_hi = _mm512_set1_epi64(($ej.c0 >> 52) as i64);
+                let e1_lo = _mm512_set1_epi64(($ej.c1 & MASK52) as i64);
+                let e1_hi = _mm512_set1_epi64(($ej.c1 >> 52) as i64);
+
+                let v0_lo = _mm512_and_si512($va0, vmask52);
+                let v0_hi = _mm512_srli_epi64($va0, 52);
+                $a0_s0 = _mm512_madd52lo_epu64($a0_s0, v0_lo, e0_lo);
+                $a0_s1 = _mm512_madd52hi_epu64($a0_s1, v0_lo, e0_lo);
+                $a0_s1 = _mm512_madd52lo_epu64($a0_s1, v0_lo, e0_hi);
+                $a0_s1 = _mm512_madd52lo_epu64($a0_s1, v0_hi, e0_lo);
+                $a0_s2 = _mm512_madd52hi_epu64($a0_s2, v0_lo, e0_hi);
+                $a0_s2 = _mm512_madd52hi_epu64($a0_s2, v0_hi, e0_lo);
+                $a0_s2 = _mm512_madd52lo_epu64($a0_s2, v0_hi, e0_hi);
+
+                $a1_s0 = _mm512_madd52lo_epu64($a1_s0, v0_lo, e1_lo);
+                $a1_s1 = _mm512_madd52hi_epu64($a1_s1, v0_lo, e1_lo);
+                $a1_s1 = _mm512_madd52lo_epu64($a1_s1, v0_lo, e1_hi);
+                $a1_s1 = _mm512_madd52lo_epu64($a1_s1, v0_hi, e1_lo);
+                $a1_s2 = _mm512_madd52hi_epu64($a1_s2, v0_lo, e1_hi);
+                $a1_s2 = _mm512_madd52hi_epu64($a1_s2, v0_hi, e1_lo);
+                $a1_s2 = _mm512_madd52lo_epu64($a1_s2, v0_hi, e1_hi);
+
+                let v1_lo = _mm512_and_si512($va1, vmask52);
+                let v1_hi = _mm512_srli_epi64($va1, 52);
+                $b0_s0 = _mm512_madd52lo_epu64($b0_s0, v1_lo, e0_lo);
+                $b0_s1 = _mm512_madd52hi_epu64($b0_s1, v1_lo, e0_lo);
+                $b0_s1 = _mm512_madd52lo_epu64($b0_s1, v1_lo, e0_hi);
+                $b0_s1 = _mm512_madd52lo_epu64($b0_s1, v1_hi, e0_lo);
+                $b0_s2 = _mm512_madd52hi_epu64($b0_s2, v1_lo, e0_hi);
+                $b0_s2 = _mm512_madd52hi_epu64($b0_s2, v1_hi, e0_lo);
+                $b0_s2 = _mm512_madd52lo_epu64($b0_s2, v1_hi, e0_hi);
+
+                $b1_s0 = _mm512_madd52lo_epu64($b1_s0, v1_lo, e1_lo);
+                $b1_s1 = _mm512_madd52hi_epu64($b1_s1, v1_lo, e1_lo);
+                $b1_s1 = _mm512_madd52lo_epu64($b1_s1, v1_lo, e1_hi);
+                $b1_s1 = _mm512_madd52lo_epu64($b1_s1, v1_hi, e1_lo);
+                $b1_s2 = _mm512_madd52hi_epu64($b1_s2, v1_lo, e1_hi);
+                $b1_s2 = _mm512_madd52hi_epu64($b1_s2, v1_hi, e1_lo);
+                $b1_s2 = _mm512_madd52lo_epu64($b1_s2, v1_hi, e1_hi);
+            }};
+        }
+
+        let mut ch_off = 0usize;
+        while ch_off < eq_slice.len() {
+            let ch_len = CHUNK.min(eq_slice.len() - ch_off);
+            let ch_eq = &eq_slice[ch_off..ch_off + ch_len];
+            let base0 = ((row_k0 as u64) << 40) | (((j_start + ch_off) as u64) << 6);
+            let base1 = ((row_k1 as u64) << 40) | (((j_start + ch_off) as u64) << 6);
+
+            for blk in 0..(R128_D / 8) {
+                let b_off = (blk * 4) as u64;
+                let mut ctr0 = _mm512_setr_epi64(
+                    (base0 | b_off) as i64,
+                    0,
+                    (base0 | (b_off + 1)) as i64,
+                    0,
+                    (base0 | (b_off + 2)) as i64,
+                    0,
+                    (base0 | (b_off + 3)) as i64,
+                    0,
+                );
+                let mut ctr1 = _mm512_setr_epi64(
+                    (base1 | b_off) as i64,
+                    0,
+                    (base1 | (b_off + 1)) as i64,
+                    0,
+                    (base1 | (b_off + 2)) as i64,
+                    0,
+                    (base1 | (b_off + 3)) as i64,
+                    0,
+                );
+
+                let mut a0_s0 = zero;
+                let mut a0_s1 = zero;
+                let mut a0_s2 = zero;
+                let mut a1_s0 = zero;
+                let mut a1_s1 = zero;
+                let mut a1_s2 = zero;
+                let mut b0_s0 = zero;
+                let mut b0_s1 = zero;
+                let mut b0_s2 = zero;
+                let mut b1_s0 = zero;
+                let mut b1_s1 = zero;
+                let mut b1_s2 = zero;
+
+                let mut idx = 0usize;
+                while idx + 1 < ch_len {
+                    let ej0 = ch_eq[idx];
+                    let ej1 = ch_eq[idx + 1];
+                    let nz0 = ej0.c0 != 0 || ej0.c1 != 0;
+                    let nz1 = ej1.c0 != 0 || ej1.c1 != 0;
+                    if nz0 && nz1 {
+                        let c0_1 = _mm512_add_epi64(ctr0, vstep_j1);
+                        let c1_1 = _mm512_add_epi64(ctr1, vstep_j1);
+                        let (v0_0, v0_1, v1_0, v1_1) =
+                            vaes512_ctr4_q64_x32(ctr0, c0_1, ctr1, c1_1, &vrk, rk, vq);
+                        mac_pair_ej!(
+                            v0_0, v1_0, ej0, a0_s0, a0_s1, a0_s2, a1_s0, a1_s1, a1_s2, b0_s0,
+                            b0_s1, b0_s2, b1_s0, b1_s1, b1_s2
+                        );
+                        mac_pair_ej!(
+                            v0_1, v1_1, ej1, a0_s0, a0_s1, a0_s2, a1_s0, a1_s1, a1_s2, b0_s0,
+                            b0_s1, b0_s2, b1_s0, b1_s1, b1_s2
+                        );
+                    } else if nz0 {
+                        let (v0_0, v1_0) = vaes512_ctr2_q64_x16(ctr0, ctr1, &vrk, rk, vq);
+                        mac_pair_ej!(
+                            v0_0, v1_0, ej0, a0_s0, a0_s1, a0_s2, a1_s0, a1_s1, a1_s2, b0_s0,
+                            b0_s1, b0_s2, b1_s0, b1_s1, b1_s2
+                        );
+                    } else if nz1 {
+                        let c0_1 = _mm512_add_epi64(ctr0, vstep_j1);
+                        let c1_1 = _mm512_add_epi64(ctr1, vstep_j1);
+                        let (v0_1, v1_1) = vaes512_ctr2_q64_x16(c0_1, c1_1, &vrk, rk, vq);
+                        mac_pair_ej!(
+                            v0_1, v1_1, ej1, a0_s0, a0_s1, a0_s2, a1_s0, a1_s1, a1_s2, b0_s0,
+                            b0_s1, b0_s2, b1_s0, b1_s1, b1_s2
+                        );
+                    }
+                    ctr0 = _mm512_add_epi64(ctr0, vstep_j2);
+                    ctr1 = _mm512_add_epi64(ctr1, vstep_j2);
+                    idx += 2;
+                }
+                if idx < ch_len {
+                    let ej = ch_eq[idx];
+                    if ej.c0 != 0 || ej.c1 != 0 {
+                        let (v0, v1) = vaes512_ctr2_q64_x16(ctr0, ctr1, &vrk, rk, vq);
+                        mac_pair_ej!(
+                            v0, v1, ej, a0_s0, a0_s1, a0_s2, a1_s0, a1_s1, a1_s2, b0_s0, b0_s1,
+                            b0_s2, b1_s0, b1_s1, b1_s2
+                        );
+                    }
+                }
+
+                acc0_c0[blk] = q64_add_x8(acc0_c0[blk], fold_ifma_q64_2r!(a0_s0, a0_s1, a0_s2));
+                acc0_c1[blk] = q64_add_x8(acc0_c1[blk], fold_ifma_q64_2r!(a1_s0, a1_s1, a1_s2));
+                acc1_c0[blk] = q64_add_x8(acc1_c0[blk], fold_ifma_q64_2r!(b0_s0, b0_s1, b0_s2));
+                acc1_c1[blk] = q64_add_x8(acc1_c1[blk], fold_ifma_q64_2r!(b1_s0, b1_s1, b1_s2));
+            }
+            ch_off += ch_len;
+        }
+
+        let mut c0_0 = [0u64; R128_D];
+        let mut c1_0 = [0u64; R128_D];
+        let mut c0_1 = [0u64; R128_D];
+        let mut c1_1 = [0u64; R128_D];
+        for blk in 0..(R128_D / 8) {
+            let off = blk * 8;
+            _mm512_storeu_si512(c0_0.as_mut_ptr().add(off) as *mut __m512i, acc0_c0[blk]);
+            _mm512_storeu_si512(c1_0.as_mut_ptr().add(off) as *mut __m512i, acc0_c1[blk]);
+            _mm512_storeu_si512(c0_1.as_mut_ptr().add(off) as *mut __m512i, acc1_c0[blk]);
+            _mm512_storeu_si512(c1_1.as_mut_ptr().add(off) as *mut __m512i, acc1_c1[blk]);
+        }
+        for i in 0..R128_D {
+            out0[i] = Q64Ext {
+                c0: c0_0[i],
+                c1: c1_0[i],
+            };
+            out1[i] = Q64Ext {
+                c0: c0_1[i],
+                c1: c1_1[i],
+            };
+        }
+    }
+}
+
 /// Zero-spill AVX-512IFMA + VAES-512 masked flat Ajtai verifier contraction over periodic active groups.
 #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
 #[allow(clippy::too_many_arguments)]
@@ -2707,6 +2962,244 @@ pub unsafe fn q64ext_msb_fold_i64_avx512(lo: &[i64], hi: &[i64], dst: &mut [Q64E
     }
 }
 
+/// 8-wide AVX-512 Round-0 MSB fold from compact `i16`: `dst[i] = lo[i] + r * (hi[i] - lo[i])`!
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64ext_msb_fold_i16_avx512(lo: &[i16], hi: &[i16], dst: &mut [Q64Ext], r: Q64Ext) {
+    debug_assert_eq!(lo.len(), hi.len());
+    debug_assert_eq!(lo.len(), dst.len());
+    unsafe {
+        let r0 = _mm512_set1_epi64(r.c0 as i64);
+        let r1 = _mm512_set1_epi64(r.c1 as i64);
+        let lp = lo.as_ptr();
+        let hp = hi.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let n8 = lo.len() & !7;
+        let mut i = 0usize;
+        while i < n8 {
+            let va_i = _mm512_cvtepi16_epi64(_mm_loadu_si128(lp.add(i) as *const __m128i));
+            let vb_i = _mm512_cvtepi16_epi64(_mm_loadu_si128(hp.add(i) as *const __m128i));
+            let vd_q = q64_from_i64_x8(_mm512_sub_epi64(vb_i, va_i));
+            let va_q = q64_from_i64_x8(va_i);
+            let p0 = q64_mul_x8(r0, vd_q);
+            let p1 = q64_mul_x8(r1, vd_q);
+            store8_q64ext_soa(dp.add(i), q64_add_x8(va_q, p0), p1);
+            i += 8;
+        }
+        while i < lo.len() {
+            let a = lo[i] as i64;
+            let d = (hi[i] as i64) - a;
+            let rd = r.scale_i64(d);
+            dst[i] = Q64Ext {
+                c0: crate::field::q64::q_add(crate::field::q64::q_from_i64(a), rd.c0),
+                c1: rd.c1,
+            };
+            i += 1;
+        }
+    }
+}
+
+/// 8-wide AVX-512 Round-0 MSB fold for split Falcon quotients `K = K_lo + 128 * K_hi`:
+/// `dst[i] = K_0[i] + r * (K_1[i] - K_0[i])` directly from compact `i16` halves!
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q64ext_msb_fold_k_split_i16_avx512(
+    klo_0: &[i16],
+    klo_1: &[i16],
+    khi_0: &[i16],
+    khi_1: &[i16],
+    dst: &mut [Q64Ext],
+    r: Q64Ext,
+) {
+    debug_assert_eq!(klo_0.len(), klo_1.len());
+    debug_assert_eq!(klo_0.len(), khi_0.len());
+    debug_assert_eq!(klo_0.len(), khi_1.len());
+    debug_assert_eq!(klo_0.len(), dst.len());
+    unsafe {
+        let r0 = _mm512_set1_epi64(r.c0 as i64);
+        let r1 = _mm512_set1_epi64(r.c1 as i64);
+        let dp = dst.as_mut_ptr();
+        let n8 = klo_0.len() & !7;
+        let mut i = 0usize;
+        while i < n8 {
+            let l0 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_0.as_ptr().add(i) as *const __m128i));
+            let l1 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_1.as_ptr().add(i) as *const __m128i));
+            let h0 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_0.as_ptr().add(i) as *const __m128i));
+            let h1 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_1.as_ptr().add(i) as *const __m128i));
+            let va_i = _mm512_add_epi64(l0, _mm512_slli_epi64(h0, 7));
+            let vb_i = _mm512_add_epi64(l1, _mm512_slli_epi64(h1, 7));
+            let vd_q = q64_from_i64_x8(_mm512_sub_epi64(vb_i, va_i));
+            let va_q = q64_from_i64_x8(va_i);
+            let p0 = q64_mul_x8(r0, vd_q);
+            let p1 = q64_mul_x8(r1, vd_q);
+            store8_q64ext_soa(dp.add(i), q64_add_x8(va_q, p0), p1);
+            i += 8;
+        }
+        while i < klo_0.len() {
+            let a = (klo_0[i] as i64) + ((khi_0[i] as i64) << 7);
+            let b = (klo_1[i] as i64) + ((khi_1[i] as i64) << 7);
+            let rd = r.scale_i64(b - a);
+            dst[i] = Q64Ext {
+                c0: crate::field::q64::q_add(crate::field::q64::q_from_i64(a), rd.c0),
+                c1: rd.c1,
+            };
+            i += 1;
+        }
+    }
+}
+
+/// 8-wide AVX-512 Peregrine PIOP Round-0 signature-pair inner loop over 512 coefficients directly
+/// from compact `i16` witnesses with split Falcon quotients `K = K_lo + 128 * K_hi`:
+/// uses 1-uop `vpmuldq` for `s1^2 + s2^2` and shift-add `(k << 13) + (k << 12) + k` for `12289 * k`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn peregrine_round0_sig_eval_i16_k_split_avx512(
+    s1_0: &[i16],
+    s1_1: &[i16],
+    s2_0: &[i16],
+    s2_1: &[i16],
+    klo_0: &[i16],
+    klo_1: &[i16],
+    khi_0: &[i16],
+    khi_1: &[i16],
+    ht_0: &[Q64Ext],
+    ht_1: &[Q64Ext],
+    eq_rcoef: &[Q64Ext],
+) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
+    debug_assert_eq!(s1_0.len(), 512);
+    unsafe {
+        let mut vn0 = _mm512_setzero_si512();
+        let mut vn2 = _mm512_setzero_si512();
+        let mut vn3 = _mm512_setzero_si512();
+        let mut r0_c0 = _mm512_setzero_si512();
+        let mut r0_c1 = _mm512_setzero_si512();
+        let mut r2_c0 = _mm512_setzero_si512();
+        let mut r2_c1 = _mm512_setzero_si512();
+        let mut r3_c0 = _mm512_setzero_si512();
+        let mut r3_c1 = _mm512_setzero_si512();
+
+        macro_rules! mul_12289_i64 {
+            ($k:expr) => {{
+                let t13 = _mm512_slli_epi64($k, 13);
+                let t12 = _mm512_slli_epi64($k, 12);
+                _mm512_add_epi64(_mm512_add_epi64(t13, t12), $k)
+            }};
+        }
+
+        let mut j = 0usize;
+        while j < 512 {
+            let u0 = _mm512_cvtepi16_epi64(_mm_loadu_si128(s1_0.as_ptr().add(j) as *const __m128i));
+            let u1 = _mm512_cvtepi16_epi64(_mm_loadu_si128(s1_1.as_ptr().add(j) as *const __m128i));
+            let du = _mm512_sub_epi64(u1, u0);
+            let u2 = _mm512_add_epi64(u1, du);
+            let u3 = _mm512_add_epi64(u2, du);
+
+            let v0 = _mm512_cvtepi16_epi64(_mm_loadu_si128(s2_0.as_ptr().add(j) as *const __m128i));
+            let v1 = _mm512_cvtepi16_epi64(_mm_loadu_si128(s2_1.as_ptr().add(j) as *const __m128i));
+            let dv = _mm512_sub_epi64(v1, v0);
+            let v2 = _mm512_add_epi64(v1, dv);
+            let v3 = _mm512_add_epi64(v2, dv);
+
+            // `u_t, v_t` fit in signed `i32` (`<= 163_840`), so 1-uop `vpmuldq` gives exact `i64` squares!
+            vn0 = _mm512_add_epi64(
+                vn0,
+                _mm512_add_epi64(_mm512_mul_epi32(u0, u0), _mm512_mul_epi32(v0, v0)),
+            );
+            vn2 = _mm512_add_epi64(
+                vn2,
+                _mm512_add_epi64(_mm512_mul_epi32(u2, u2), _mm512_mul_epi32(v2, v2)),
+            );
+            vn3 = _mm512_add_epi64(
+                vn3,
+                _mm512_add_epi64(_mm512_mul_epi32(u3, u3), _mm512_mul_epi32(v3, v3)),
+            );
+
+            let kl0 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_0.as_ptr().add(j) as *const __m128i));
+            let kl1 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_1.as_ptr().add(j) as *const __m128i));
+            let kh0 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_0.as_ptr().add(j) as *const __m128i));
+            let kh1 =
+                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_1.as_ptr().add(j) as *const __m128i));
+            let kv0 = _mm512_add_epi64(kl0, _mm512_slli_epi64(kh0, 7));
+            let kv1 = _mm512_add_epi64(kl1, _mm512_slli_epi64(kh1, 7));
+            let dkv = _mm512_sub_epi64(kv1, kv0);
+            let kv2 = _mm512_add_epi64(kv1, dkv);
+            let kv3 = _mm512_add_epi64(kv2, dkv);
+
+            let lin0 = q64_from_i64_x8(_mm512_sub_epi64(u0, mul_12289_i64!(kv0)));
+            let lin2 = q64_from_i64_x8(_mm512_sub_epi64(u2, mul_12289_i64!(kv2)));
+            let lin3 = q64_from_i64_x8(_mm512_sub_epi64(u3, mul_12289_i64!(kv3)));
+            let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
+
+            let v0q = q64_from_i64_x8(v0);
+            let v2q = q64_from_i64_x8(v2);
+            let v3q = q64_from_i64_x8(v3);
+            let (h0_0, h0_1) = load8_q64ext_soa(ht_0.as_ptr().add(j));
+            let (h1_0, h1_1) = load8_q64ext_soa(ht_1.as_ptr().add(j));
+            let dh0 = q64_sub_x8(h1_0, h0_0);
+            let dh1 = q64_sub_x8(h1_1, h0_1);
+            let h2_0 = q64_add_x8(h1_0, dh0);
+            let h2_1 = q64_add_x8(h1_1, dh1);
+            let h3_0 = q64_add_x8(h2_0, dh0);
+            let h3_1 = q64_add_x8(h2_1, dh1);
+
+            r0_c0 = q64_add_x8(
+                r0_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin0), q64_mul_x8(h0_0, v0q)),
+            );
+            r0_c1 = q64_add_x8(
+                r0_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin0), q64_mul_x8(h0_1, v0q)),
+            );
+            r2_c0 = q64_add_x8(
+                r2_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin2), q64_mul_x8(h2_0, v2q)),
+            );
+            r2_c1 = q64_add_x8(
+                r2_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin2), q64_mul_x8(h2_1, v2q)),
+            );
+            r3_c0 = q64_add_x8(
+                r3_c0,
+                q64_add_x8(q64_mul_x8(ec0, lin3), q64_mul_x8(h3_0, v3q)),
+            );
+            r3_c1 = q64_add_x8(
+                r3_c1,
+                q64_add_x8(q64_mul_x8(ec1, lin3), q64_mul_x8(h3_1, v3q)),
+            );
+            j += 8;
+        }
+
+        let mut b_n0 = [0i64; 8];
+        let mut b_n2 = [0i64; 8];
+        let mut b_n3 = [0i64; 8];
+        _mm512_storeu_si512(b_n0.as_mut_ptr() as *mut __m512i, vn0);
+        _mm512_storeu_si512(b_n2.as_mut_ptr() as *mut __m512i, vn2);
+        _mm512_storeu_si512(b_n3.as_mut_ptr() as *mut __m512i, vn3);
+        let n0: i128 = b_n0.iter().map(|&x| x as i128).sum();
+        let n2: i128 = b_n2.iter().map(|&x| x as i128).sum();
+        let n3: i128 = b_n3.iter().map(|&x| x as i128).sum();
+        let r0 = Q64Ext {
+            c0: hsum_q64_x8(r0_c0),
+            c1: hsum_q64_x8(r0_c1),
+        };
+        let r2 = Q64Ext {
+            c0: hsum_q64_x8(r2_c0),
+            c1: hsum_q64_x8(r2_c1),
+        };
+        let r3 = Q64Ext {
+            c0: hsum_q64_x8(r3_c0),
+            c1: hsum_q64_x8(r3_c1),
+        };
+        (n0, n2, n3, r0, r2, r3)
+    }
+}
+
 /// 8-wide AVX-512 Peregrine PIOP Round-0 signature-pair inner loop over 512 coefficients (`i64` witnesses):
 /// returns `(n0, n2, n3, r0, r2, r3)` where `n_t = sum_j (s1_t^2 + s2_t^2)` and
 /// `r_t = sum_j (eq_rcoef[j]*(s1_t - q*k_t) + ht_t[j]*s2_t)`.
@@ -2917,12 +3410,12 @@ pub unsafe fn peregrine_roundk_sig_eval_avx512(
             let k3_1 = q64_add_x8(k2_1, dk1);
 
             let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
-            let lin0_0 = q64_sub_x8(u0_0, q64_mul_x8(k0_0, vfq));
-            let lin0_1 = q64_sub_x8(u0_1, q64_mul_x8(k0_1, vfq));
-            let lin2_0 = q64_sub_x8(u2_0, q64_mul_x8(k2_0, vfq));
-            let lin2_1 = q64_sub_x8(u2_1, q64_mul_x8(k2_1, vfq));
-            let lin3_0 = q64_sub_x8(u3_0, q64_mul_x8(k3_0, vfq));
-            let lin3_1 = q64_sub_x8(u3_1, q64_mul_x8(k3_1, vfq));
+            let lin0_0 = q64_sub_x8(u0_0, q64_mul_small_x8(k0_0, vfq));
+            let lin0_1 = q64_sub_x8(u0_1, q64_mul_small_x8(k0_1, vfq));
+            let lin2_0 = q64_sub_x8(u2_0, q64_mul_small_x8(k2_0, vfq));
+            let lin2_1 = q64_sub_x8(u2_1, q64_mul_small_x8(k2_1, vfq));
+            let lin3_0 = q64_sub_x8(u3_0, q64_mul_small_x8(k3_0, vfq));
+            let lin3_1 = q64_sub_x8(u3_1, q64_mul_small_x8(k3_1, vfq));
 
             let (p0, p1) = q64ext_mul_x8(ec0, ec1, lin0_0, lin0_1);
             r0_0 = q64_add_x8(r0_0, p0);

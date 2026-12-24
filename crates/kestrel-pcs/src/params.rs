@@ -551,6 +551,7 @@ impl KestrelParams {
             stage0_beta_w,
             None,
             false,
+            false,
         )
     }
 
@@ -578,6 +579,35 @@ impl KestrelParams {
             stage0_beta_w,
             stage0_active_scalars,
             false,
+            false,
+        )
+    }
+
+    /// Setup for non-fused callers (`Peregrine`, `KestrelBin`, standalone) that also propagate
+    /// Stage 0's exact unpadded `active_polys` into Stage 1 (eliminating Stage-1 zero-padding
+    /// columns and shrinking the `UltraTail` handoff by 20–30%).
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_compact_with_active(
+        seed: &[u8; 32],
+        m_len: usize,
+        profile: KestrelProfile,
+        stage1_ell_w: usize,
+        stage1_kn_beta: Option<u128>,
+        requested_tail_mode: TailMode,
+        stage0_beta_w: Option<u128>,
+        stage0_active_scalars: Option<usize>,
+    ) -> Self {
+        Self::setup_inner(
+            seed,
+            m_len,
+            profile,
+            stage1_ell_w,
+            stage1_kn_beta,
+            requested_tail_mode,
+            stage0_beta_w,
+            stage0_active_scalars,
+            false,
+            true,
         )
     }
 
@@ -602,6 +632,7 @@ impl KestrelParams {
             None,
             None,
             true,
+            true,
         )
     }
 
@@ -616,6 +647,7 @@ impl KestrelParams {
         stage0_beta_w: Option<u128>,
         stage0_active_scalars: Option<usize>,
         allow_unpadded_single_stage_handoff: bool,
+        compact_stage1: bool,
     ) -> Self {
         assert!(m_len.is_power_of_two() && m_len >= 4096);
         assert!(
@@ -649,6 +681,7 @@ impl KestrelParams {
         let kappa = profile.kappa();
 
         let mut cur_polys = m_len / R128_D;
+        let mut prev_active_polys: Option<usize> = None;
         let mut raw_layouts = Vec::new();
         let mut st_idx = 0usize;
         let stage0_active_in_polys = stage0_active_scalars.map(|s| {
@@ -660,18 +693,21 @@ impl KestrelParams {
         });
         while cur_polys > stop_polys {
             let ell_w = if st_idx == 0 { stage1_ell_w } else { 2 };
+            let act_in = if st_idx == 0 {
+                stage0_active_in_polys
+            } else if st_idx >= 2 || compact_stage1 {
+                prev_active_polys
+            } else {
+                None
+            };
+            let eff_in_polys = act_in.unwrap_or(cur_polys);
             let bw_ov = if st_idx == 0 {
                 stage0_beta_w
             } else {
                 // Stage `i >= 1` inputs are balanced base-256 digits (uniform RMS 73.9, capped at
                 // `rms_cap = 92.0` by Stage `i-1`), so `80.0 * 1.15 = 92.0` is honest-complete even
                 // under fused Stage-0 packing and avoids the 1.6x `L_inf = 128` overestimate.
-                Some(((32.0 * (cur_polys * R128_D) as f64).sqrt() * 80.0 * 1.15).ceil() as u128)
-            };
-            let act_in = if st_idx == 0 {
-                stage0_active_in_polys
-            } else {
-                None
+                Some(((32.0 * (eff_in_polys * R128_D) as f64).sqrt() * 80.0 * 1.15).ceil() as u128)
             };
             let (kappa_a_mat, y_w_2l_ok) = if ell_w > 1 {
                 let bw =
@@ -713,6 +749,7 @@ impl KestrelParams {
             if layout.out_polys >= cur_polys {
                 break;
             }
+            prev_active_polys = Some(layout.active_polys);
             cur_polys = layout.out_polys;
             raw_layouts.push(layout);
             st_idx += 1;

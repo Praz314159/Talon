@@ -214,12 +214,29 @@ impl GlNttPlan {
     /// In-place inverse negacyclic NTT (accepts non-canonical `[0, 2^64)`, outputs canonical `[0, p)`!).
     #[inline]
     pub fn inverse(&self, a: &mut [u64]) {
+        self.inverse_core(a, true);
+    }
+
+    /// In-place unscaled inverse negacyclic NTT (omits the final `* n_inv` pass, outputs canonical
+    /// `[0, p)`!). Use when one operand in the frequency domain has already been pre-multiplied by
+    /// `self.n_inv` once across many convolutions.
+    #[inline]
+    pub fn inverse_unscaled(&self, a: &mut [u64]) {
+        self.inverse_core(a, false);
+    }
+
+    #[inline]
+    fn inverse_core(&self, a: &mut [u64], apply_n_inv: bool) {
         let n = self.n;
         debug_assert_eq!(a.len(), n);
         #[cfg(target_arch = "x86_64")]
         if n >= 16 && crate::arch::avx512::has_avx512_q64() {
             unsafe {
-                crate::arch::avx512::x86::gl_ntt_gs_inv_avx512(a, &self.psi_inv, self.n_inv);
+                if apply_n_inv {
+                    crate::arch::avx512::x86::gl_ntt_gs_inv_avx512(a, &self.psi_inv, self.n_inv);
+                } else {
+                    crate::arch::avx512::x86::gl_ntt_gs_inv_unscaled_avx512(a, &self.psi_inv);
+                }
             }
             return;
         }
@@ -282,9 +299,15 @@ impl GlNttPlan {
                 len <<= 1;
                 step >>= 1;
             }
-            let n_inv = self.n_inv;
-            for i in 0..n {
-                *ptr.add(i) = gl_canon(gl_mul_nc(*ptr.add(i), n_inv));
+            if apply_n_inv {
+                let n_inv = self.n_inv;
+                for i in 0..n {
+                    *ptr.add(i) = gl_canon(gl_mul_nc(*ptr.add(i), n_inv));
+                }
+            } else {
+                for i in 0..n {
+                    *ptr.add(i) = gl_canon(*ptr.add(i));
+                }
             }
         }
     }

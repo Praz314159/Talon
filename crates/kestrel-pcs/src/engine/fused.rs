@@ -115,6 +115,10 @@ pub fn plan_fused_stage0(
     if aux_params.is_empty()
         || main_params.stages.is_empty()
         || main_params.stage1_kn_beta.is_some()
+        || main_params
+            .stages
+            .get(1)
+            .is_some_and(|s1| s1.layout.active_m < s1.layout.m_i)
     {
         return None;
     }

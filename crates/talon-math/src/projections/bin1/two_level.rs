@@ -291,6 +291,22 @@ impl Bin1Proj2Level {
         padded_len: usize,
         beta: u128,
     ) -> (Self, Vec<i64>) {
+        let (proj, y, _) =
+            Self::sample_and_apply_resampled_i16_with_z(tr, label, w, active_len, padded_len, beta);
+        (proj, y)
+    }
+
+    /// Same as [`Self::sample_and_apply_resampled_i16`], also returning the exact level-1 block
+    /// projections `z_blocks[j] = J_1 * w_block_j` (`m_blks` vectors of length `256`) so callers
+    /// using deferred sumcheck (e.g. `Peregrine`) never widen `w` or recompute `J_1 * w`!
+    pub fn sample_and_apply_resampled_i16_with_z(
+        tr: &mut Transcript,
+        label: &[u8],
+        w: &[i16],
+        active_len: usize,
+        padded_len: usize,
+        beta: u128,
+    ) -> (Self, Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         let seed1 = tr.challenge_seed(label);
         let seed2 = tr.challenge_seed(label);
         let w_norm_sq = checked_l2_norm_sq_i16(&w[..active_len.min(w.len())])
@@ -310,9 +326,9 @@ impl Bin1Proj2Level {
             .expect("Bin1Proj2Level::sample_and_apply_resampled_i16: max_sq overflowed u128");
         for nonce in 0..=BIN1_MAX_NONCE {
             let proj = Self::from_seed_and_nonce(seed1, seed2, nonce, active_len, padded_len);
-            let y = proj.apply_i16(w);
+            let (y, z_blocks) = proj.apply_i16_with_z(w);
             if checked_l2_norm_sq_i64(&y).is_some_and(|s| s <= max_sq) {
-                return (proj, y);
+                return (proj, y, z_blocks);
             }
         }
         panic!("Bin1Proj2Level i16 resampling failed within BIN1_MAX_NONCE");
@@ -320,6 +336,12 @@ impl Bin1Proj2Level {
 
     /// Compute `y = J_2 (I_m \otimes J_1) w` directly on compact `i16` witness slices.
     pub fn apply_i16(&self, w: &[i16]) -> Vec<i64> {
+        self.apply_i16_with_z(w).0
+    }
+
+    /// Compute `y = J_2 (I_m \otimes J_1) w` directly on compact `i16` witness slices,
+    /// returning `(y, z_blocks)` where `z_blocks[j] = J_1 w_j`.
+    pub fn apply_i16_with_z(&self, w: &[i16]) -> (Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         const B: usize = 8;
         let (k0, k1) = self.p1.keys();
         let step = k1 | 1;
@@ -427,13 +449,16 @@ impl Bin1Proj2Level {
             }
         });
 
+        let mut z_blocks = Vec::with_capacity(self.m_blks);
         let mut z = Vec::with_capacity(self.m_blks * BIN1_OUT);
         for grp in group_results {
             for zb in grp {
                 z.extend_from_slice(&zb);
+                z_blocks.push(zb);
             }
         }
-        self.p2.apply_i64(&z)
+        let y = self.p2.apply_i64(&z);
+        (y, z_blocks)
     }
 
     /// Compute `y = J_2 (I_m \otimes J_1) w` and return `(y, z_blocks)` where `z_blocks[j] = J_1 w_j`.
@@ -670,22 +695,26 @@ impl Bin1Proj2Level {
         self.p1.eval_transpose_at_q64(&alpha_folded, r_in)
     }
 
-    /// Evaluate the 4-quadrant weighted combination
-    /// `sum_{q=0..3} weights[q] * (Pi^(2)^T eta)~(r_lsb || bits(q))`
-    /// in a SINGLE pass over `p2` and `p1` (4× faster than 4 separate calls!).
-    pub fn eval_transpose_weighted_4quads_q64(
+    /// Evaluate the `K`-block weighted combination
+    /// `sum_{q=0..K-1} weights[q] * (Pi^(2)^T eta)~(r_lsb || bits(q))`
+    /// in a SINGLE pass over `p2` and `p1` (`K`× faster than `K` separate calls!).
+    pub fn eval_transpose_weighted_k_blocks_q64(
         &self,
         eta: &[Q64Ext],
         r_lsb: &[Q64Ext],
-        weights: &[Q64Ext; 4],
+        weights: &[Q64Ext],
     ) -> Q64Ext {
+        let k = weights.len();
+        if k == 0 {
+            return Q64Ext::ZERO;
+        }
         if self.log_n_in <= r_lsb.len() {
             let q_blks = 1usize << (r_lsb.len() - self.log_n_in);
-            if self.m_blks == 4 * q_blks {
+            if self.m_blks == k * q_blks {
                 let r_in = &r_lsb[..self.log_n_in];
                 let eq_sub = build_eq_table_q64_lsb(&r_lsb[self.log_n_in..]);
                 let mut eq_weighted = vec![Q64Ext::ZERO; self.m_blks];
-                for q in 0..4 {
+                for q in 0..k {
                     let wq = weights[q];
                     let base = q * q_blks;
                     for j_sub in 0..q_blks {
@@ -696,24 +725,34 @@ impl Bin1Proj2Level {
                 return self.p1.eval_transpose_at_q64(&alpha_folded, r_in);
             }
         }
-        // Fallback for tiny sizes where `m_blks < 4` (e.g. `N = 1, 2`).
+        // Fallback for tiny sizes where `m_blks < k` (e.g. `N = 1, 2`).
+        let pad_bits = k.next_power_of_two().trailing_zeros() as usize;
         let mut tot = Q64Ext::ZERO;
-        for q in 0..4 {
-            let mut r_full = Vec::with_capacity(r_lsb.len() + 2);
+        for (q, &wq) in weights.iter().enumerate() {
+            let mut r_full = Vec::with_capacity(r_lsb.len() + pad_bits);
             r_full.extend_from_slice(r_lsb);
-            r_full.push(if (q & 1) != 0 {
-                Q64Ext::ONE
-            } else {
-                Q64Ext::ZERO
-            });
-            r_full.push(if (q & 2) != 0 {
-                Q64Ext::ONE
-            } else {
-                Q64Ext::ZERO
-            });
-            tot = tot.add(weights[q].mul(self.eval_transpose_at_q64(eta, &r_full)));
+            for b in 0..pad_bits {
+                r_full.push(if ((q >> b) & 1) != 0 {
+                    Q64Ext::ONE
+                } else {
+                    Q64Ext::ZERO
+                });
+            }
+            tot = tot.add(wq.mul(self.eval_transpose_at_q64(eta, &r_full)));
         }
         tot
+    }
+
+    /// Evaluate the 4-quadrant weighted combination
+    /// `sum_{q=0..3} weights[q] * (Pi^(2)^T eta)~(r_lsb || bits(q))`
+    /// in a SINGLE pass over `p2` and `p1` (4× faster than 4 separate calls!).
+    pub fn eval_transpose_weighted_4quads_q64(
+        &self,
+        eta: &[Q64Ext],
+        r_lsb: &[Q64Ext],
+        weights: &[Q64Ext; 4],
+    ) -> Q64Ext {
+        self.eval_transpose_weighted_k_blocks_q64(eta, r_lsb, weights)
     }
 }
 
@@ -757,5 +796,47 @@ mod tests {
             );
         }
         assert_eq!(got, exp, "Bin1Proj2Level fast transpose mismatch");
+
+        // Also test 5-block weighted transpose & apply_i16_with_z bit-exactness!
+        let m_blk_sc = 1usize << 14;
+        let active5 = 5 * m_blk_sc;
+        let padded5 = 8 * m_blk_sc;
+        let proj5 = Bin1Proj2Level::from_seed_and_nonce(seed1, seed2, 0, active5, padded5);
+        let w16: Vec<i16> = (0..active5)
+            .map(|_| ((prng.next_u64() % 2001) as i16) - 1000)
+            .collect();
+        let w64: Vec<i64> = w16.iter().map(|&v| v as i64).collect();
+        let (y16, z16) = proj5.apply_i16_with_z(&w16);
+        let (y64, z64) = proj5.apply_i64_with_z(&w64);
+        assert_eq!(y16, y64, "apply_i16_with_z y mismatch");
+        assert_eq!(z16, z64, "apply_i16_with_z z_blocks mismatch");
+
+        let r_lsb: Vec<Q64Ext> = (0..14)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let weights5: [Q64Ext; 5] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let fast5 = proj5.eval_transpose_weighted_k_blocks_q64(&eta, &r_lsb, &weights5);
+        let mut slow5 = Q64Ext::ZERO;
+        for q in 0..5 {
+            let mut rf = r_lsb.clone();
+            for b in 0..3 {
+                rf.push(if ((q >> b) & 1) != 0 {
+                    Q64Ext::ONE
+                } else {
+                    Q64Ext::ZERO
+                });
+            }
+            slow5 = slow5.add(weights5[q].mul(proj5.eval_transpose_at_q64(&eta, &rf)));
+        }
+        assert_eq!(
+            fast5, slow5,
+            "eval_transpose_weighted_k_blocks_q64(5) mismatch"
+        );
     }
 }
