@@ -11,6 +11,7 @@ use talon_math::projections::bin1::{Bin1Proj2Level, Bin1Proj256};
 use talon_math::projections::kane_nelson::KnProjection;
 use talon_math::transcript::{Shake256, Transcript};
 
+use crate::flat_ajtai::FlatWitness;
 use crate::gadget::{
     B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, decompose_i64_b8, eval_eq_bits_q64,
     eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
@@ -137,38 +138,43 @@ pub(crate) fn commit_2tier_stage_one_hot(
         .min(lay.m_i);
 
     let key = st.a_tree.flat_stream_key();
-    // 64 polys x kappa <= 6 x 256 u64 = 768 KiB (stays inside Zen 5's 1 MiB per-core L2 cache)
-    // and reuse one pre-allocated tile buffer across all tiles to avoid repeated page faults.
-    const ONE_HOT_TILE: usize = 64;
-    let tile_polys = ONE_HOT_TILE.min(lay.r_i);
-    let tile_len = tile_polys * R128_D;
-    let n_tiles = lay.r_i / tile_polys;
-    let mut a_tile_ext = vec![[0u64; 2 * R128_D]; kappa * tile_polys];
-    let mut col_nodes = vec![Q64SisNode::zero(kappa); active_m];
-    let gen_chunk = ((kappa * tile_polys) / (num_threads().max(1) * 2)).max(1);
-    for ti in 0..n_tiles {
-        let rho_base = ti * tile_polys;
-        par_for_chunks_mut(&mut a_tile_ext, gen_chunk, |ci, dst| {
-            let base_idx = ci * gen_chunk;
-            for (off, slot) in dst.iter_mut().enumerate() {
-                let idx = base_idx + off;
-                let k = idx / tile_polys;
-                let dj = idx % tile_polys;
-                *slot = key.gen_poly_ext(k, rho_base + dj);
-            }
-        });
-        let tile_ref = &a_tile_ext;
-        let chunk_cols = (active_m / (num_threads().max(1) * 2)).clamp(1, 8);
-        par_for_chunks_mut(&mut col_nodes, chunk_cols, |ci, dst_nodes| {
-            let mut ops: Vec<(u16, u8)> = Vec::with_capacity((tile_len >> log_k).max(1));
-            for (dj_col, dst_node) in dst_nodes.iter_mut().enumerate() {
-                let j = ci * chunk_cols + dj_col;
+    // Partition `r_i` across threads in ONE parallel region (replacing `2 * n_tiles` barriers with 1!).
+    // Each thread processes `128`-poly tiles with `k` outer so its private `a_row_ext` table is a
+    // constant `128 * 256 * 8 B = 256 KiB` regardless of `kappa` (zero L2 thrashing at `p192`!).
+    const ONE_HOT_TILE: usize = 128;
+    let nt = num_threads().max(1);
+    let n_chunks = nt.min(lay.r_i / ONE_HOT_TILE).max(1);
+    let chunk_polys = lay.r_i.div_ceil(n_chunks);
+
+    let run_chunk = |ci: usize| -> Vec<Q64SisNode> {
+        let r_lo = ci * chunk_polys;
+        if r_lo >= lay.r_i {
+            return vec![Q64SisNode::zero(kappa); active_m];
+        }
+        let r_hi = (r_lo + chunk_polys).min(lay.r_i);
+        let max_tile = ONE_HOT_TILE.min(r_hi - r_lo);
+        let mut local_nodes = vec![Q64SisNode::zero(kappa); active_m];
+        let mut a_row_ext = vec![[0u64; 2 * R128_D]; max_tile];
+        let mut ops_per_col: Vec<Vec<(u16, u8)>> = (0..active_m)
+            .map(|_| Vec::with_capacity(((max_tile * R128_D) >> log_k).max(1)))
+            .collect();
+        let avx = Avx512Q64Token::try_new();
+        let mut tmp = [0u64; R128_D];
+
+        let mut rho_base = r_lo;
+        while rho_base < r_hi {
+            let cur_tile = max_tile.min(r_hi - rho_base);
+            let tile_len = cur_tile * R128_D;
+
+            // Scan `witness.hot_indices` ONCE per tile across all `k in 0..kappa`.
+            let mut any_ops = false;
+            for (j, ops) in ops_per_col.iter_mut().enumerate() {
+                ops.clear();
                 let leaf_start = j * col_scalars + rho_base * R128_D;
                 let leaf_end = leaf_start + tile_len;
                 if (leaf_start >> log_poly) >= witness.num_cols {
                     continue;
                 }
-                ops.clear();
                 let cyc_start = leaf_start >> log_k;
                 let cyc_end = (leaf_end - 1) >> log_k;
                 for cyc_abs in cyc_start..=cyc_end {
@@ -188,71 +194,119 @@ pub(crate) fn commit_2tier_stage_one_hot(
                         }
                     }
                 }
-                if ops.is_empty() {
-                    continue;
+                if !ops.is_empty() {
+                    any_ops = true;
                 }
-                if let Some(avx) = Avx512Q64Token::try_new() {
-                    let mut tmp = [0u64; R128_D];
-                    for k in 0..kappa {
-                        let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
-                        avx.q64_sparse_leaf_acc(row_table, &ops, &mut tmp);
-                        let dst = &mut dst_node.polys[k];
-                        for i in 0..R128_D {
-                            dst[i] = q_add(dst[i], tmp[i]);
-                        }
-                    }
-                    continue;
-                }
+            }
+
+            if any_ops {
+                let row_table = &mut a_row_ext[..cur_tile];
                 for k in 0..kappa {
-                    let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
-                    let mut acc = [0u128; R128_D];
-                    for &(poly_idx, off) in &ops {
-                        let src =
-                            &row_table[poly_idx as usize][off as usize..off as usize + R128_D];
-                        for i in 0..R128_D {
-                            acc[i] += src[i] as u128;
-                        }
+                    for (dj, slot) in row_table.iter_mut().enumerate() {
+                        *slot = key.gen_poly_ext(k, rho_base + dj);
                     }
-                    let dst = &mut dst_node.polys[k];
-                    for i in 0..R128_D {
-                        dst[i] = q_add(dst[i], q_reduce128(acc[i]));
+                    if let Some(avx_tok) = avx {
+                        for (j, ops) in ops_per_col.iter().enumerate() {
+                            if ops.is_empty() {
+                                continue;
+                            }
+                            avx_tok.q64_sparse_leaf_acc(row_table, ops, &mut tmp);
+                            let dst = &mut local_nodes[j].polys[k];
+                            for i in 0..R128_D {
+                                dst[i] = q_add(dst[i], tmp[i]);
+                            }
+                        }
+                    } else {
+                        for (j, ops) in ops_per_col.iter().enumerate() {
+                            if ops.is_empty() {
+                                continue;
+                            }
+                            let mut acc = [0u128; R128_D];
+                            for &(poly_idx, off) in ops {
+                                let src = &row_table[poly_idx as usize]
+                                    [off as usize..off as usize + R128_D];
+                                for i in 0..R128_D {
+                                    acc[i] += src[i] as u128;
+                                }
+                            }
+                            let dst = &mut local_nodes[j].polys[k];
+                            for i in 0..R128_D {
+                                dst[i] = q_add(dst[i], q_reduce128(acc[i]));
+                            }
+                        }
                     }
                 }
             }
-        });
-    }
+            rho_base += cur_tile;
+        }
+        local_nodes
+    };
 
-    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(active_m, |j| {
-        let node = &col_nodes[j];
-        let mut da = vec![0i64; col_ta_scalars];
+    let partials: Vec<Vec<Q64SisNode>> = if n_chunks > 1 {
+        par_map_range(n_chunks, run_chunk)
+    } else {
+        vec![run_chunk(0)]
+    };
+
+    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
+    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
+    let partials_ref = &partials;
+    let fill_col_a = |j: usize, da: &mut [i64]| {
         for k in 0..lay.kappa_a {
+            let mut poly = partials_ref[0][j].polys[k];
+            for p in &partials_ref[1..] {
+                for i in 0..R128_D {
+                    poly[i] = q_add(poly[i], p[j].polys[k][i]);
+                }
+            }
             for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                let ds = gadget_decompose_q64_b8(poly[coeff]);
                 for l in 0..KR_ELL_G {
                     da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
                 }
             }
         }
-        let mut db = vec![0i64; col_tb_scalars];
+    };
+    let fill_col_b = |j: usize, db: &mut [i64]| {
         for kb in 0..lay.kappa_b {
             let k = lay.kappa_a + kb;
+            let mut poly = partials_ref[0][j].polys[k];
+            for p in &partials_ref[1..] {
+                for i in 0..R128_D {
+                    poly[i] = q_add(poly[i], p[j].polys[k][i]);
+                }
+            }
             for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                let ds = gadget_decompose_q64_b8(poly[coeff]);
                 for l in 0..KR_ELL_G {
                     db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
                 }
             }
         }
-        (da, db)
-    });
-
-    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
-    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
-    for (j, (da, db)) in col_pairs.into_iter().enumerate() {
-        t_hat_a[j * col_ta_scalars..(j + 1) * col_ta_scalars].copy_from_slice(&da);
-        if col_tb_scalars > 0 {
-            t_hat_b[j * col_tb_scalars..(j + 1) * col_tb_scalars].copy_from_slice(&db);
-        }
+    };
+    if col_tb_scalars > 0 {
+        par_join(
+            || {
+                par_for_chunks_mut(
+                    &mut t_hat_a[..active_m * col_ta_scalars],
+                    col_ta_scalars,
+                    fill_col_a,
+                )
+            },
+            || {
+                par_for_chunks_mut(
+                    &mut t_hat_b[..active_m * col_tb_scalars],
+                    col_tb_scalars,
+                    fill_col_b,
+                )
+            },
+        );
+    } else {
+        par_for_chunks_mut(
+            &mut t_hat_a[..active_m * col_ta_scalars],
+            col_ta_scalars,
+            fill_col_a,
+        );
     }
     debug_assert_eq!(t_hat_a.len(), lay.t_block.size * R128_D);
 
@@ -437,18 +491,28 @@ pub(crate) fn commit_2tier_stage(
     st: &KestrelStageParams,
     w: &[i64],
 ) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+    commit_2tier_stage_view(st, FlatWitness::I64(w))
+}
+
+/// Zero-copy 2-tier stage commit from a [`FlatWitness`] view (`I64`, `I8`, or streaming `I32B16`).
+pub(crate) fn commit_2tier_stage_view(
+    st: &KestrelStageParams,
+    w: FlatWitness<'_>,
+) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
     let lay = &st.layout;
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
-    debug_assert_eq!(w.len(), lay.in_polys * R128_D);
+    debug_assert_eq!(w.logical_len(), lay.in_polys * R128_D);
 
-    let col_nodes = st.a_tree.commit_many_cols_i64(w, lay.m_i);
-    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(lay.m_i, |j| {
-        let node = &col_nodes[j];
+    let col_nodes = st.a_tree.commit_many_cols_view(w, lay.m_i);
+    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
+    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
+    let nodes_ref = &col_nodes;
+    let fill_a = |j: usize, da: &mut [i64]| {
+        let node = &nodes_ref[j];
         if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
-            return (vec![0i64; col_ta_scalars], vec![0i64; col_tb_scalars]);
+            return;
         }
-        let mut da = vec![0i64; col_ta_scalars];
         for k in 0..lay.kappa_a {
             for coeff in 0..R128_D {
                 let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
@@ -457,7 +521,12 @@ pub(crate) fn commit_2tier_stage(
                 }
             }
         }
-        let mut db = vec![0i64; col_tb_scalars];
+    };
+    let fill_b = |j: usize, db: &mut [i64]| {
+        let node = &nodes_ref[j];
+        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
+            return;
+        }
         for kb in 0..lay.kappa_b {
             let k = lay.kappa_a + kb;
             for coeff in 0..R128_D {
@@ -467,13 +536,14 @@ pub(crate) fn commit_2tier_stage(
                 }
             }
         }
-        (da, db)
-    });
-    let mut t_hat_a = Vec::with_capacity(lay.t_block.size * R128_D);
-    let mut t_hat_b = Vec::with_capacity(lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0));
-    for (mut da, mut db) in col_pairs {
-        t_hat_a.append(&mut da);
-        t_hat_b.append(&mut db);
+    };
+    if col_tb_scalars > 0 {
+        par_join(
+            || par_for_chunks_mut(&mut t_hat_a, col_ta_scalars, fill_a),
+            || par_for_chunks_mut(&mut t_hat_b, col_tb_scalars, fill_b),
+        );
+    } else {
+        par_for_chunks_mut(&mut t_hat_a, col_ta_scalars, fill_a);
     }
     debug_assert_eq!(t_hat_a.len(), lay.t_block.size * R128_D);
 
@@ -546,36 +616,163 @@ pub(crate) fn compute_stage_zs(
     m_i: usize,
     r_poly: &[Q64Ext],
 ) -> Vec<[Q64Ext; R128_D]> {
+    compute_stage_zs_view(FlatWitness::I64(w), r_i, m_i, r_poly)
+}
+
+/// Zero-copy per-column evaluation `Z_{i,j}(Y)` from a [`FlatWitness`] view (`I64`/`I8`/`I32B16`),
+/// streaming `I32B16` limb pairs `(j, j + m_i/2)` from a single DRAM pass and hitting AVX-512IFMA!
+pub(crate) fn compute_stage_zs_view(
+    w: FlatWitness<'_>,
+    r_i: usize,
+    m_i: usize,
+    r_poly: &[Q64Ext],
+) -> Vec<[Q64Ext; R128_D]> {
     let eq_poly = build_eq_table_q64_lsb(r_poly);
     debug_assert_eq!(eq_poly.len(), r_i);
     let col_scalars = r_i * R128_D;
-    par_map_range(m_i, |j| {
-        let col = &w[j * col_scalars..(j + 1) * col_scalars];
-        if let Some(ifma) = Avx512IfmaToken::try_new()
-            && r_i >= 4
-        {
-            let mut out = [Q64Ext::ZERO; R128_D];
-            if ifma.ifma_stage_zs_col_32b(col, &eq_poly, r_i, &mut out) {
-                return out;
-            }
-        }
-        let mut acc = [Q64ExtAcc::ZERO; R128_D];
-        for rho in 0..r_i {
-            let sl = &col[rho * R128_D..(rho + 1) * R128_D];
-            let e = eq_poly[rho];
-            for k in 0..R128_D {
-                let v = sl[k];
-                if v != 0 {
-                    acc[k].add_scaled_i64(e, v);
+
+    match w {
+        FlatWitness::I64(ws) => par_map_range(m_i, |j| {
+            let col = &ws[j * col_scalars..(j + 1) * col_scalars];
+            if let Some(ifma) = Avx512IfmaToken::try_new()
+                && r_i >= 4
+            {
+                let mut out = [Q64Ext::ZERO; R128_D];
+                if ifma.ifma_stage_zs_col_32b(col, &eq_poly, r_i, &mut out) {
+                    return out;
                 }
             }
+            let mut acc = [Q64ExtAcc::ZERO; R128_D];
+            for rho in 0..r_i {
+                let sl = &col[rho * R128_D..(rho + 1) * R128_D];
+                let e = eq_poly[rho];
+                for k in 0..R128_D {
+                    let v = sl[k];
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            std::array::from_fn(|k| acc[k].finalize())
+        }),
+        FlatWitness::I8(ws) => par_map_range(m_i, |j| {
+            let col = &ws[j * col_scalars..(j + 1) * col_scalars];
+            if let Some(ifma) = Avx512IfmaToken::try_new()
+                && r_i >= 4
+            {
+                const BLK: usize = 2048;
+                let mut buf = vec![0i64; BLK.min(r_i) * R128_D];
+                let mut out = [Q64Ext::ZERO; R128_D];
+                let mut part = [Q64Ext::ZERO; R128_D];
+                let mut r0 = 0usize;
+                while r0 < r_i {
+                    let cnt = BLK.min(r_i - r0);
+                    let src = &col[r0 * R128_D..(r0 + cnt) * R128_D];
+                    let dst = &mut buf[..cnt * R128_D];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s as i64;
+                    }
+                    let ok =
+                        ifma.ifma_stage_zs_col_32b(dst, &eq_poly[r0..r0 + cnt], cnt, &mut part);
+                    debug_assert!(ok);
+                    for k in 0..R128_D {
+                        out[k] = out[k].add(part[k]);
+                    }
+                    r0 += cnt;
+                }
+                return out;
+            }
+            let mut acc = [Q64ExtAcc::ZERO; R128_D];
+            for rho in 0..r_i {
+                let sl = &col[rho * R128_D..(rho + 1) * R128_D];
+                let e = eq_poly[rho];
+                for k in 0..R128_D {
+                    let v = sl[k] as i64;
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            std::array::from_fn(|k| acc[k].finalize())
+        }),
+        FlatWitness::I32B16(ws) => {
+            debug_assert!(m_i.is_multiple_of(2));
+            let half_m = m_i >> 1;
+            let pairs: Vec<([Q64Ext; R128_D], [Q64Ext; R128_D])> = par_map_range(half_m, |j| {
+                let col = &ws[j * col_scalars..(j + 1) * col_scalars];
+                if let Some(ifma) = Avx512IfmaToken::try_new()
+                    && r_i >= 4
+                {
+                    const BLK: usize = 2048;
+                    let len = BLK.min(r_i) * R128_D;
+                    let mut b0 = vec![0i64; len];
+                    let mut b1 = vec![0i64; len];
+                    let mut out0 = [Q64Ext::ZERO; R128_D];
+                    let mut out1 = [Q64Ext::ZERO; R128_D];
+                    let mut p0 = [Q64Ext::ZERO; R128_D];
+                    let mut p1 = [Q64Ext::ZERO; R128_D];
+                    let mut r0 = 0usize;
+                    while r0 < r_i {
+                        let cnt = BLK.min(r_i - r0);
+                        let sc = cnt * R128_D;
+                        let src = &col[r0 * R128_D..r0 * R128_D + sc];
+                        for i in 0..sc {
+                            let rem = src[i] as i64;
+                            let d0 = (rem as u16) as i16 as i64;
+                            b0[i] = d0;
+                            b1[i] = (rem - d0) >> 16;
+                        }
+                        let ok0 = ifma.ifma_stage_zs_col_32b(
+                            &b0[..sc],
+                            &eq_poly[r0..r0 + cnt],
+                            cnt,
+                            &mut p0,
+                        );
+                        let ok1 = ifma.ifma_stage_zs_col_32b(
+                            &b1[..sc],
+                            &eq_poly[r0..r0 + cnt],
+                            cnt,
+                            &mut p1,
+                        );
+                        debug_assert!(ok0 && ok1);
+                        for k in 0..R128_D {
+                            out0[k] = out0[k].add(p0[k]);
+                            out1[k] = out1[k].add(p1[k]);
+                        }
+                        r0 += cnt;
+                    }
+                    return (out0, out1);
+                }
+                let mut acc0 = [Q64ExtAcc::ZERO; R128_D];
+                let mut acc1 = [Q64ExtAcc::ZERO; R128_D];
+                for rho in 0..r_i {
+                    let sl = &col[rho * R128_D..(rho + 1) * R128_D];
+                    let e = eq_poly[rho];
+                    for k in 0..R128_D {
+                        let rem = sl[k] as i64;
+                        let d0 = (rem as u16) as i16 as i64;
+                        let d1 = (rem - d0) >> 16;
+                        if d0 != 0 {
+                            acc0[k].add_scaled_i64(e, d0);
+                        }
+                        if d1 != 0 {
+                            acc1[k].add_scaled_i64(e, d1);
+                        }
+                    }
+                }
+                (
+                    std::array::from_fn(|k| acc0[k].finalize()),
+                    std::array::from_fn(|k| acc1[k].finalize()),
+                )
+            });
+            let mut out = vec![[Q64Ext::ZERO; R128_D]; m_i];
+            for (j, (z0, z1)) in pairs.into_iter().enumerate() {
+                out[j] = z0;
+                out[half_m + j] = z1;
+            }
+            out
         }
-        let mut out = [Q64Ext::ZERO; R128_D];
-        for k in 0..R128_D {
-            out[k] = acc[k].finalize();
-        }
-        out
-    })
+    }
 }
 
 /// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` in L2-hot `rho` bands with `j`-outer streaming
@@ -591,6 +788,20 @@ pub(crate) fn fold_and_decompose_w(
     ell_w_pad: usize,
     ntt: &DualNegacyclicNtt128,
 ) -> Vec<i64> {
+    fold_and_decompose_w_view(FlatWitness::I64(w), r_i, m_i, cs, ell_w, ell_w_pad, ntt)
+}
+
+/// Zero-copy Stage-0 folding from a [`FlatWitness`] view (`I64`/`I8`/`I32B16`), pairing `I32B16`
+/// limb columns `(j, j + m_i/2)` so each `i32` block is read once from DRAM!
+pub(crate) fn fold_and_decompose_w_view(
+    w: FlatWitness<'_>,
+    r_i: usize,
+    m_i: usize,
+    cs: &[Challenge128],
+    ell_w: usize,
+    ell_w_pad: usize,
+    ntt: &DualNegacyclicNtt128,
+) -> Vec<i64> {
     let col_scalars = r_i * R128_D;
     let nt = num_threads().max(1);
     let band_rows = (r_i / nt)
@@ -599,14 +810,28 @@ pub(crate) fn fold_and_decompose_w(
         .next_power_of_two()
         .min(r_i);
     let n_bands = r_i.div_ceil(band_rows);
+    let col_order: Vec<usize> = match w {
+        FlatWitness::I32B16(_) => {
+            let half_m = m_i >> 1;
+            let mut v = Vec::with_capacity(m_i);
+            for j in 0..half_m {
+                v.push(j);
+                v.push(half_m + j);
+            }
+            v
+        }
+        _ => (0..m_i).collect(),
+    };
+    let col_order_ref = &col_order;
 
     let fold_band_scalar = |rho_start: usize, b_len: usize| -> Vec<[i64; R128_D]> {
         let mut accs = vec![[0i64; R128_D]; b_len];
-        for j in 0..m_i {
-            let col_base = j * col_scalars + rho_start * R128_D;
+        let mut w_scratch = [0i64; R128_D];
+        for &j in col_order_ref {
             let cj = &cs[j];
             for lr in 0..b_len {
-                let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                let rho_off = (rho_start + lr) * R128_D;
+                let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
                 cj.mac_i64(&mut accs[lr], src);
             }
         }
@@ -641,6 +866,7 @@ pub(crate) fn fold_and_decompose_w(
             let mut acc_hi = vec![[0u64; R128_D]; b_len];
             let mut acc_mod = vec![[0u64; R128_D]; b_len];
             let mut x = [0u64; R128_D];
+            let mut w_scratch = [0i64; R128_D];
             let mut ov = false;
 
             // Process `j` in chunks of at most 512 so deferred IFMA `acc_lo < 512 * 2^52 < 2^64` never overflows
@@ -651,11 +877,11 @@ pub(crate) fn fold_and_decompose_w(
                     acc_lo[lr] = [0u64; R128_D];
                     acc_hi[lr] = [0u64; R128_D];
                 }
-                for j in j_start..j_end {
-                    let col_base = j * col_scalars + rho_start * R128_D;
+                for &j in &col_order_ref[j_start..j_end] {
                     let ch = &c_hat[j];
                     for lr in 0..b_len {
-                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        let rho_off = (rho_start + lr) * R128_D;
+                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
                         let or_mag = ifma_tok.ifma_i64_small_to_p_128(src, &mut x, p0);
                         if or_mag == 0 {
                             continue;
@@ -721,12 +947,13 @@ pub(crate) fn fold_and_decompose_w(
                 let b_len = (r_i - rho_start).min(band_rows);
                 let mut accs = vec![[0u64; R128_D]; b_len];
                 let mut x = [0u64; R128_D];
+                let mut w_scratch = [0i64; R128_D];
                 let mut ov = false;
-                for j in 0..m_i {
-                    let col_base = j * col_scalars + rho_start * R128_D;
+                for &j in col_order_ref {
                     let ch = &c_hat[j];
                     for lr in 0..b_len {
-                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        let rho_off = (rho_start + lr) * R128_D;
+                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
                         let mut or_mag = 0u64;
                         for &v in src {
                             or_mag |= v.unsigned_abs();
@@ -801,12 +1028,13 @@ pub(crate) fn fold_and_decompose_w(
                 let b_len = (r_i - rho_start).min(band_rows);
                 let mut accs = vec![[0u64; R128_D]; b_len];
                 let mut x = [0u64; R128_D];
+                let mut w_scratch = [0i64; R128_D];
                 let mut ov = false;
-                for j in 0..m_i {
-                    let col_base = j * col_scalars + rho_start * R128_D;
+                for &j in col_order_ref {
                     let ch = &c_hat[j];
                     for lr in 0..b_len {
-                        let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
+                        let rho_off = (rho_start + lr) * R128_D;
+                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
                         let mut or_mag = 0u64;
                         for &v in src {
                             or_mag |= v.unsigned_abs();
@@ -1181,7 +1409,11 @@ pub(crate) fn eval_bridge_linear_at_core(
         let mut r_a = Vec::with_capacity(R128_LOG_D + log_r);
         r_a.extend_from_slice(r_next_coeff);
         r_a.extend_from_slice(r_rho);
-        let a_eval = st.a_tree.eval_transpose_at_q64(alpha_a, &r_a);
+
+        let (a_eval, pw_eval_opt) = par_join(
+            || st.a_tree.eval_transpose_at_q64(alpha_a, &r_a),
+            || bin1_w.map(|(bw, eta_w)| bw.eval_transpose_at_q64(eta_w, &r_a)),
+        );
 
         let eq_rho = eval_eq_q64_lsb(r_cur_poly, r_rho);
         let mut az_dot = Q64ExtAcc::ZERO;
@@ -1191,8 +1423,7 @@ pub(crate) fn eval_bridge_linear_at_core(
         let z_eval = eq_rho.mul(az_dot.finalize());
 
         let mut inner = g1.mul(a_eval).add(g2.mul(z_eval));
-        if let Some((bw, eta_w)) = bin1_w {
-            let pw_eval = bw.eval_transpose_at_q64(eta_w, &r_a);
+        if let Some(pw_eval) = pw_eval_opt {
             inner = inner.add(g5.mul(pw_eval));
         }
         blk_eq.mul(limb_w).mul(inner)
@@ -1229,75 +1460,76 @@ pub(crate) fn eval_bridge_linear_at_core(
         blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
     };
 
-    let eval_tb_and_z = || -> Q64Ext {
-        let mut sub_tot = Q64Ext::ZERO;
-        if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
-            let b = tb.log_size;
-            let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
-            let r_l = &r_next_poly[..KR_LOG_ELL_G];
-            let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
-            let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
-            let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
-            debug_assert_eq!(r_j.len(), log_m);
+    let eval_tb_block = || -> Q64Ext {
+        let Some((tb, bb)) = lay.tb_block.zip(st.b_tree_b.as_ref()) else {
+            return Q64Ext::ZERO;
+        };
+        let b = tb.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], tb.offset >> b);
+        let r_l = &r_next_poly[..KR_LOG_ELL_G];
+        let log_kb = lay.kappa_b_pad.trailing_zeros() as usize;
+        let r_k = &r_next_poly[KR_LOG_ELL_G..KR_LOG_ELL_G + log_kb];
+        let r_j = &r_next_poly[KR_LOG_ELL_G + log_kb..b];
+        debug_assert_eq!(r_j.len(), log_m);
 
-            let mut r_b = Vec::with_capacity(R128_LOG_D + b);
-            r_b.extend_from_slice(r_next_coeff);
-            r_b.extend_from_slice(&r_next_poly[..b]);
-            let b_eval = match alpha_b_right {
-                Some(abr) => bb.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
-                None => bb.eval_transpose_at_q64(alpha_b, &r_b),
-            };
+        let mut r_b = Vec::with_capacity(R128_LOG_D + b);
+        r_b.extend_from_slice(r_next_coeff);
+        r_b.extend_from_slice(&r_next_poly[..b]);
+        let b_eval = match alpha_b_right {
+            Some(abr) => bb.eval_transpose_split_at_q64(alpha_b, abr, &r_b),
+            None => bb.eval_transpose_at_q64(alpha_b, &r_b),
+        };
 
-            let eq_k = build_eq_table_q64_lsb(r_k);
-            let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
-            for kb in 0..lay.kappa_b {
-                let k = lay.kappa_a + kb;
-                let ek = eq_k[kb];
-                for i in 0..R128_D {
-                    alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
-                }
+        let eq_k = build_eq_table_q64_lsb(r_k);
+        let mut alpha_a_comb = [Q64Ext::ZERO; R128_D];
+        for kb in 0..lay.kappa_b {
+            let k = lay.kappa_a + kb;
+            let ek = eq_k[kb];
+            for i in 0..R128_D {
+                alpha_a_comb[i] = alpha_a_comb[i].add(alpha_a[k * R128_D + i].mul(ek));
             }
-            let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
-            let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-
-            sub_tot = sub_tot.add(blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval))));
         }
+        let c_a_eval = eval_combined_c_adj(r_j, &alpha_a_comb);
+        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
 
-        {
-            let b = lay.z_block.log_size;
-            let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
-            let r_l = &r_next_poly[..KR_LOG_ELL_G];
-            let r_s = r_next_poly[KR_LOG_ELL_G];
-            let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
-            debug_assert_eq!(r_j.len(), log_m);
-
-            let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
-            r_bz.extend_from_slice(r_next_coeff);
-            r_bz.extend_from_slice(&r_next_poly[..b]);
-            let bz_eval = st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz);
-
-            let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
-            let u_ext = Q64Ext { c0: 0, c1: 1 };
-            let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
-
-            let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
-            let t4_eval =
-                eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
-
-            let z_contrib = blk_eq.mul(
-                g4.mul(bz_eval).add(
-                    gad_l
-                        .mul(s_weight)
-                        .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
-                ),
-            );
-            sub_tot = sub_tot.add(z_contrib);
-        }
-        sub_tot
+        blk_eq.mul(b_eval.sub(g1.mul(gad_l).mul(c_a_eval)))
     };
 
-    let (w_c, (t_c, tbz_c)) = par_join(eval_w_block, || par_join(eval_t_block, eval_tb_and_z));
-    w_c.add(t_c).add(tbz_c)
+    let eval_z_block = || -> Q64Ext {
+        let b = lay.z_block.log_size;
+        let blk_eq = eval_eq_bits_q64(&r_next_poly[b..], lay.z_block.offset >> b);
+        let r_l = &r_next_poly[..KR_LOG_ELL_G];
+        let r_s = r_next_poly[KR_LOG_ELL_G];
+        let r_j = &r_next_poly[KR_LOG_ELL_G + 1..b];
+        debug_assert_eq!(r_j.len(), log_m);
+
+        let mut r_bz = Vec::with_capacity(R128_LOG_D + b);
+        r_bz.extend_from_slice(r_next_coeff);
+        r_bz.extend_from_slice(&r_next_poly[..b]);
+        let bz_eval = st.b_z_tree.eval_transpose_at_q64(alpha_bz, &r_bz);
+
+        let gad_l = eval_gadget_weight_q64(r_l, KR_ELL_G);
+        let u_ext = Q64Ext { c0: 0, c1: 1 };
+        let s_weight = Q64Ext::ONE.sub(r_s).add(r_s.mul(u_ext));
+
+        let c_z_eval = eval_combined_c_adj(r_j, alpha_z);
+        let t4_eval =
+            eval_eq_q64_lsb(r_cur_col, r_j).mul(eval_eq_q64_lsb(r_cur_coeff, r_next_coeff));
+
+        blk_eq.mul(
+            g4.mul(bz_eval).add(
+                gad_l
+                    .mul(s_weight)
+                    .mul(g3.mul(t4_eval).sub(g2.mul(c_z_eval))),
+            ),
+        )
+    };
+
+    let ((w_c, t_c), (tb_c, z_c)) = par_join(
+        || par_join(eval_w_block, eval_t_block),
+        || par_join(eval_tb_block, eval_z_block),
+    );
+    w_c.add(t_c).add(tb_c).add(z_c)
 }
 
 /// Verifier-side evaluation of `L_i~(r_next)` for Bridge `i` sumcheck (KN)!

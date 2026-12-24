@@ -10,8 +10,8 @@ mod open;
 mod verify;
 
 pub use commit::{
-    KestrelHalfState, combine_half_states_inner, commit_half_inner, commit_inner,
-    commit_one_hot_inner,
+    KestrelHalfState, combine_half_states_inner, commit_half_inner, commit_i8_inner,
+    commit_i32_b16_inner, commit_inner, commit_one_hot_inner,
 };
 pub use fused::{
     FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, fused_effective_params,
@@ -21,6 +21,7 @@ pub use fused::{
 };
 pub(crate) use open::open_remaining_stages_and_tail;
 pub use open::{
+    open_i8_inner, open_i8_with_seed_inner, open_i32_b16_inner, open_i32_b16_with_seed_inner,
     open_inner, open_one_hot_with_seed_inner, open_split_inner, open_split_with_seed_inner,
     open_with_seed_inner,
 };
@@ -1291,6 +1292,123 @@ mod tests {
                 &ext_seed,
             )
             .unwrap_or_else(|e| panic!("verify_fused failed ({tm:?}): {e:?}"));
+        }
+    }
+
+    #[test]
+    fn test_streaming_i32_b16_and_i8_bit_exact() {
+        use talon_math::field::q64::{eval_mle_i8_q64_lsb, eval_mle_i32_q64_lsb};
+
+        let seed = [0x88u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 909);
+
+        // 1. Streaming 2x16-bit i32 across both 2-tier (m_len = 2^18) and tail-only (m_len = 2^14)
+        for &mu_i32 in &[13usize, 17usize] {
+            let n_i32 = 1usize << mu_i32;
+            let mut w_i32: Vec<i32> = (0..n_i32).map(|_| prng.next_u64() as i32).collect();
+            w_i32[0] = i32::MIN;
+            w_i32[1] = i32::MAX;
+            w_i32[2] = -32768;
+            w_i32[3] = 32767;
+            w_i32[4] = 32768;
+            w_i32[5] = 0;
+            let w_dense = decompose_i32_poly_b16(&w_i32);
+
+            let mut tr = Transcript::new(b"stream_i32");
+            let r_base = challenge_q64_ext_vec(&mut tr, b"r", mu_i32);
+            let claim_fast = eval_mle_i32_q64_lsb(&w_i32, &r_base);
+            let eq = build_eq_table_q64_lsb(&r_base);
+            let mut claim_ref = Q64ExtAcc::ZERO;
+            for i in 0..n_i32 {
+                claim_ref.add_scaled_i64(eq[i], w_i32[i] as i64);
+            }
+            assert_eq!(
+                claim_fast,
+                claim_ref.finalize(),
+                "factored i32 MLE mismatch"
+            );
+
+            let (r_gad, c_16) = gadget_b16_point_i32();
+            let mut r_full = r_base.clone();
+            r_full.push(r_gad);
+            let claim_scaled = claim_fast.mul(c_16);
+            let rms16 = 32768.0f64 / 3.0f64.sqrt();
+            let beta_w = ((32.0 * (2 * n_i32) as f64).sqrt() * rms16 * 1.15).ceil() as u128;
+
+            for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+                let params = KestrelParams::setup_with_tail_mode_and_beta_w(
+                    &seed,
+                    2 * n_i32,
+                    KestrelProfile::Profile160,
+                    4,
+                    None,
+                    tm,
+                    Some(beta_w),
+                );
+                let st_stream = commit_i32_b16_inner(&params, &w_i32);
+                let st_dense = commit_inner(&params, &w_dense);
+                assert_eq!(st_stream.commitment, st_dense.commitment);
+                assert_eq!(st_stream.stage0_t_hat_a, st_dense.stage0_t_hat_a);
+                assert_eq!(st_stream.stage0_t_hat_b, st_dense.stage0_t_hat_b);
+
+                let pf_stream =
+                    open_i32_b16_inner(&params, &st_stream, &w_i32, &r_full, claim_scaled);
+                let pf_dense = open_inner(&params, &st_dense, &w_dense, &r_full, claim_scaled);
+                assert_eq!(
+                    pf_stream.to_bytes(),
+                    pf_dense.to_bytes(),
+                    "streaming i32_b16 proof must be byte-exact ({tm:?}, mu_i32={mu_i32})"
+                );
+                verify_inner(
+                    &params,
+                    &st_stream.commitment,
+                    &r_full,
+                    claim_scaled,
+                    &pf_stream,
+                )
+                .expect("streaming i32_b16 proof must verify");
+            }
+        }
+
+        // 2. Streaming i8 across both 2-tier (2^18) and tail-only (2^14)
+        for &mu_i8 in &[14usize, 18usize] {
+            let n_i8 = 1usize << mu_i8;
+            let mut w_i8: Vec<i8> = (0..n_i8).map(|_| (prng.next_u64() & 0xff) as i8).collect();
+            w_i8[0] = i8::MIN;
+            w_i8[1] = i8::MAX;
+            w_i8[2] = 0;
+            let w_dense: Vec<i64> = w_i8.iter().map(|&x| x as i64).collect();
+
+            let mut tr = Transcript::new(b"stream_i8");
+            let r = challenge_q64_ext_vec(&mut tr, b"r", mu_i8);
+            let claim_fast = eval_mle_i8_q64_lsb(&w_i8, &r);
+            assert_eq!(claim_fast, eval_mle_i64_q64_lsb(&w_dense, &r));
+
+            for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+                let params = KestrelParams::setup_with_tail_mode(
+                    &seed,
+                    n_i8,
+                    KestrelProfile::Profile160,
+                    2,
+                    None,
+                    tm,
+                );
+                let st_stream = commit_i8_inner(&params, &w_i8);
+                let st_dense = commit_inner(&params, &w_dense);
+                assert_eq!(st_stream.commitment, st_dense.commitment);
+                assert_eq!(st_stream.stage0_t_hat_a, st_dense.stage0_t_hat_a);
+                assert_eq!(st_stream.stage0_t_hat_b, st_dense.stage0_t_hat_b);
+
+                let pf_stream = open_i8_inner(&params, &st_stream, &w_i8, &r, claim_fast);
+                let pf_dense = open_inner(&params, &st_dense, &w_dense, &r, claim_fast);
+                assert_eq!(
+                    pf_stream.to_bytes(),
+                    pf_dense.to_bytes(),
+                    "streaming i8 proof must be byte-exact ({tm:?}, mu_i8={mu_i8})"
+                );
+                verify_inner(&params, &st_stream.commitment, &r, claim_fast, &pf_stream)
+                    .expect("streaming i8 proof must verify");
+            }
         }
     }
 }

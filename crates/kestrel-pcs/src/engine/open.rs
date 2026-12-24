@@ -13,10 +13,11 @@ use talon_math::transcript::Transcript;
 use crate::bridge::{
     SparseOneHotWitness, absorb_z_polys, build_bridge_linear_vec, build_bridge_linear_vec_bin1_2l,
     build_bridge_linear_vec_core, commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot,
-    decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
-    hash_z_polys_q64,
+    compute_stage_zs_view, decompose_zs, fold_and_decompose_w, fold_and_decompose_w_one_hot,
+    fold_and_decompose_w_view, hash_q64_nodes, hash_z_polys_q64,
 };
-use crate::gadget::reconstruct_w_folded_b8;
+use crate::flat_ajtai::FlatWitness;
+use crate::gadget::{decompose_i32_poly_b16, reconstruct_w_folded_b8};
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageProof,
     KestrelTailKnReset, KestrelTailRoundProof,
@@ -149,8 +150,100 @@ pub fn open_with_seed_inner(
     )
 }
 
+/// Open a signed 32-bit witness `w_i32` (`w_i32.len() == params.m_len / 2`) under balanced
+/// 2x16-bit limb-major decomposition without materializing a `Vec<i64>` buffer.
+pub fn open_i32_b16_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i32: &[i32],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+) -> KestrelProof {
+    open_i32_b16_with_seed_inner(params, state, w_i32, r_query, claim, None)
+}
+
+/// Open a signed 32-bit witness `w_i32` under balanced 2x16-bit decomposition with an optional
+/// 32-byte external Fiat-Shamir seed.
+pub fn open_i32_b16_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i32: &[i32],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    assert_eq!(w_i32.len() * 2, params.m_len);
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let w = decompose_i32_poly_b16(w_i32);
+        return open_inner_impl(
+            params,
+            state,
+            None,
+            Stage0Source::Dense(&w),
+            r_query,
+            claim,
+            extra_seed,
+        );
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::DenseI32B16(w_i32),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
+/// Open a signed 8-bit witness `w_i8` (`w_i8.len() == params.m_len`) without widening into `Vec<i64>`.
+pub fn open_i8_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i8: &[i8],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+) -> KestrelProof {
+    open_i8_with_seed_inner(params, state, w_i8, r_query, claim, None)
+}
+
+/// Open a signed 8-bit witness `w_i8` with an optional 32-byte external Fiat-Shamir seed.
+pub fn open_i8_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i8: &[i8],
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    assert_eq!(w_i8.len(), params.m_len);
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let w: Vec<i64> = w_i8.iter().map(|&x| x as i64).collect();
+        return open_inner_impl(
+            params,
+            state,
+            None,
+            Stage0Source::Dense(&w),
+            r_query,
+            claim,
+            extra_seed,
+        );
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::DenseI8(w_i8),
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
 enum Stage0Source<'a> {
     Dense(&'a [i64]),
+    DenseI8(&'a [i8]),
+    DenseI32B16(&'a [i32]),
     OneHot(&'a SparseOneHotWitness),
 }
 
@@ -163,8 +256,11 @@ fn open_inner_impl(
     claim: Q64Ext,
     extra_seed: Option<&[u8; 32]>,
 ) -> KestrelProof {
-    if let Stage0Source::Dense(w) = source {
-        assert_eq!(w.len(), params.m_len);
+    match source {
+        Stage0Source::Dense(w) => assert_eq!(w.len(), params.m_len),
+        Stage0Source::DenseI8(w) => assert_eq!(w.len(), params.m_len),
+        Stage0Source::DenseI32B16(w) => assert_eq!(w.len() * 2, params.m_len),
+        Stage0Source::OneHot(_) => {}
     }
     assert_eq!(r_query.len(), params.mu);
 
@@ -189,7 +285,9 @@ fn open_inner_impl(
     let (stage1_y, stage1_sc) = if let Some(_beta1) = params.stage1_kn_beta {
         let w = match source {
             Stage0Source::Dense(w) => w,
-            Stage0Source::OneHot(_) => unreachable!("stage1_kn_beta falls back to dense"),
+            Stage0Source::DenseI8(_) | Stage0Source::DenseI32B16(_) | Stage0Source::OneHot(_) => {
+                unreachable!("stage1_kn_beta falls back to dense")
+            }
         };
         let kn1 = KnProjection::sample(&mut tr, b"kn1_pi", params.m_len, params.m_len);
         let y1 = kn1.apply_i64(w);
@@ -225,6 +323,12 @@ fn open_inner_impl(
         // CRIT-1: commit & absorb `u_z = B_z * z_hat` STRICTLY BEFORE sampling `fold_c`!
         let zs = match &source {
             Stage0Source::Dense(w) => compute_stage_zs(w, lay.r_i, lay.m_i, r_poly),
+            Stage0Source::DenseI8(w) => {
+                compute_stage_zs_view(FlatWitness::I8(w), lay.r_i, lay.m_i, r_poly)
+            }
+            Stage0Source::DenseI32B16(w) => {
+                compute_stage_zs_view(FlatWitness::I32B16(w), lay.r_i, lay.m_i, r_poly)
+            }
             Stage0Source::OneHot(oh) => compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, r_poly),
         };
         let z_hat = decompose_zs(&zs);
@@ -236,6 +340,24 @@ fn open_inner_impl(
         let w_hat = match &source {
             Stage0Source::Dense(w) => fold_and_decompose_w(
                 w,
+                lay.r_i,
+                lay.m_i,
+                &cs,
+                lay.ell_w,
+                lay.ell_w_pad,
+                &st0.a_tree.ntt,
+            ),
+            Stage0Source::DenseI8(w) => fold_and_decompose_w_view(
+                FlatWitness::I8(w),
+                lay.r_i,
+                lay.m_i,
+                &cs,
+                lay.ell_w,
+                lay.ell_w_pad,
+                &st0.a_tree.ntt,
+            ),
+            Stage0Source::DenseI32B16(w) => fold_and_decompose_w_view(
+                FlatWitness::I32B16(w),
                 lay.r_i,
                 lay.m_i,
                 &cs,
@@ -463,6 +585,8 @@ fn open_inner_impl(
         Some(v) => v,
         None => match source {
             Stage0Source::Dense(w) => w.to_vec(),
+            Stage0Source::DenseI8(w) => w.iter().map(|&x| x as i64).collect(),
+            Stage0Source::DenseI32B16(w) => decompose_i32_poly_b16(w),
             Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
         },
     };

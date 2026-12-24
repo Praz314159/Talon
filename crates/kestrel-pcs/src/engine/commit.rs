@@ -2,7 +2,10 @@
 
 use crate::bridge::{
     SparseOneHotWitness, commit_2tier_stage, commit_2tier_stage_half, commit_2tier_stage_one_hot,
+    commit_2tier_stage_view,
 };
+use crate::flat_ajtai::FlatWitness;
+use crate::gadget::decompose_i32_poly_b16;
 use crate::params::{KestrelCommitState, KestrelCommitment, KestrelParams};
 use crate::tree_ajtai::Q64SisNode;
 
@@ -88,6 +91,43 @@ pub fn commit_one_hot_inner(
         }
     } else {
         let w = witness.to_dense_i64(params.m_len);
+        commit_inner(params, &w)
+    }
+}
+
+/// Commit directly to a signed 32-bit witness `w_i32` (`w_i32.len() == params.m_len / 2`) under
+/// balanced 2x16-bit limb-major decomposition without materializing a `Vec<i64>` buffer.
+/// Bit-exact with `commit_inner(params, &decompose_i32_poly_b16(w_i32))`.
+pub fn commit_i32_b16_inner(params: &KestrelParams, w_i32: &[i32]) -> KestrelCommitState {
+    assert_eq!(w_i32.len() * 2, params.m_len);
+    if let Some(st0) = params.stages.first() {
+        let (root, stage0_t_hat_a, stage0_t_hat_b) =
+            commit_2tier_stage_view(st0, FlatWitness::I32B16(w_i32));
+        KestrelCommitState {
+            commitment: KestrelCommitment { root },
+            stage0_t_hat_a,
+            stage0_t_hat_b,
+        }
+    } else {
+        let w = decompose_i32_poly_b16(w_i32);
+        commit_inner(params, &w)
+    }
+}
+
+/// Commit directly to a signed 8-bit witness `w_i8` (`w_i8.len() == params.m_len`) without
+/// widening into a `Vec<i64>` buffer. Bit-exact with `commit_inner` on widened `i64`.
+pub fn commit_i8_inner(params: &KestrelParams, w_i8: &[i8]) -> KestrelCommitState {
+    assert_eq!(w_i8.len(), params.m_len);
+    if let Some(st0) = params.stages.first() {
+        let (root, stage0_t_hat_a, stage0_t_hat_b) =
+            commit_2tier_stage_view(st0, FlatWitness::I8(w_i8));
+        KestrelCommitState {
+            commitment: KestrelCommitment { root },
+            stage0_t_hat_a,
+            stage0_t_hat_b,
+        }
+    } else {
+        let w: Vec<i64> = w_i8.iter().map(|&x| x as i64).collect();
         commit_inner(params, &w)
     }
 }

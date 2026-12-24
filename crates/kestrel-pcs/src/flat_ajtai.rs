@@ -35,6 +35,8 @@ const FLAT_TILE_POLYS: usize = 64;
 const FLAT_DENSE_TILE_POLYS: usize = 256;
 #[cfg(target_arch = "x86_64")]
 const FLAT_MAX_KAPPA: usize = 12;
+#[cfg(target_arch = "x86_64")]
+const FLAT_K_BLK: usize = 7;
 
 /// Compact 16-byte deterministic key generating an unstructured flat uniform matrix
 /// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded SplitMix64 with exact
@@ -101,6 +103,164 @@ impl FlatStreamKey {
     }
 }
 
+/// Zero-copy Stage-0 witness view supporting dense `i64`, compact signed-byte `i8`,
+/// and streaming 2x16-bit balanced limb-major `i32` without materializing a `4 GiB` `Vec<i64>`.
+#[derive(Clone, Copy)]
+pub(crate) enum FlatWitness<'a> {
+    I64(&'a [i64]),
+    I8(&'a [i8]),
+    /// `vals` has length `L = (n_cols / 2) * r_i * 128` (`n_cols` even); columns `0..n_cols/2`
+    /// stream low balanced 16-bit limbs `d0 in [-32768, 32767]`, and columns `n_cols/2..n_cols`
+    /// stream high limbs `d1 in [-32768, 32768]` with `d0 + 2^16 * d1 == v` exact over `Z`.
+    I32B16(&'a [i32]),
+}
+
+impl<'a> FlatWitness<'a> {
+    /// Total logical scalar count across all `n_cols` columns.
+    #[inline]
+    pub(crate) fn logical_len(&self) -> usize {
+        match *self {
+            Self::I64(w) => w.len(),
+            Self::I8(w) => w.len(),
+            Self::I32B16(w) => w.len() * 2,
+        }
+    }
+
+    /// Borrow (for `I64`) or decode into an L1-hot stack buffer (for `I8`/`I32B16`) one degree-128
+    /// polynomial at `(col_j, rho)` (`col_scalars = r_i * 128`).
+    #[inline(always)]
+    pub(crate) fn poly_slice<'b>(
+        &'b self,
+        col_j: usize,
+        col_scalars: usize,
+        n_cols: usize,
+        rho_off: usize,
+        scratch: &'b mut [i64; R128_D],
+    ) -> &'b [i64] {
+        match *self {
+            Self::I64(w) => {
+                let off = col_j * col_scalars + rho_off;
+                &w[off..off + R128_D]
+            }
+            Self::I8(w) => {
+                let off = col_j * col_scalars + rho_off;
+                let src = &w[off..off + R128_D];
+                for i in 0..R128_D {
+                    scratch[i] = src[i] as i64;
+                }
+                scratch
+            }
+            Self::I32B16(w) => {
+                let half_cols = n_cols >> 1;
+                if col_j < half_cols {
+                    let off = col_j * col_scalars + rho_off;
+                    let src = &w[off..off + R128_D];
+                    for i in 0..R128_D {
+                        scratch[i] = (src[i] as u16) as i16 as i64;
+                    }
+                } else {
+                    let off = (col_j - half_cols) * col_scalars + rho_off;
+                    let src = &w[off..off + R128_D];
+                    for i in 0..R128_D {
+                        let rem = src[i] as i64;
+                        let d0 = (rem as u16) as i16 as i64;
+                        scratch[i] = (rem - d0) >> 16;
+                    }
+                }
+                scratch
+            }
+        }
+    }
+
+    /// Return exact per-column `max |v|` across `0..n_cols`.
+    fn col_max_abs(&self, col_scalars: usize, n_cols: usize) -> Vec<u64> {
+        match *self {
+            Self::I64(w) => {
+                let scan = |j: usize| {
+                    let sl = &w[j * col_scalars..(j + 1) * col_scalars];
+                    let mut m = 0u64;
+                    for &v in sl {
+                        let a = v.unsigned_abs();
+                        if a > m {
+                            m = a;
+                        }
+                    }
+                    m
+                };
+                if n_cols >= 8 {
+                    par_map_range(n_cols, scan)
+                } else {
+                    (0..n_cols).map(scan).collect()
+                }
+            }
+            Self::I8(w) => {
+                let scan = |j: usize| {
+                    let sl = &w[j * col_scalars..(j + 1) * col_scalars];
+                    let mut m = 0u64;
+                    for &v in sl {
+                        let a = v.unsigned_abs() as u64;
+                        if a > m {
+                            m = a;
+                        }
+                    }
+                    m
+                };
+                if n_cols >= 8 {
+                    par_map_range(n_cols, scan)
+                } else {
+                    (0..n_cols).map(scan).collect()
+                }
+            }
+            Self::I32B16(w) => {
+                debug_assert!(n_cols.is_multiple_of(2));
+                let half_cols = n_cols >> 1;
+                let scan_pair = |j: usize| -> (u64, u64) {
+                    let sl = &w[j * col_scalars..(j + 1) * col_scalars];
+                    let mut m0 = 0u64;
+                    let mut m1 = 0u64;
+                    for &v in sl {
+                        let rem = v as i64;
+                        let d0 = (rem as u16) as i16 as i64;
+                        let d1 = (rem - d0) >> 16;
+                        let a0 = d0.unsigned_abs();
+                        let a1 = d1.unsigned_abs();
+                        if a0 > m0 {
+                            m0 = a0;
+                        }
+                        if a1 > m1 {
+                            m1 = a1;
+                        }
+                    }
+                    (m0, m1)
+                };
+                let pairs: Vec<(u64, u64)> = if half_cols >= 4 {
+                    par_map_range(half_cols, scan_pair)
+                } else {
+                    (0..half_cols).map(scan_pair).collect()
+                };
+                let mut out = vec![0u64; n_cols];
+                for (j, (m0, m1)) in pairs.into_iter().enumerate() {
+                    out[j] = m0;
+                    out[half_cols + j] = m1;
+                }
+                out
+            }
+        }
+    }
+
+    /// Materialize a single column `col_j` as `Vec<i64>` (only used on rare `<= 2` active-column fallback).
+    fn materialize_col(&self, col_j: usize, col_scalars: usize, n_cols: usize) -> Vec<i64> {
+        let r_i = col_scalars / R128_D;
+        let mut out = vec![0i64; col_scalars];
+        let mut scratch = [0i64; R128_D];
+        for rho in 0..r_i {
+            let sl = self.poly_slice(col_j, col_scalars, n_cols, rho * R128_D, &mut scratch);
+            out[rho * R128_D..(rho + 1) * R128_D].copy_from_slice(sl);
+        }
+        out
+    }
+}
+
 /// Commit a contiguous sub-range of polynomials `[j_lo .. j_hi)` of a single witness slice `w`
 /// (`(j_hi - j_lo) * 128` scalars) in $O(1)$ stack/L1 RAM (`~20 KiB`).
 fn commit_single_range_i64(
@@ -114,19 +274,22 @@ fn commit_single_range_i64(
 ) -> Q64SisNode {
     let n_range = j_hi - j_lo;
     debug_assert_eq!(w_range.len(), n_range * R128_D);
-    let mut max_or = 0u64;
+    let mut max_abs = 0u64;
     for &v in w_range {
-        max_or |= v.unsigned_abs();
+        let a = v.unsigned_abs();
+        if a > max_abs {
+            max_abs = a;
+        }
     }
-    if max_or == 0 {
+    if max_abs == 0 {
         return Q64SisNode::zero(kappa);
     }
 
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma) =
-        Avx512IfmaToken::try_new().filter(|_| max_or < (1u64 << 48) && kappa <= FLAT_MAX_KAPPA)
+        Avx512IfmaToken::try_new().filter(|_| max_abs < (1u64 << 48) && kappa <= FLAT_MAX_KAPPA)
     {
-        let n_primes = if (n_range as u128).saturating_mul(max_or as u128) <= (1u128 << 28) {
+        let n_primes = if (n_range as u128).saturating_mul(max_abs as u128) <= (1u128 << 28) {
             2usize
         } else {
             3usize
@@ -221,7 +384,7 @@ fn commit_single_range_i64(
     }
 
     let _ = ifma_ntt;
-    let single_crt = (n_range as u128).saturating_mul(max_or as u128) < (1u128 << 54);
+    let single_crt = (n_range as u128).saturating_mul(max_abs as u128) < (1u128 << 54);
     let mut out = Q64SisNode::zero(kappa);
     let mut a1 = vec![[0u64; R128_D]; kappa];
     let mut a2 = vec![[0u64; R128_D]; kappa];
@@ -340,40 +503,55 @@ pub(crate) fn flat_commit_many_cols_i64(
     w: &[i64],
     n_cols: usize,
 ) -> Vec<Q64SisNode> {
+    flat_commit_many_cols_view(key, ntt, ifma_ntt, kappa, r_i, FlatWitness::I64(w), n_cols)
+}
+
+/// Zero-copy L2-hot `rho`-tiled batch commitment of `n_cols` columns from a [`FlatWitness`] view
+/// (`I64`, `I8`, or streaming `I32B16`) under one shared flat uniform matrix `A in R_q^{kappa x r_i}`.
+pub(crate) fn flat_commit_many_cols_view(
+    key: FlatStreamKey,
+    ntt: &DualNegacyclicNtt128,
+    ifma_ntt: &IfmaCrtNtt128,
+    kappa: usize,
+    r_i: usize,
+    w: FlatWitness<'_>,
+    n_cols: usize,
+) -> Vec<Q64SisNode> {
     let col_scalars = r_i * R128_D;
-    debug_assert_eq!(w.len(), n_cols * col_scalars);
+    debug_assert_eq!(w.logical_len(), n_cols * col_scalars);
     if n_cols == 0 {
         return Vec::new();
     }
 
-    let col_max_or: Vec<u64> = if n_cols >= 8 {
-        par_map_range(n_cols, |j| {
-            let sl = &w[j * col_scalars..(j + 1) * col_scalars];
-            let mut m = 0u64;
-            for &v in sl {
-                m |= v.unsigned_abs();
-            }
-            m
-        })
-    } else {
-        (0..n_cols)
-            .map(|j| {
-                let sl = &w[j * col_scalars..(j + 1) * col_scalars];
-                let mut m = 0u64;
-                for &v in sl {
-                    m |= v.unsigned_abs();
-                }
-                m
-            })
-            .collect()
-    };
+    let col_max_abs = w.col_max_abs(col_scalars, n_cols);
 
     let mut active_cols = Vec::with_capacity(n_cols);
-    let mut global_max_or = 0u64;
-    for (j, &m) in col_max_or.iter().enumerate() {
-        if m != 0 {
-            active_cols.push(j);
-            global_max_or |= m;
+    let mut global_max_abs = 0u64;
+    match w {
+        FlatWitness::I32B16(_) => {
+            // Interleave `(j, j + half_cols)` so both limbs of each `i32` block share L1 cache lines!
+            let half_cols = n_cols >> 1;
+            for j in 0..half_cols {
+                for c in [j, half_cols + j] {
+                    let m = col_max_abs[c];
+                    if m != 0 {
+                        active_cols.push(c);
+                        if m > global_max_abs {
+                            global_max_abs = m;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            for (j, &m) in col_max_abs.iter().enumerate() {
+                if m != 0 {
+                    active_cols.push(j);
+                    if m > global_max_abs {
+                        global_max_abs = m;
+                    }
+                }
+            }
         }
     }
     let mut out = vec![Q64SisNode::zero(kappa); n_cols];
@@ -382,8 +560,8 @@ pub(crate) fn flat_commit_many_cols_i64(
     }
     if active_cols.len() <= 2 {
         for &j in &active_cols {
-            let col = &w[j * col_scalars..(j + 1) * col_scalars];
-            out[j] = flat_commit_single_i64(key, ntt, ifma_ntt, kappa, r_i, col, true);
+            let col = w.materialize_col(j, col_scalars, n_cols);
+            out[j] = flat_commit_single_i64(key, ntt, ifma_ntt, kappa, r_i, &col, true);
         }
         return out;
     }
@@ -395,9 +573,11 @@ pub(crate) fn flat_commit_many_cols_i64(
     // and keeps each 64-poly x 4-col working set (`256 KiB w + 320 KiB a_tile + 64 KiB acc`) hot in private L2!
     #[cfg(target_arch = "x86_64")]
     if let Some(ifma) = Avx512IfmaToken::try_new()
-        .filter(|_| global_max_or < (1u64 << 48) && kappa <= FLAT_MAX_KAPPA)
+        .filter(|_| global_max_abs < (1u64 << 48) && kappa <= FLAT_MAX_KAPPA)
     {
-        let n_primes = if (r_i as u128).saturating_mul(global_max_or as u128) <= (1u128 << 28) {
+        // Exact signed 2-prime IFMA CRT bound: `r_i * max_abs * 128 * (q/2) <= 2^98 < 2^99 = P0*P1/2`
+        // whenever `r_i * global_max_abs <= 2^28` (strict 2x margin; covers 2x16-bit at `r_i = 8192`).
+        let n_primes = if (r_i as u128).saturating_mul(global_max_abs as u128) <= (1u128 << 28) {
             2usize
         } else {
             3usize
@@ -436,68 +616,162 @@ pub(crate) fn flat_commit_many_cols_i64(
 
             let active_ref = &active_cols;
             let a_ref = &a_by_prime;
-            par_for_chunks_mut(&mut acc_mod, 4 * col_stride, |chunk_idx, dst_chunk| {
+            // Process `nb <= 2` columns per task (`16+` parallel tasks even at `m_i = 32`, and exact
+            // `(low, high)` limb pairing for `FlatWitness::I32B16`) with L1D-hot `k`-blocking
+            // (`acc_lo + acc_hi <= 28 KiB`, fitting cleanly inside Zen 5's `48 KiB` L1D cache!).
+            par_for_chunks_mut(&mut acc_mod, 2 * col_stride, |chunk_idx, dst_chunk| {
                 let nb = dst_chunk.len() / col_stride;
-                let c_base = chunk_idx * 4;
-                // Stack-allocated L1-hot accumulators (zero heap mallocs!)
-                let mut acc_lo = [[[0u64; R128_D]; FLAT_MAX_KAPPA]; 4];
-                let mut acc_hi = [[[0u64; R128_D]; FLAT_MAX_KAPPA]; 4];
+                let c_base = chunk_idx * 2;
+                let mut acc_lo = [[[0u64; R128_D]; FLAT_K_BLK]; 2];
+                let mut acc_hi = [[[0u64; R128_D]; FLAT_K_BLK]; 2];
                 let mut x = [0u64; R128_D];
+                let mut w_scratch = [0i64; R128_D];
+                let mut x_buf: Vec<[[u64; R128_D]; 2]> = if kappa > FLAT_K_BLK {
+                    vec![[[0u64; R128_D]; 2]; FLAT_TILE_POLYS]
+                } else {
+                    Vec::new()
+                };
+                let mut x_nz = [[false; 2]; FLAT_TILE_POLYS];
 
                 let mut sub_lo = 0usize;
                 while sub_lo < cnt {
                     let sub_cnt = FLAT_TILE_POLYS.min(cnt - sub_lo);
-                    // Loop primes INSIDE the 64-poly x 4-col sub-tile so `w` (`256 KiB`) is read from DRAM ONCE!
+                    // Loop primes INSIDE the 64-poly x 2-col sub-tile so `w` (`<= 128 KiB`) is read from DRAM ONCE!
                     for r in 0..n_primes {
                         let plan = &ifma_ntt.plans[r];
                         let a_plane = &a_ref[r];
-                        for b in 0..nb {
-                            for k in 0..kappa {
-                                acc_lo[b][k] = [0u64; R128_D];
-                                acc_hi[b][k] = [0u64; R128_D];
-                            }
-                        }
-                        let mut any_sub = false;
-                        for sdj in 0..sub_cnt {
-                            let dj = sub_lo + sdj;
-                            let a_j = &a_plane[dj * kappa..(dj + 1) * kappa];
-                            let rho_off = (tile_lo + dj) * R128_D;
+                        if kappa <= FLAT_K_BLK {
                             for b in 0..nb {
-                                let col_j = active_ref[c_base + b];
-                                let sl = &w[col_j * col_scalars + rho_off
-                                    ..col_j * col_scalars + rho_off + R128_D];
-                                let or_mag = ifma.ifma_i64_small_to_p_128(sl, &mut x, plan.p);
-                                if or_mag == 0 {
-                                    continue;
-                                }
-                                any_sub = true;
-                                ifma.ifma_ntt128_fwd(&mut x, plan);
                                 for k in 0..kappa {
-                                    ifma.ifma_deferred_mac_128(
-                                        &mut acc_lo[b][k],
-                                        &mut acc_hi[b][k],
-                                        &a_j[k],
-                                        &x,
+                                    acc_lo[b][k] = [0u64; R128_D];
+                                    acc_hi[b][k] = [0u64; R128_D];
+                                }
+                            }
+                            let mut any_sub = false;
+                            for sdj in 0..sub_cnt {
+                                let dj = sub_lo + sdj;
+                                let a_j = &a_plane[dj * kappa..(dj + 1) * kappa];
+                                let rho_off = (tile_lo + dj) * R128_D;
+                                for b in 0..nb {
+                                    let col_j = active_ref[c_base + b];
+                                    let sl = w.poly_slice(
+                                        col_j,
+                                        col_scalars,
+                                        n_cols,
+                                        rho_off,
+                                        &mut w_scratch,
                                     );
-                                }
-                            }
-                        }
-                        if any_sub {
-                            for b in 0..nb {
-                                let dst_base = b * col_stride + r * kappa;
-                                for k in 0..kappa {
-                                    let dst = &mut dst_chunk[dst_base + k];
-                                    for i in 0..R128_D {
-                                        let red = reduce_ifma_acc(
-                                            acc_lo[b][k][i],
-                                            acc_hi[b][k][i],
-                                            plan.p,
-                                            plan.c,
+                                    let or_mag = ifma.ifma_i64_small_to_p_128(sl, &mut x, plan.p);
+                                    if or_mag == 0 {
+                                        continue;
+                                    }
+                                    any_sub = true;
+                                    ifma.ifma_ntt128_fwd(&mut x, plan);
+                                    for k in 0..kappa {
+                                        ifma.ifma_deferred_mac_128(
+                                            &mut acc_lo[b][k],
+                                            &mut acc_hi[b][k],
+                                            &a_j[k],
+                                            &x,
                                         );
-                                        let s = dst[i] + red;
-                                        dst[i] = if s >= plan.p { s - plan.p } else { s };
                                     }
                                 }
+                            }
+                            if any_sub {
+                                for b in 0..nb {
+                                    let dst_base = b * col_stride + r * kappa;
+                                    for k in 0..kappa {
+                                        let dst = &mut dst_chunk[dst_base + k];
+                                        for i in 0..R128_D {
+                                            let red = reduce_ifma_acc(
+                                                acc_lo[b][k][i],
+                                                acc_hi[b][k][i],
+                                                plan.p,
+                                                plan.c,
+                                            );
+                                            let s = dst[i] + red;
+                                            dst[i] = if s >= plan.p { s - plan.p } else { s };
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // `kappa in 8..=12`: forward-NTT once into L2-hot `x_buf`, then sweep
+                            // two L1D-resident `k`-blocks (`<= 6` rows, `<= 24 KiB` accumulators!).
+                            let mut any_sub = false;
+                            for sdj in 0..sub_cnt {
+                                let rho_off = (tile_lo + sub_lo + sdj) * R128_D;
+                                for b in 0..nb {
+                                    let col_j = active_ref[c_base + b];
+                                    let sl = w.poly_slice(
+                                        col_j,
+                                        col_scalars,
+                                        n_cols,
+                                        rho_off,
+                                        &mut w_scratch,
+                                    );
+                                    let or_mag = ifma.ifma_i64_small_to_p_128(
+                                        sl,
+                                        &mut x_buf[sdj][b],
+                                        plan.p,
+                                    );
+                                    if or_mag != 0 {
+                                        any_sub = true;
+                                        x_nz[sdj][b] = true;
+                                        ifma.ifma_ntt128_fwd(&mut x_buf[sdj][b], plan);
+                                    } else {
+                                        x_nz[sdj][b] = false;
+                                    }
+                                }
+                            }
+                            if !any_sub {
+                                continue;
+                            }
+                            let k_step = kappa.div_ceil(2);
+                            let mut k_lo = 0usize;
+                            while k_lo < kappa {
+                                let k_cnt = (kappa - k_lo).min(k_step);
+                                for b in 0..nb {
+                                    for dk in 0..k_cnt {
+                                        acc_lo[b][dk] = [0u64; R128_D];
+                                        acc_hi[b][dk] = [0u64; R128_D];
+                                    }
+                                }
+                                for sdj in 0..sub_cnt {
+                                    let a_base = (sub_lo + sdj) * kappa + k_lo;
+                                    let a_j = &a_plane[a_base..a_base + k_cnt];
+                                    for b in 0..nb {
+                                        if !x_nz[sdj][b] {
+                                            continue;
+                                        }
+                                        let xb = &x_buf[sdj][b];
+                                        for dk in 0..k_cnt {
+                                            ifma.ifma_deferred_mac_128(
+                                                &mut acc_lo[b][dk],
+                                                &mut acc_hi[b][dk],
+                                                &a_j[dk],
+                                                xb,
+                                            );
+                                        }
+                                    }
+                                }
+                                for b in 0..nb {
+                                    let dst_base = b * col_stride + r * kappa + k_lo;
+                                    for dk in 0..k_cnt {
+                                        let dst = &mut dst_chunk[dst_base + dk];
+                                        for i in 0..R128_D {
+                                            let red = reduce_ifma_acc(
+                                                acc_lo[b][dk][i],
+                                                acc_hi[b][dk][i],
+                                                plan.p,
+                                                plan.c,
+                                            );
+                                            let s = dst[i] + red;
+                                            dst[i] = if s >= plan.p { s - plan.p } else { s };
+                                        }
+                                    }
+                                }
+                                k_lo += k_cnt;
                             }
                         }
                     }
@@ -544,7 +818,7 @@ pub(crate) fn flat_commit_many_cols_i64(
 
     // Portable Dual-NTT (p1, p2) with L2-hot `rho` tiling
     let _ = ifma_ntt;
-    let single_crt = (r_i as u128).saturating_mul(global_max_or as u128) < (1u128 << 54);
+    let single_crt = (r_i as u128).saturating_mul(global_max_abs as u128) < (1u128 << 54);
     let mut acc_p1 = vec![[0u64; R128_D]; n_act * kappa];
     let mut acc_p2 = vec![[0u64; R128_D]; n_act * kappa];
     let mut tile_lo = 0usize;
@@ -566,10 +840,10 @@ pub(crate) fn flat_commit_many_cols_i64(
                 let mut lp2 = vec![[0u64; R128_D]; kappa];
                 let mut x1 = [0u64; R128_D];
                 let mut x2 = [0u64; R128_D];
+                let mut w_scratch = [0i64; R128_D];
                 for dj in 0..cnt {
                     let rho_off = (tile_lo + dj) * R128_D;
-                    let sl =
-                        &w[col_j * col_scalars + rho_off..col_j * col_scalars + rho_off + R128_D];
+                    let sl = w.poly_slice(col_j, col_scalars, n_cols, rho_off, &mut w_scratch);
                     let mut or_bits = 0i64;
                     for &v in sl {
                         or_bits |= v;
@@ -616,11 +890,11 @@ pub(crate) fn flat_commit_many_cols_i64(
                 let mut lp2 = vec![[0u64; R128_D]; kappa];
                 let mut x1 = [0u64; R128_D];
                 let mut x2 = [0u64; R128_D];
+                let mut w_scratch = [0i64; R128_D];
                 let mut any = false;
                 for dj in 0..cnt {
                     let rho_off = (tile_lo + dj) * R128_D;
-                    let sl =
-                        &w[col_j * col_scalars + rho_off..col_j * col_scalars + rho_off + R128_D];
+                    let sl = w.poly_slice(col_j, col_scalars, n_cols, rho_off, &mut w_scratch);
                     let mut or_bits = 0i64;
                     for &v in sl {
                         or_bits |= v;

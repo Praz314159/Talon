@@ -4,8 +4,9 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::flat_ajtai::{
-    FlatStreamKey, flat_commit_many_cols_i64, flat_commit_single_i64, flat_eval_transpose_parts,
-    flat_eval_transpose_split_parts, flat_expand_transpose_q64, flat_expand_transpose_split_q64,
+    FlatStreamKey, FlatWitness, flat_commit_many_cols_i64, flat_commit_many_cols_view,
+    flat_commit_single_i64, flat_eval_transpose_parts, flat_eval_transpose_split_parts,
+    flat_expand_transpose_q64, flat_expand_transpose_split_q64,
 };
 #[cfg(target_arch = "x86_64")]
 use talon_math::arch::avx512::Avx512IfmaToken;
@@ -139,6 +140,23 @@ impl Q64TreeAjtai {
     /// L2-hot `rho`-tiled batch commit of `n_cols` columns.
     pub fn commit_many_cols_i64(&self, w: &[i64], n_cols: usize) -> Vec<Q64SisNode> {
         flat_commit_many_cols_i64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys,
+            w,
+            n_cols,
+        )
+    }
+
+    /// Zero-copy L2-hot `rho`-tiled batch commit from a [`FlatWitness`] view (`I64`/`I8`/`I32B16`).
+    pub(crate) fn commit_many_cols_view(
+        &self,
+        w: FlatWitness<'_>,
+        n_cols: usize,
+    ) -> Vec<Q64SisNode> {
+        flat_commit_many_cols_view(
             self.flat_stream,
             &self.ntt,
             &self.ifma_ntt,

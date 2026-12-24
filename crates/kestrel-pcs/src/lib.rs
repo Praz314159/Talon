@@ -55,6 +55,23 @@ pub fn commit(params: &KestrelParams, w: &[i64], cfg: &ProverConfig) -> KestrelC
     with_threads(cfg.threads, || engine::commit_inner(params, w))
 }
 
+/// Commit directly to a signed 32-bit witness `w_i32` (`w_i32.len() == params.m_len / 2`)
+/// under balanced 2x16-bit limb-major decomposition without materializing a `Vec<i64>` buffer.
+/// Bit-exact with `commit(params, &decompose_i32_poly_b16(w_i32), cfg)`.
+pub fn commit_i32_b16(
+    params: &KestrelParams,
+    w_i32: &[i32],
+    cfg: &ProverConfig,
+) -> KestrelCommitState {
+    with_threads(cfg.threads, || engine::commit_i32_b16_inner(params, w_i32))
+}
+
+/// Commit directly to a signed 8-bit witness `w_i8` (`w_i8.len() == params.m_len`) without
+/// widening into a `Vec<i64>` buffer. Bit-exact with `commit` on widened `i64`.
+pub fn commit_i8(params: &KestrelParams, w_i8: &[i8], cfg: &ProverConfig) -> KestrelCommitState {
+    with_threads(cfg.threads, || engine::commit_i8_inner(params, w_i8))
+}
+
 /// Merge two independently computed half-commitments into the exact single [`KestrelCommitState`]
 /// identical to [`commit`] on `[w_left || w_right]`.
 pub fn combine_half_states(
@@ -105,6 +122,66 @@ pub fn open_with_seed(
 ) -> KestrelProof {
     with_threads(cfg.threads, || {
         engine::open_with_seed_inner(params, state, w, r, claim, seed)
+    })
+}
+
+/// Open a signed 32-bit witness `w_i32` (`w_i32.len() == params.m_len / 2`) under balanced
+/// 2x16-bit limb-major decomposition without materializing a `Vec<i64>` buffer.
+pub fn open_i32_b16(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i32: &[i32],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i32_b16_inner(params, state, w_i32, r, claim)
+    })
+}
+
+/// Open a signed 32-bit witness `w_i32` under balanced 2x16-bit decomposition with an external
+/// 32-byte Fiat-Shamir bridge seed.
+pub fn open_i32_b16_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i32: &[i32],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i32_b16_with_seed_inner(params, state, w_i32, r, claim, Some(seed))
+    })
+}
+
+/// Open a signed 8-bit witness `w_i8` (`w_i8.len() == params.m_len`) without widening into `Vec<i64>`.
+pub fn open_i8(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i8: &[i8],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i8_inner(params, state, w_i8, r, claim)
+    })
+}
+
+/// Open a signed 8-bit witness `w_i8` with an external 32-byte Fiat-Shamir bridge seed.
+pub fn open_i8_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    w_i8: &[i8],
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: &[u8; 32],
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_i8_with_seed_inner(params, state, w_i8, r, claim, Some(seed))
     })
 }
 
