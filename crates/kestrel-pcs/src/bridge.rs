@@ -14,11 +14,14 @@ use talon_math::projections::kane_nelson::{KnProjection, absorb_kn_y};
 use talon_math::transcript::{Shake256, Transcript};
 
 use crate::error::VerifyError;
-use crate::flat_ajtai::{FlatContractJob, FlatWitness, flat_contract_batch_q64};
+#[cfg(target_arch = "x86_64")]
+use crate::flat_ajtai::flat_commit_one_hot_ifma;
+use crate::flat_ajtai::{
+    FlatContractJob, FlatWitness, flat_contract_batch_q64, unpack_q64_b8_8limbs_128,
+};
 use crate::gadget::{
     B8_POWS_U64, KR_ELL_G, KR_LOG_ELL_G, build_doubled_q64ext, check_bin1_norm, decompose_i64_b8,
     eval_eq_bits_q64, eval_gadget_weight_q64, gadget_decompose_q64_b8, negacyclic_conv_dot_q64ext,
-    reconstruct_w_folded_b8,
 };
 use crate::params::{KestrelStageLayout, KestrelStageParams};
 use crate::tree_ajtai::Q64SisNode;
@@ -27,24 +30,115 @@ use crate::tree_ajtai::shared_ifma_ntt;
 #[cfg(target_arch = "x86_64")]
 use talon_math::ring::ifma_ntt::ifma_p_to_centered_i64;
 
-/// Sentinel value in [`SparseOneHotWitness::hot_indices`] denoting an all-zero `(c, t)` row.
+/// Sentinel value in [`OneHotIndices::U16`] denoting an all-zero `(c, t)` row.
 pub const ONE_HOT_ABSENT: u16 = u16::MAX;
+
+/// Sentinel value in [`OneHotIndices::U8`] denoting an all-zero `(c, t)` row (for `k_len <= 255`).
+pub const ONE_HOT_ABSENT_U8: u8 = u8::MAX;
+
+/// Compact storage for per-column one-hot indices (`U8` for `k_len <= 255`, `U16` for `k_len = 256..=65535`).
+#[derive(Clone, Debug)]
+pub enum OneHotIndices {
+    U8(Vec<Vec<u8>>),
+    U16(Vec<Vec<u16>>),
+}
 
 /// Compact streaming representation of `num_cols` one-hot binary polynomials of arity
 /// `log2(t_len) + log2(k_len)` (flat index `(c << (log_t + log_k)) | (t << log_k) | k`),
 /// implicitly zero-padded to `m_len >= num_cols * t_len * k_len`.
 ///
-/// For each column `c in 0..num_cols` and cycle `t in 0..t_len`, `hot_indices[c][t]` holds
-/// the hot address `k < k_len`, or [`ONE_HOT_ABSENT`] (`u16::MAX`) if that `(c, t)` row is all-zero.
+/// For each column `c in 0..num_cols` and cycle `t in 0..nz_rows`, [`Self::get_hot`] returns
+/// `Some(k)` (`k < k_len`) or `None` if absent; all trailing cycles `t in nz_rows..t_len` are
+/// implicitly absent (`0`) without occupying DRAM!
 #[derive(Clone, Debug)]
 pub struct SparseOneHotWitness {
     pub num_cols: usize,
     pub t_len: usize,
     pub k_len: usize,
-    pub hot_indices: Vec<Vec<u16>>,
+    /// Active prefix cycle count (`<= t_len`); all cycles `t >= nz_rows` are implicitly absent.
+    pub nz_rows: usize,
+    pub indices: OneHotIndices,
 }
 
 impl SparseOneHotWitness {
+    /// Construct a compact 1-byte-per-cycle witness for `k_len <= 255` with active prefix `nz_rows <= t_len`.
+    pub fn from_u8(
+        num_cols: usize,
+        t_len: usize,
+        k_len: usize,
+        nz_rows: usize,
+        cols: Vec<Vec<u8>>,
+    ) -> Self {
+        assert!(
+            k_len <= (ONE_HOT_ABSENT_U8 as usize),
+            "SparseOneHotWitness::from_u8: k_len ({k_len}) exceeds u8::MAX sentinel capacity"
+        );
+        assert!(
+            nz_rows <= t_len,
+            "SparseOneHotWitness::from_u8: nz_rows ({nz_rows}) > t_len ({t_len})"
+        );
+        Self {
+            num_cols,
+            t_len,
+            k_len,
+            nz_rows,
+            indices: OneHotIndices::U8(cols),
+        }
+    }
+
+    /// Construct a 2-byte-per-cycle witness (supporting `k_len <= 65535`, including `K = 256`).
+    pub fn from_u16(num_cols: usize, t_len: usize, k_len: usize, cols: Vec<Vec<u16>>) -> Self {
+        let nz_rows = cols.first().map_or(0, Vec::len).min(t_len);
+        Self::from_u16_prefix(num_cols, t_len, k_len, nz_rows, cols)
+    }
+
+    /// Construct a 2-byte-per-cycle witness with explicit active prefix `nz_rows <= t_len`.
+    pub fn from_u16_prefix(
+        num_cols: usize,
+        t_len: usize,
+        k_len: usize,
+        nz_rows: usize,
+        cols: Vec<Vec<u16>>,
+    ) -> Self {
+        assert!(
+            nz_rows <= t_len,
+            "SparseOneHotWitness::from_u16_prefix: nz_rows ({nz_rows}) > t_len ({t_len})"
+        );
+        Self {
+            num_cols,
+            t_len,
+            k_len,
+            nz_rows,
+            indices: OneHotIndices::U16(cols),
+        }
+    }
+
+    /// Lookup the hot index `k < k_len` for `(c, t)`, or `None` if absent (or `t >= nz_rows`).
+    #[inline(always)]
+    pub fn get_hot(&self, c: usize, t: usize) -> Option<usize> {
+        if t >= self.nz_rows {
+            return None;
+        }
+        match &self.indices {
+            OneHotIndices::U8(cols) => {
+                let hk = cols[c][t];
+                if hk == ONE_HOT_ABSENT_U8 {
+                    None
+                } else {
+                    Some(hk as usize)
+                }
+            }
+            OneHotIndices::U16(cols) => {
+                let hk = cols[c][t];
+                if hk == ONE_HOT_ABSENT {
+                    None
+                } else {
+                    Some(hk as usize)
+                }
+            }
+        }
+    }
+
     /// Validate O(1) structural shape invariants without scanning every hot index.
     pub(crate) fn validate_shape(&self, m_len: usize) {
         assert!(
@@ -52,14 +146,10 @@ impl SparseOneHotWitness {
             "SparseOneHotWitness: t_len and k_len must be powers of two"
         );
         assert!(
-            self.k_len <= (ONE_HOT_ABSENT as usize),
-            "SparseOneHotWitness: k_len ({}) exceeds u16::MAX sentinel capacity",
-            self.k_len
-        );
-        assert_eq!(
-            self.hot_indices.len(),
-            self.num_cols,
-            "SparseOneHotWitness: hot_indices.len() != num_cols"
+            self.nz_rows <= self.t_len,
+            "SparseOneHotWitness: nz_rows ({}) > t_len ({})",
+            self.nz_rows,
+            self.t_len
         );
         let poly_len = self
             .t_len
@@ -73,24 +163,62 @@ impl SparseOneHotWitness {
             total <= m_len,
             "SparseOneHotWitness: witness size ({total}) exceeds m_len ({m_len})"
         );
-        for (c, row) in self.hot_indices.iter().enumerate() {
-            assert_eq!(
-                row.len(),
-                self.t_len,
-                "SparseOneHotWitness: hot_indices[{c}].len() != t_len"
-            );
+        match &self.indices {
+            OneHotIndices::U8(cols) => {
+                assert!(
+                    self.k_len <= (ONE_HOT_ABSENT_U8 as usize),
+                    "SparseOneHotWitness: U8 k_len ({}) exceeds u8::MAX sentinel capacity",
+                    self.k_len
+                );
+                assert_eq!(
+                    cols.len(),
+                    self.num_cols,
+                    "SparseOneHotWitness: indices.len() != num_cols"
+                );
+                for (c, row) in cols.iter().enumerate() {
+                    assert!(
+                        row.len() >= self.nz_rows && row.len() <= self.t_len,
+                        "SparseOneHotWitness: U8 col {c} len ({}) out of nz_rows..=t_len ({}..={})",
+                        row.len(),
+                        self.nz_rows,
+                        self.t_len
+                    );
+                }
+            }
+            OneHotIndices::U16(cols) => {
+                assert!(
+                    self.k_len <= (ONE_HOT_ABSENT as usize),
+                    "SparseOneHotWitness: U16 k_len ({}) exceeds u16::MAX sentinel capacity",
+                    self.k_len
+                );
+                assert_eq!(
+                    cols.len(),
+                    self.num_cols,
+                    "SparseOneHotWitness: indices.len() != num_cols"
+                );
+                for (c, row) in cols.iter().enumerate() {
+                    assert!(
+                        row.len() >= self.nz_rows && row.len() <= self.t_len,
+                        "SparseOneHotWitness: U16 col {c} len ({}) out of nz_rows..=t_len ({}..={})",
+                        row.len(),
+                        self.nz_rows,
+                        self.t_len
+                    );
+                }
+            }
         }
     }
 
-    /// Validate shape invariants and bounds on every hot index (`hk == ONE_HOT_ABSENT || hk < k_len`)
-    /// in parallel across columns.
+    /// Validate shape invariants and bounds on every active hot index (`hk < k_len`) in parallel.
     pub fn validate(&self, m_len: usize) {
         self.validate_shape(m_len);
         let k_len = self.k_len;
-        let bad: Vec<Option<(usize, usize, u16)>> = par_map_range(self.num_cols, |c| {
-            let row = &self.hot_indices[c];
-            for (t, &hk) in row.iter().enumerate() {
-                if hk != ONE_HOT_ABSENT && (hk as usize) >= k_len {
+        let nz_rows = self.nz_rows;
+        let bad: Vec<Option<(usize, usize, usize)>> = par_map_range(self.num_cols, |c| {
+            for t in 0..nz_rows {
+                if let Some(hk) = self.get_hot(c, t)
+                    && hk >= k_len
+                {
                     return Some((c, t, hk));
                 }
             }
@@ -108,10 +236,9 @@ impl SparseOneHotWitness {
         let mut w = vec![0i64; m_len];
         for c in 0..self.num_cols {
             let base = c * poly_len;
-            let row = &self.hot_indices[c];
-            for (t, &hk) in row.iter().enumerate() {
-                if hk != ONE_HOT_ABSENT {
-                    w[base + t * self.k_len + (hk as usize)] = 1;
+            for t in 0..self.nz_rows {
+                if let Some(hk) = self.get_hot(c, t) {
+                    w[base + t * self.k_len + hk] = 1;
                 }
             }
         }
@@ -269,15 +396,16 @@ pub(crate) fn commit_t_hat_from_col_nodes(
     commit_t_hat_prefix_from_col_nodes(st, col_nodes)
 }
 
-/// Commit a 2-tier Stage-0 `SparseOneHotWitness` directly in zero-NTT coefficient domain,
-/// returning `(u_0, col_nodes)` bit-exact with `commit_2tier_stage(st, &witness.to_dense_i64(m_len))`.
+/// Commit a 2-tier Stage-0 `SparseOneHotWitness` using hybrid 2-prime AVX-512IFMA NTT
+/// (for dense `k_len <= 32`, e.g., Jolt `K = 16`) or zero-NTT coefficient domain (`k_len >= 64`
+/// / portable), returning `(u_0, col_nodes)` bit-exact with `commit_2tier_stage`.
 pub(crate) fn commit_2tier_stage_one_hot(
     st: &KestrelStageParams,
     witness: &SparseOneHotWitness,
 ) -> (Q64SisNode, Vec<Q64SisNode>) {
     let lay = &st.layout;
     let col_scalars = lay.r_i * R128_D;
-    witness.validate(lay.in_polys * R128_D);
+    witness.validate_shape(lay.in_polys * R128_D);
     let poly_scalars = witness.t_len * witness.k_len;
     let log_t = witness.t_len.trailing_zeros() as usize;
     let log_k = witness.k_len.trailing_zeros() as usize;
@@ -295,10 +423,30 @@ pub(crate) fn commit_2tier_stage_one_hot(
     );
 
     let key = st.a_tree.flat_stream_key();
-    // Partition `r_i` across threads in ONE parallel region (replacing `2 * n_tiles` barriers with 1!).
-    // Each thread processes `128`-poly tiles with `k` outer so its private `a_row_ext` table is a
-    // constant `128 * 256 * 8 B = 256 KiB` regardless of `kappa` (zero L2 thrashing at `p192`!).
-    const ONE_HOT_TILE: usize = 128;
+
+    // Hybrid AVX-512IFMA 2-prime NTT path for dense one-hot witnesses (`k_len <= 32`):
+    // `3.5x` fewer SIMD ops than coeff-domain accumulation at Jolt `K = 16` + zero NTT on all-`k=0` polys!
+    #[cfg(target_arch = "x86_64")]
+    if let Some(ifma) = Avx512IfmaToken::try_new()
+        .filter(|_| witness.k_len <= 32 && active_m >= 4 && lay.r_i <= (1 << 24) && kappa <= 12)
+    {
+        let mut col_nodes = flat_commit_one_hot_ifma(
+            key,
+            &st.a_tree.ifma_ntt,
+            kappa,
+            lay.r_i,
+            active_m,
+            witness,
+            ifma,
+        );
+        col_nodes.resize_with(lay.active_m, || Q64SisNode::zero(kappa));
+        let u = commit_t_hat_from_col_nodes(st, &col_nodes);
+        return (u, col_nodes);
+    }
+
+    // Zero-NTT coefficient-domain path (`k_len >= 64` or portable):
+    // `32`-poly tiles keep `a_row_ext` at `32 * 256 * 8 B = 64 KiB` (private L2/L1-resident!).
+    const ONE_HOT_TILE: usize = 32;
     let nt = num_threads().max(1);
     let n_chunks = nt.min(lay.r_i / ONE_HOT_TILE).max(1);
     let chunk_polys = lay.r_i.div_ceil(n_chunks);
@@ -323,7 +471,7 @@ pub(crate) fn commit_2tier_stage_one_hot(
             let cur_tile = max_tile.min(r_hi - rho_base);
             let tile_len = cur_tile * R128_D;
 
-            // Scan `witness.hot_indices` ONCE per tile across all `k in 0..kappa`.
+            // Scan active hot indices ONCE per tile across all `k in 0..kappa`, skipping `t >= nz_rows` in O(1).
             let mut any_ops = false;
             for (j, ops) in ops_per_col.iter_mut().enumerate() {
                 ops.clear();
@@ -334,15 +482,20 @@ pub(crate) fn commit_2tier_stage_one_hot(
                 }
                 let cyc_start = leaf_start >> log_k;
                 let cyc_end = (leaf_end - 1) >> log_k;
-                for cyc_abs in cyc_start..=cyc_end {
+                let mut cyc_abs = cyc_start;
+                while cyc_abs <= cyc_end {
                     let c = cyc_abs >> log_t;
                     if c >= witness.num_cols {
                         break;
                     }
                     let t = cyc_abs & t_mask;
-                    let hk = witness.hot_indices[c][t];
-                    if hk != ONE_HOT_ABSENT {
-                        let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                    if t >= witness.nz_rows {
+                        cyc_abs = (c + 1) << log_t;
+                        continue;
+                    }
+                    if let Some(hk) = witness.get_hot(c, t) {
+                        debug_assert!(hk < witness.k_len);
+                        let pos_abs = (cyc_abs << log_k) | hk;
                         if pos_abs >= leaf_start && pos_abs < leaf_end {
                             let local = pos_abs - leaf_start;
                             let poly_idx = (local >> R128_LOG_D) as u16;
@@ -350,6 +503,7 @@ pub(crate) fn commit_2tier_stage_one_hot(
                             ops.push((poly_idx, (R128_D - pos) as u8));
                         }
                     }
+                    cyc_abs += 1;
                 }
                 if !ops.is_empty() {
                     any_ops = true;
@@ -452,15 +606,19 @@ pub(crate) fn compute_stage_zs_one_hot(
         let mut acc = [Q64ExtAcc::ZERO; R128_D];
         let cyc_start = start_idx >> log_k;
         let cyc_end = (end_idx - 1) >> log_k;
-        for cyc_abs in cyc_start..=cyc_end {
+        let mut cyc_abs = cyc_start;
+        while cyc_abs <= cyc_end {
             let c = cyc_abs >> log_t;
             if c >= witness.num_cols {
                 break;
             }
             let t = cyc_abs & t_mask;
-            let hk = witness.hot_indices[c][t];
-            if hk != ONE_HOT_ABSENT {
-                let pos_abs = (cyc_abs << log_k) | (hk as usize);
+            if t >= witness.nz_rows {
+                cyc_abs = (c + 1) << log_t;
+                continue;
+            }
+            if let Some(hk) = witness.get_hot(c, t) {
+                let pos_abs = (cyc_abs << log_k) | hk;
                 if pos_abs >= start_idx && pos_abs < end_idx {
                     let local = pos_abs - start_idx;
                     let rho = local >> R128_LOG_D;
@@ -468,6 +626,7 @@ pub(crate) fn compute_stage_zs_one_hot(
                     acc[coeff].add_assign(eq_poly[rho]);
                 }
             }
+            cyc_abs += 1;
         }
         let mut res = [Q64Ext::ZERO; R128_D];
         for k in 0..R128_D {
@@ -519,6 +678,7 @@ pub(crate) fn fold_w_one_hot_to_rows(
 
     const TILE: usize = 64;
     let tile_rows = TILE.min(r_i);
+    let avx = Avx512Q64Token::try_new();
     let mut w_folded = vec![0i64; r_i * R128_D];
     par_for_chunks_mut(&mut w_folded, tile_rows * R128_D, |ti, dst_tile| {
         let rho_base = ti * tile_rows;
@@ -533,15 +693,19 @@ pub(crate) fn fold_w_one_hot_to_rows(
             let block_end = block_start + tile_scalars;
             let cyc_start = block_start >> log_k;
             let cyc_end = (block_end - 1) >> log_k;
-            for cyc_abs in cyc_start..=cyc_end {
+            let mut cyc_abs = cyc_start;
+            while cyc_abs <= cyc_end {
                 let c = cyc_abs >> log_t;
                 if c >= witness.num_cols {
                     break;
                 }
                 let t = cyc_abs & t_mask;
-                let hk = witness.hot_indices[c][t];
-                if hk != ONE_HOT_ABSENT {
-                    let pos_abs = (cyc_abs << log_k) | (hk as usize);
+                if t >= witness.nz_rows {
+                    cyc_abs = (c + 1) << log_t;
+                    continue;
+                }
+                if let Some(hk) = witness.get_hot(c, t) {
+                    let pos_abs = (cyc_abs << log_k) | hk;
                     if pos_abs >= block_start && pos_abs < block_end {
                         let local = pos_abs - block_start;
                         let local_rho = local >> R128_LOG_D;
@@ -549,10 +713,10 @@ pub(crate) fn fold_w_one_hot_to_rows(
                         ops_per_row[local_rho].push((j as u16, (R128_D - pos) as u8));
                     }
                 }
+                cyc_abs += 1;
             }
         }
 
-        let avx = Avx512Q64Token::try_new();
         for r in 0..tile_rows {
             let ops = &ops_per_row[r];
             if ops.is_empty() {
@@ -574,22 +738,6 @@ pub(crate) fn fold_w_one_hot_to_rows(
         }
     });
     w_folded
-}
-
-/// Sparse one-hot Stage-0 folding `w_0 = sum_j c_j * W_{0,:,j}` and base-2^8 decomposition,
-/// bit-exact with `fold_and_decompose_w`.
-pub(crate) fn fold_and_decompose_w_one_hot(
-    witness: &SparseOneHotWitness,
-    r_i: usize,
-    m_i: usize,
-    cs: &[Challenge128],
-    ell_w: usize,
-    ell_w_pad: usize,
-) -> Vec<i64> {
-    let w_folded = fold_w_one_hot_to_rows(witness, r_i, m_i, cs);
-    let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
-    write_folded_w_into_i64(&w_folded, r_i, ell_w, &mut w_hat[..ell_w * r_i * R128_D]);
-    w_hat
 }
 
 /// Commit a 2-tier stage matrix `W_i` (`m_i` contiguous columns of `r_i * 128` scalars)
@@ -639,6 +787,9 @@ pub(crate) fn commit_2tier_stage_view(
             }
             FlatWitness::I32B16(_) => {
                 panic!("commit_2tier_stage: streaming I32B16 requires active_m == m_i");
+            }
+            FlatWitness::Q64B8 { .. } => {
+                panic!("commit_2tier_stage: streaming Q64B8 requires active_m == m_i");
             }
         }
     } else {
@@ -794,8 +945,8 @@ pub(crate) fn commit_2tier_stage_prefix_view(
             }
             nodes
         }
-        FlatWitness::I32B16(_) => {
-            panic!("commit_2tier_stage_prefix_view does not support streaming I32B16");
+        FlatWitness::I32B16(_) | FlatWitness::Q64B8 { .. } => {
+            panic!("commit_2tier_stage_prefix_view does not support streaming I32B16/Q64B8");
         }
     };
     col_nodes.resize_with(n_cols, || Q64SisNode::zero(st.a_tree.kappa));
@@ -998,6 +1149,66 @@ pub(crate) fn compute_stage_zs_view(
             }
             out
         }
+        FlatWitness::Q64B8 { vals, domain_len } => {
+            if m_i >= KR_ELL_G
+                && m_i.is_multiple_of(KR_ELL_G)
+                && domain_len >= R128_D
+                && domain_len == (m_i / KR_ELL_G) * col_scalars
+            {
+                let cols_per_limb = m_i / KR_ELL_G;
+                let groups: Vec<[[Q64Ext; R128_D]; KR_ELL_G]> =
+                    par_map_range(cols_per_limb, |j_sub| {
+                        let col_base = j_sub * col_scalars;
+                        if col_base >= vals.len() {
+                            return [[Q64Ext::ZERO; R128_D]; KR_ELL_G];
+                        }
+                        let active_elems = (vals.len() - col_base).min(col_scalars);
+                        let eff_r = active_elems.div_ceil(R128_D);
+                        let mut acc = [[Q64ExtAcc::ZERO; R128_D]; KR_ELL_G];
+                        for rho in 0..eff_r {
+                            let elem_off = col_base + rho * R128_D;
+                            let avail = (vals.len() - elem_off).min(R128_D);
+                            let sl = &vals[elem_off..elem_off + avail];
+                            let e = eq_poly[rho];
+                            for (k, &v) in sl.iter().enumerate() {
+                                if v != 0 {
+                                    let ds = gadget_decompose_q64_b8(v);
+                                    for l in 0..KR_ELL_G {
+                                        let d = ds[l];
+                                        if d != 0 {
+                                            acc[l][k].add_scaled_i64(e, d);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        std::array::from_fn(|l| std::array::from_fn(|k| acc[l][k].finalize()))
+                    });
+                let mut out = vec![[Q64Ext::ZERO; R128_D]; m_i];
+                for (j_sub, grp) in groups.into_iter().enumerate() {
+                    for l in 0..KR_ELL_G {
+                        out[l * cols_per_limb + j_sub] = grp[l];
+                    }
+                }
+                out
+            } else {
+                par_map_range(m_i, |j| {
+                    let mut acc = [Q64ExtAcc::ZERO; R128_D];
+                    let mut scratch = [0i64; R128_D];
+                    for rho in 0..r_i {
+                        let sl = w.poly_slice(j, col_scalars, m_i, rho * R128_D, &mut scratch);
+                        let e = eq_poly[rho];
+                        for k in 0..R128_D {
+                            let v = sl[k];
+                            if v != 0 {
+                                acc[k].add_scaled_i64(e, v);
+                            }
+                        }
+                    }
+                    std::array::from_fn(|k| acc[k].finalize())
+                })
+            }
+        }
     }
 }
 
@@ -1165,12 +1376,20 @@ pub(crate) fn fold_w_view_to_rows(
     let col_scalars = r_i * R128_D;
     let logical_len = w.logical_len();
     let eff_m = match w {
-        FlatWitness::I32B16(_) => m_i,
+        FlatWitness::I32B16(_) | FlatWitness::Q64B8 { .. } => m_i,
         _ => logical_len.div_ceil(col_scalars).min(m_i),
     };
     if eff_m == 0 {
         return vec![0i64; r_i * R128_D];
     }
+    let grouped_q64_b8 = matches!(
+        w,
+        FlatWitness::Q64B8 { domain_len, .. }
+            if m_i >= KR_ELL_G
+                && m_i.is_multiple_of(KR_ELL_G)
+                && domain_len >= R128_D
+                && domain_len == (m_i / KR_ELL_G) * col_scalars
+    );
 
     let nt = num_threads().max(1);
     let band_rows = (r_i / nt)
@@ -1292,6 +1511,60 @@ pub(crate) fn fold_w_view_to_rows(
                             p0,
                             c0,
                         );
+                    }
+                    j_start = j_end;
+                }
+            } else if let FlatWitness::Q64B8 { vals, .. } = w
+                && grouped_q64_b8
+            {
+                let cols_per_limb = eff_m / KR_ELL_G;
+                let mut limbs = [[0i16; R128_D]; KR_ELL_G];
+                let mut j_start = 0usize;
+                while j_start < cols_per_limb {
+                    // Each `j_sub` step accumulates up to 8 products -> cap at 64 groups (512 products)!
+                    let j_end = (j_start + 64).min(cols_per_limb);
+                    for lr in 0..b_len {
+                        acc_lo[lr] = [0u64; R128_D];
+                        acc_hi[lr] = [0u64; R128_D];
+                    }
+                    let mut any_grp = false;
+                    for j_sub in j_start..j_end {
+                        let col_base = j_sub * col_scalars;
+                        if col_base >= vals.len() {
+                            continue;
+                        }
+                        for lr in 0..b_len {
+                            let elem_off = col_base + (rho_start + lr) * R128_D;
+                            let nz_mask = unpack_q64_b8_8limbs_128(vals, elem_off, &mut limbs);
+                            if nz_mask == 0 {
+                                continue;
+                            }
+                            any_grp = true;
+                            for l in 0..KR_ELL_G {
+                                if ((nz_mask >> l) & 1) == 0 {
+                                    continue;
+                                }
+                                let _ = ifma_tok.ifma_i16_to_p_128(&limbs[l], &mut x0, p0);
+                                ifma_tok.ifma_ntt128_fwd(&mut x0, plan0);
+                                ifma_tok.ifma_deferred_mac_128(
+                                    &mut acc_lo[lr],
+                                    &mut acc_hi[lr],
+                                    &c_hat[l * cols_per_limb + j_sub],
+                                    &x0,
+                                );
+                            }
+                        }
+                    }
+                    if any_grp {
+                        for lr in 0..b_len {
+                            ifma_tok.ifma_reduce_acc_add_128(
+                                &acc_lo[lr],
+                                &acc_hi[lr],
+                                &mut acc_mod[lr],
+                                p0,
+                                c0,
+                            );
+                        }
                     }
                     j_start = j_end;
                 }
@@ -1426,36 +1699,70 @@ pub(crate) fn fold_w_view_to_rows(
             let mut x = [0u64; R128_D];
             let mut w_scratch = [0i64; R128_D];
             let mut ov = false;
-            for &j in col_order_ref {
-                let ch = &c_hat[j];
-                for lr in 0..b_len {
-                    let rho_off = (rho_start + lr) * R128_D;
-                    let Some(src) =
-                        poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
-                    else {
-                        continue;
-                    };
-                    let mut or_mag = 0u64;
-                    for &v in src {
-                        or_mag |= v.unsigned_abs();
-                    }
-                    if or_mag == 0 {
+            if let FlatWitness::Q64B8 { vals, .. } = w
+                && grouped_q64_b8
+            {
+                let cols_per_limb = eff_m / KR_ELL_G;
+                let mut limbs = [[0i16; R128_D]; KR_ELL_G];
+                for j_sub in 0..cols_per_limb {
+                    let col_base = j_sub * col_scalars;
+                    if col_base >= vals.len() {
                         continue;
                     }
-                    if or_mag >= (1u64 << 44) {
-                        ov = true;
-                        break;
-                    }
-                    for k in 0..R128_D {
-                        x[k] = gl_from_i64(src[k]);
-                    }
-                    ntt.forward_p1(&mut x);
-                    for k in 0..R128_D {
-                        accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                    for lr in 0..b_len {
+                        let elem_off = col_base + (rho_start + lr) * R128_D;
+                        let nz_mask = unpack_q64_b8_8limbs_128(vals, elem_off, &mut limbs);
+                        if nz_mask == 0 {
+                            continue;
+                        }
+                        for l in 0..KR_ELL_G {
+                            if ((nz_mask >> l) & 1) == 0 {
+                                continue;
+                            }
+                            let ch = &c_hat[l * cols_per_limb + j_sub];
+                            let sl = &limbs[l];
+                            for k in 0..R128_D {
+                                x[k] = gl_from_i64(sl[k] as i64);
+                            }
+                            ntt.forward_p1(&mut x);
+                            for k in 0..R128_D {
+                                accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                            }
+                        }
                     }
                 }
-                if ov {
-                    break;
+            } else {
+                for &j in col_order_ref {
+                    let ch = &c_hat[j];
+                    for lr in 0..b_len {
+                        let rho_off = (rho_start + lr) * R128_D;
+                        let Some(src) =
+                            poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
+                        else {
+                            continue;
+                        };
+                        let mut or_mag = 0u64;
+                        for &v in src {
+                            or_mag |= v.unsigned_abs();
+                        }
+                        if or_mag == 0 {
+                            continue;
+                        }
+                        if or_mag >= (1u64 << 44) {
+                            ov = true;
+                            break;
+                        }
+                        for k in 0..R128_D {
+                            x[k] = gl_from_i64(src[k]);
+                        }
+                        ntt.forward_p1(&mut x);
+                        for k in 0..R128_D {
+                            accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                        }
+                    }
+                    if ov {
+                        break;
+                    }
                 }
             }
             if ov {
@@ -1485,22 +1792,6 @@ pub(crate) fn fold_w_view_to_rows(
     w_folded
 }
 
-/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` and base-$2^8$ decompose into `ell_w_pad` blocks.
-pub(crate) fn fold_and_decompose_w(
-    w: &[i64],
-    r_i: usize,
-    m_i: usize,
-    cs: &[Challenge128],
-    ell_w: usize,
-    ell_w_pad: usize,
-    ntt: &DualNegacyclicNtt128,
-) -> Vec<i64> {
-    let w_folded = fold_w_view_to_rows(FlatWitness::I64(w), r_i, m_i, cs, ntt);
-    let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
-    write_folded_w_into_i64(&w_folded, r_i, ell_w, &mut w_hat[..ell_w * r_i * R128_D]);
-    w_hat
-}
-
 /// Decompose `Z_{i,j} in F_{q^2}[Y]/(Y^128 + 1)` into `m_i * 2 * 8` balanced base-$2^8$ `i16`
 /// digit polynomials in parallel (`4x` smaller heap than `i64`!).
 pub(crate) fn decompose_zs_i16(zs: &[[Q64Ext; R128_D]]) -> Vec<i16> {
@@ -1522,6 +1813,7 @@ pub(crate) fn decompose_zs_i16(zs: &[[Q64Ext; R128_D]]) -> Vec<i16> {
 
 /// Decompose `Z_{i,j} in F_{q^2}[Y]/(Y^128 + 1)` into `m_i * 2 * 8` balanced base-$2^8$ `i64`
 /// digit polynomials in parallel.
+#[cfg(test)]
 pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
     let m_i = zs.len();
     let col_sc = 2 * KR_ELL_G * R128_D;
@@ -1618,20 +1910,6 @@ pub(crate) fn prove_stage_y_w_folded(
         let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
         (Some(Bin1WState::Single(bw, eta_w)), yw, nonce)
     }
-}
-
-/// Prover helper: sample & apply `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
-pub(crate) fn prove_stage_y_w(
-    lay: &KestrelStageLayout,
-    w_hat: &[i64],
-    tr: &mut Transcript,
-    is_aux: bool,
-) -> (Option<Bin1WState>, Vec<i64>, u16) {
-    if lay.ell_w <= 1 {
-        return (None, Vec::new(), 0u16);
-    }
-    let w_folded = reconstruct_w_folded_b8(w_hat, lay.r_i, lay.ell_w);
-    prove_stage_y_w_folded(lay, &w_folded, tr, is_aux)
 }
 
 /// Verifier helper: validate & reconstruct `Pi_w` for `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
@@ -1921,6 +2199,7 @@ pub(crate) fn build_bridge_linear_vec_core_into(
 
 /// Build the Stage `i` Bridge linear vector (Terms 0–5) over full `out_polys * 128` elements.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn build_bridge_linear_vec_core(
     st: &KestrelStageParams,
     cs: &[Challenge128],

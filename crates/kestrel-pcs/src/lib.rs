@@ -23,7 +23,7 @@ pub(crate) mod tail;
 pub(crate) mod tree_ajtai;
 pub mod wire;
 
-pub use bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
+pub use bridge::{ONE_HOT_ABSENT, ONE_HOT_ABSENT_U8, OneHotIndices, SparseOneHotWitness};
 pub use engine::{
     FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, KestrelHalfState,
     fused_effective_params, plan_fused_aux_slots, plan_fused_stage0,
@@ -78,6 +78,20 @@ pub fn commit_i8(params: &KestrelParams, w_i8: &[i8], cfg: &ProverConfig) -> Kes
 /// (`w_i16.len() <= params.m_len`, trailing entries implicitly zero) without widening to `i64`.
 pub fn commit_i16(params: &KestrelParams, w_i16: &[i16], cfg: &ProverConfig) -> KestrelCommitState {
     with_threads(cfg.threads, || engine::commit_i16_inner(params, w_i16))
+}
+
+/// Commit directly to a base-field `F_q` witness prefix `vals` (`vals.len() <= domain_len`,
+/// `8 * domain_len == params.m_len`) under balanced base-`2^8` limb-major decomposition without
+/// materializing a `Vec<i64>` buffer.
+pub fn commit_q64_b8(
+    params: &KestrelParams,
+    vals: &[u64],
+    domain_len: usize,
+    cfg: &ProverConfig,
+) -> KestrelCommitState {
+    with_threads(cfg.threads, || {
+        engine::commit_q64_b8_inner(params, vals, domain_len)
+    })
 }
 
 /// Merge two independently computed half-commitments into the exact single [`KestrelCommitState`]
@@ -220,6 +234,24 @@ pub fn open_i16_with_seed(
 ) -> KestrelProof {
     with_threads(cfg.threads, || {
         engine::open_i16_with_seed_inner(params, state, w_i16, r, claim, Some(seed))
+    })
+}
+
+/// Open a base-field `F_q` witness prefix `vals` (`vals.len() <= domain_len`,
+/// `8 * domain_len == params.m_len`) under balanced base-`2^8` limb-major decomposition with an
+/// optional 32-byte Fiat-Shamir bridge seed.
+pub fn open_q64_b8_with_seed(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    vals: &[u64],
+    domain_len: usize,
+    r: &[Q64Ext],
+    claim: Q64Ext,
+    seed: Option<&[u8; 32]>,
+    cfg: &ProverConfig,
+) -> KestrelProof {
+    with_threads(cfg.threads, || {
+        engine::open_q64_b8_with_seed_inner(params, state, vals, domain_len, r, claim, seed)
     })
 }
 
@@ -615,12 +647,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let main_witness = SparseOneHotWitness {
-            num_cols,
-            t_len,
-            k_len,
-            hot_indices,
-        };
+        let main_witness = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
         let main_dense = main_witness.to_dense_i64(main_m_len);
         let aux1_w: Vec<i64> = (0..aux_m_len)
             .map(|i| ((i * 7 + 3) % 19) as i64 - 9)
@@ -704,14 +731,14 @@ mod tests {
                     FusedAuxOpenItem {
                         params: &aux_params,
                         state: &aux1_state,
-                        witness: &aux1_w,
+                        witness: FlatWitness::I64(&aux1_w),
                         r_query: &r_aux1,
                         claim: claim_aux1,
                     },
                     FusedAuxOpenItem {
                         params: &aux_params,
                         state: &aux2_state,
-                        witness: &aux2_w,
+                        witness: FlatWitness::I64(&aux2_w),
                         r_query: &r_aux2,
                         claim: claim_aux2,
                     },

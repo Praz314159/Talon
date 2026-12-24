@@ -12,7 +12,7 @@ mod verify;
 pub use commit::{
     KestrelHalfState, combine_half_states_inner, commit_half_inner, commit_i8_inner,
     commit_i16_inner, commit_i32_b16_inner, commit_inner, commit_one_hot_inner,
-    commit_split_part_view_inner,
+    commit_q64_b8_inner, commit_split_part_view_inner,
 };
 pub use fused::{
     FusedAuxOpenItem, FusedAuxSlot, FusedAuxVerifyItem, FusedStage0Plan, fused_effective_params,
@@ -24,8 +24,8 @@ pub(crate) use open::{CompactWitness, open_remaining_stages_and_tail};
 pub use open::{
     open_i8_inner, open_i8_with_seed_inner, open_i16_inner, open_i16_with_seed_inner,
     open_i32_b16_inner, open_i32_b16_with_seed_inner, open_inner, open_one_hot_with_seed_inner,
-    open_split_inner, open_split_view_with_seed_inner, open_split_with_seed_inner,
-    open_with_seed_inner,
+    open_q64_b8_with_seed_inner, open_split_inner, open_split_view_with_seed_inner,
+    open_split_with_seed_inner, open_with_seed_inner,
 };
 pub(crate) use verify::verify_remaining_stages_and_tail;
 pub use verify::{
@@ -40,7 +40,8 @@ pub use verify::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{ONE_HOT_ABSENT, SparseOneHotWitness};
+    use crate::bridge::{ONE_HOT_ABSENT, ONE_HOT_ABSENT_U8, SparseOneHotWitness};
+    use crate::flat_ajtai::FlatWitness;
     use crate::gadget::*;
     use crate::params::*;
     use crate::tree_ajtai::*;
@@ -469,12 +470,7 @@ mod tests {
             }
             hot_indices.push(col);
         }
-        let oh = SparseOneHotWitness {
-            num_cols,
-            t_len,
-            k_len,
-            hot_indices,
-        };
+        let oh = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
         let dense = oh.to_dense_i64(m_len);
 
         let st_oh = commit_one_hot_inner(&params, &oh);
@@ -520,12 +516,7 @@ mod tests {
                 (t % k256) as u16
             };
         }
-        let oh256 = SparseOneHotWitness {
-            num_cols: 1,
-            t_len: t256,
-            k_len: k256,
-            hot_indices: vec![row256],
-        };
+        let oh256 = SparseOneHotWitness::from_u16(1, t256, k256, vec![row256]);
         let dn256 = oh256.to_dense_i64(m256);
         assert_eq!(dn256[255], 1, "hot index 255 must be preserved for K = 256");
         let st_oh256 = commit_one_hot_inner(&p256, &oh256);
@@ -650,12 +641,7 @@ mod tests {
                         }
                     }
                 }
-                let oh = SparseOneHotWitness {
-                    num_cols,
-                    t_len,
-                    k_len,
-                    hot_indices,
-                };
+                let oh = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
                 let main_state = commit_one_hot_inner(&main_params, &oh);
                 let main_dense = oh.to_dense_i64(main_m_len);
 
@@ -679,7 +665,7 @@ mod tests {
                     &[FusedAuxOpenItem {
                         params: &aux_params,
                         state: &aux_state,
-                        witness: &aux_w,
+                        witness: FlatWitness::I64(&aux_w),
                         r_query: &r_aux,
                         claim: claim_aux,
                     }],
@@ -1234,12 +1220,7 @@ mod tests {
             }
             hot_indices.push(col);
         }
-        let oh = SparseOneHotWitness {
-            num_cols,
-            t_len,
-            k_len,
-            hot_indices,
-        };
+        let oh = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
         let main_dense = oh.to_dense_i64(main_m);
         let aux_m = 1usize << 18;
         let aux_w: Vec<i64> = (0..aux_m)
@@ -1300,7 +1281,7 @@ mod tests {
                 &[FusedAuxOpenItem {
                     params: &aux_p,
                     state: &aux_st,
-                    witness: &aux_w,
+                    witness: FlatWitness::I64(&aux_w),
                     r_query: &aux_r,
                     claim: aux_claim,
                 }],
@@ -1475,12 +1456,7 @@ mod tests {
                 }
             }
         }
-        let main_w = SparseOneHotWitness {
-            num_cols,
-            t_len,
-            k_len,
-            hot_indices,
-        };
+        let main_w = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
         let main_dense = main_w.to_dense_i64(main_len);
 
         let aux_w1: Vec<i64> = (0..aux_len)
@@ -1544,14 +1520,14 @@ mod tests {
                     FusedAuxOpenItem {
                         params: &aux_params,
                         state: &aux_st1,
-                        witness: &aux_w1,
+                        witness: FlatWitness::I64(&aux_w1),
                         r_query: &r_aux1,
                         claim: claim_aux1,
                     },
                     FusedAuxOpenItem {
                         params: &aux_params,
                         state: &aux_st2,
-                        witness: &aux_w2,
+                        witness: FlatWitness::I64(&aux_w2),
                         r_query: &r_aux2,
                         claim: claim_aux2,
                     },
@@ -1749,12 +1725,7 @@ mod tests {
                 }
             }
         }
-        let oh = SparseOneHotWitness {
-            num_cols,
-            t_len,
-            k_len,
-            hot_indices,
-        };
+        let oh = SparseOneHotWitness::from_u16(num_cols, t_len, k_len, hot_indices);
         let oh_dense = oh.to_dense_i64(oh_len);
         let aux_len = 1usize << 18;
         let aux_w: Vec<i64> = (0..aux_len)
@@ -1809,7 +1780,7 @@ mod tests {
                 &[FusedAuxOpenItem {
                     params: &aux_p,
                     state: &aux_st,
-                    witness: &aux_w,
+                    witness: FlatWitness::I64(&aux_w),
                     r_query: &r_aux,
                     claim: claim_aux,
                 }],
@@ -1848,6 +1819,301 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn test_compact_u8_onehot_nz_rows_and_streaming_q64_b8_bit_exact() {
+        let seed = [0xD1u8; 32];
+        let ext_seed = [0xE2u8; 32];
+        let mut prng = FastPrng::from_seed(&seed, 0xBEEF);
+
+        // 1. Compact `u8` one-hot with partial `nz_rows`, all-`k=0` polys, all-absent polys,
+        //    and general patterns across both `K = 16` and `K = 32`!
+        for &(k_len, num_cols, t_len, nz_rows) in &[
+            (16usize, 12usize, 1usize << 11, 1300usize),
+            (32usize, 6usize, 1usize << 10, 610usize),
+        ] {
+            let m_len = num_cols.next_power_of_two() * t_len * k_len;
+            let active_sc = num_cols * t_len * k_len;
+            let mut cols_u8: Vec<Vec<u8>> = (0..num_cols)
+                .map(|c| {
+                    let mut row = vec![ONE_HOT_ABSENT_U8; nz_rows];
+                    for (t, slot) in row.iter_mut().enumerate() {
+                        // Exercise all-k=0 blocks, all-absent blocks, and mixed random patterns.
+                        if c == 0 && (t / 64).is_multiple_of(3) {
+                            *slot = 0;
+                        } else if c == 1 && (t / 32).is_multiple_of(2) {
+                            *slot = ONE_HOT_ABSENT_U8;
+                        } else if (prng.next_u64() & 5) != 0 {
+                            *slot = (prng.next_u64() % k_len as u64) as u8;
+                        }
+                    }
+                    row
+                })
+                .collect();
+            // Ensure an entire trailing column is all-absent in a sub-range.
+            cols_u8[num_cols - 1][nz_rows / 2..].fill(ONE_HOT_ABSENT_U8);
+            let oh = SparseOneHotWitness::from_u8(num_cols, t_len, k_len, nz_rows, cols_u8);
+            let dense = oh.to_dense_i64(m_len);
+
+            let mut tr = Transcript::new(b"u8_oh_test");
+            let r_oh = challenge_q64_ext_vec(&mut tr, b"r", m_len.trailing_zeros() as usize);
+            let claim_oh = eval_mle_i64_q64_lsb(&dense, &r_oh);
+
+            for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+                let params = KestrelParams::setup_with_tail_mode_and_active(
+                    &seed,
+                    m_len,
+                    KestrelProfile::Profile160,
+                    1,
+                    None,
+                    tm,
+                    None,
+                    Some(active_sc),
+                );
+                let st_oh = commit_one_hot_inner(&params, &oh);
+                let st_dn = commit_inner(&params, &dense);
+                assert_eq!(
+                    st_oh.commitment, st_dn.commitment,
+                    "u8 one-hot commitment must match dense bit-exactly (K={k_len}, {tm:?})"
+                );
+                assert_eq!(st_oh.stage0_col_nodes, st_dn.stage0_col_nodes);
+
+                let pf_oh = open_one_hot_with_seed_inner(
+                    &params,
+                    &st_oh,
+                    &oh,
+                    &r_oh,
+                    claim_oh,
+                    Some(&ext_seed),
+                );
+                let pf_dn =
+                    open_with_seed_inner(&params, &st_dn, &dense, &r_oh, claim_oh, &ext_seed);
+                assert_eq!(
+                    pf_oh.to_bytes(),
+                    pf_dn.to_bytes(),
+                    "u8 one-hot proof must be byte-exact with dense (K={k_len}, {tm:?})"
+                );
+                verify_with_seed_inner(
+                    &params,
+                    &st_oh.commitment,
+                    &r_oh,
+                    claim_oh,
+                    &pf_oh,
+                    &ext_seed,
+                )
+                .expect("u8 one-hot proof must verify");
+            }
+        }
+
+        // 2. Streaming `FlatWitness::Q64B8` with `vals.len() < domain_len`, sparse zeros, small
+        //    deltas (`< 256`, upper limbs zero), and full `F_q` elements across standalone (both
+        //    2-tier `2^18` and tail-only `2^12`) AND fused Stage-0!
+        for &(domain_len, prefix_len) in &[(1usize << 9, 317usize), (1usize << 15, 19_300usize)] {
+            let m_len = KR_ELL_G * domain_len;
+            let mut vals_prefix = vec![0u64; prefix_len];
+            for (i, slot) in vals_prefix.iter_mut().enumerate() {
+                match i % 5 {
+                    0 => *slot = 0,
+                    1 => *slot = (i as u64 % 127) + 1, // small positive (upper 7 limbs zero)
+                    2 => *slot = talon_math::field::q64::Q64_P - ((i as u64 % 63) + 1), // small negative
+                    _ => *slot = q_canon(prng.next_u64()), // full 64-bit F_q
+                }
+            }
+            let mut vals_full = vec![0u64; domain_len];
+            vals_full[..prefix_len].copy_from_slice(&vals_prefix);
+            let dense_b8 = decompose_q64_poly_b8(&vals_full);
+            assert_eq!(dense_b8.len(), m_len);
+
+            let mut tr = Transcript::new(b"q64_b8_test");
+            let r_b8 = challenge_q64_ext_vec(&mut tr, b"r", m_len.trailing_zeros() as usize);
+            let claim_b8 = eval_mle_i64_q64_lsb(&dense_b8, &r_b8);
+
+            for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+                let params = KestrelParams::setup_with_tail_mode(
+                    &seed,
+                    m_len,
+                    KestrelProfile::Profile160,
+                    2,
+                    None,
+                    tm,
+                );
+                let st_stream = commit_q64_b8_inner(&params, &vals_prefix, domain_len);
+                let st_dense = commit_inner(&params, &dense_b8);
+                assert_eq!(
+                    st_stream.commitment, st_dense.commitment,
+                    "Q64B8 commit must be bit-exact with dense (m_len={m_len}, {tm:?})"
+                );
+                assert_eq!(st_stream.stage0_col_nodes, st_dense.stage0_col_nodes);
+
+                let pf_stream = open_q64_b8_with_seed_inner(
+                    &params,
+                    &st_stream,
+                    &vals_prefix,
+                    domain_len,
+                    &r_b8,
+                    claim_b8,
+                    Some(&ext_seed),
+                );
+                let pf_dense =
+                    open_with_seed_inner(&params, &st_dense, &dense_b8, &r_b8, claim_b8, &ext_seed);
+                assert_eq!(
+                    pf_stream.to_bytes(),
+                    pf_dense.to_bytes(),
+                    "Q64B8 proof must be byte-exact with dense (m_len={m_len}, {tm:?})"
+                );
+                verify_with_seed_inner(
+                    &params,
+                    &st_stream.commitment,
+                    &r_b8,
+                    claim_b8,
+                    &pf_stream,
+                    &ext_seed,
+                )
+                .expect("Q64B8 standalone proof must verify");
+            }
+        }
+
+        // 3. Fused Stage-0 combining compact `u8` one-hot (`K = 16`, partial `nz_rows`) + streaming
+        //    `FlatWitness::Q64B8` auxiliary (matching Jolt `OneHotTrace + FusedInc`!)
+        let t_len = 1usize << 11;
+        let k_len = 16usize;
+        let num_cols = 20usize;
+        let nz_rows = 1234usize;
+        let main_m = num_cols.next_power_of_two() * t_len * k_len; // 2^20
+        let main_act = num_cols * t_len * k_len;
+        let cols_u8: Vec<Vec<u8>> = (0..num_cols)
+            .map(|_| {
+                (0..nz_rows)
+                    .map(|_| {
+                        if (prng.next_u64() & 3) != 0 {
+                            (prng.next_u64() % k_len as u64) as u8
+                        } else {
+                            ONE_HOT_ABSENT_U8
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let main_oh = SparseOneHotWitness::from_u8(num_cols, t_len, k_len, nz_rows, cols_u8);
+        let main_dense = main_oh.to_dense_i64(main_m);
+
+        let aux_domain = 1usize << 15;
+        let aux_m = KR_ELL_G * aux_domain; // 2^18
+        let aux_vals: Vec<u64> = (0..21_000usize)
+            .map(|i| {
+                if i % 4 == 0 {
+                    0
+                } else {
+                    q_canon(prng.next_u64())
+                }
+            })
+            .collect();
+        let mut aux_full = vec![0u64; aux_domain];
+        aux_full[..aux_vals.len()].copy_from_slice(&aux_vals);
+        let aux_dense = decompose_q64_poly_b8(&aux_full);
+
+        let mut tr = Transcript::new(b"fused_u8_q64b8");
+        let r_main = challenge_q64_ext_vec(&mut tr, b"rm", main_m.trailing_zeros() as usize);
+        let r_aux = challenge_q64_ext_vec(&mut tr, b"ra", aux_m.trailing_zeros() as usize);
+        let claim_main = eval_mle_i64_q64_lsb(&main_dense, &r_main);
+        let claim_aux = eval_mle_i64_q64_lsb(&aux_dense, &r_aux);
+
+        for &tm in &[TailMode::Fanned, TailMode::Tucked] {
+            let main_p = KestrelParams::setup_with_tail_mode_and_active(
+                &seed,
+                main_m,
+                KestrelProfile::Profile160,
+                1,
+                None,
+                tm,
+                None,
+                Some(main_act),
+            );
+            let aux_p = KestrelParams::setup_with_tail_mode(
+                &seed,
+                aux_m,
+                KestrelProfile::Profile160,
+                2,
+                None,
+                tm,
+            );
+            let plan = plan_fused_stage0(&main_p, &[&aux_p]).expect("fused plan");
+            let ov = if plan.joint_out_polys > main_p.stages[0].layout.out_polys {
+                Some(KestrelParams::setup_fused_continuation(
+                    &seed,
+                    plan.joint_out_polys,
+                    KestrelProfile::Profile160,
+                    tm,
+                ))
+            } else {
+                None
+            };
+            let main_st = commit_one_hot_inner(&main_p, &main_oh);
+            let aux_st_stream = commit_q64_b8_inner(&aux_p, &aux_vals, aux_domain);
+            let aux_st_dense = commit_inner(&aux_p, &aux_dense);
+            assert_eq!(aux_st_stream.commitment, aux_st_dense.commitment);
+
+            let pf_stream = open_fused_one_hot_with_seed_ext_inner(
+                &main_p,
+                ov.as_ref(),
+                &main_st,
+                &main_oh,
+                &r_main,
+                claim_main,
+                &[FusedAuxOpenItem {
+                    params: &aux_p,
+                    state: &aux_st_stream,
+                    witness: FlatWitness::Q64B8 {
+                        vals: &aux_vals,
+                        domain_len: aux_domain,
+                    },
+                    r_query: &r_aux,
+                    claim: claim_aux,
+                }],
+                &ext_seed,
+            );
+            let pf_dense = open_fused_one_hot_with_seed_ext_inner(
+                &main_p,
+                ov.as_ref(),
+                &main_st,
+                &main_oh,
+                &r_main,
+                claim_main,
+                &[FusedAuxOpenItem {
+                    params: &aux_p,
+                    state: &aux_st_dense,
+                    witness: FlatWitness::I64(&aux_dense),
+                    r_query: &r_aux,
+                    claim: claim_aux,
+                }],
+                &ext_seed,
+            );
+            assert_eq!(
+                pf_stream.to_bytes(),
+                pf_dense.to_bytes(),
+                "fused streaming Q64B8 + compact u8 one-hot must be byte-exact ({tm:?})"
+            );
+            let dec =
+                KestrelProof::from_bytes_fused(&pf_stream.to_bytes(), &main_p, &plan, ov.as_ref())
+                    .expect("wire decode");
+            verify_fused_with_seed_ext_inner(
+                &main_p,
+                ov.as_ref(),
+                &main_st.commitment,
+                &r_main,
+                claim_main,
+                &[FusedAuxVerifyItem {
+                    params: &aux_p,
+                    commitment: &aux_st_stream.commitment,
+                    r_query: &r_aux,
+                    claim: claim_aux,
+                }],
+                &dec,
+                &ext_seed,
+            )
+            .expect("fused streaming Q64B8 proof must verify");
         }
     }
 }

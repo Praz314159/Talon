@@ -21,7 +21,7 @@ use crate::bridge::{
     write_folded_w_into_i16, write_folded_w_into_i64,
 };
 use crate::flat_ajtai::FlatWitness;
-use crate::gadget::decompose_i32_poly_b16;
+use crate::gadget::{KR_ELL_G, decompose_i32_poly_b16};
 use crate::params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProof, KestrelStageLayout,
     KestrelStageProof, KestrelTailKnReset, KestrelTailRoundProof,
@@ -40,7 +40,7 @@ pub(crate) enum CompactWitness {
 
 impl CompactWitness {
     #[inline]
-    fn as_sumcheck_slice(&self) -> SmallSumcheckSlice<'_> {
+    pub(crate) fn as_sumcheck_slice(&self) -> SmallSumcheckSlice<'_> {
         match self {
             Self::I16(v) => SmallSumcheckSlice::I16(v),
             Self::I64(v) => SmallSumcheckSlice::I64(v),
@@ -48,7 +48,7 @@ impl CompactWitness {
     }
 
     #[inline]
-    fn as_flat_witness(&self) -> FlatWitness<'_> {
+    pub(crate) fn as_flat_witness(&self) -> FlatWitness<'_> {
         match self {
             Self::I16(v) => FlatWitness::I16(v),
             Self::I64(v) => FlatWitness::I64(v),
@@ -56,7 +56,7 @@ impl CompactWitness {
     }
 
     /// Materialize a zero-padded `Vec<i64>` of length `target_len` (used only for small tails!).
-    fn to_padded_i64(&self, target_len: usize) -> Vec<i64> {
+    pub(crate) fn to_padded_i64(&self, target_len: usize) -> Vec<i64> {
         let mut out = vec![0i64; target_len];
         match self {
             Self::I16(v) => {
@@ -92,7 +92,7 @@ impl CompactWitness {
     }
 
     /// Commit `k0` contiguous chunks of `mat0` directly from an active-prefix witness.
-    fn commit_tail_chunks(&self, mat0: &Q64TreeAjtai, k0: usize) -> Vec<Q64SisNode> {
+    pub(crate) fn commit_tail_chunks(&self, mat0: &Q64TreeAjtai, k0: usize) -> Vec<Q64SisNode> {
         let chunk_sc = mat0.n_polys * R128_D;
         match self {
             Self::I16(v) => (0..k0)
@@ -239,7 +239,7 @@ pub fn open_one_hot_with_seed_inner(
             extra_seed,
         );
     }
-    witness.validate(params.m_len);
+    witness.validate_shape(params.m_len);
     open_inner_impl(
         params,
         state,
@@ -556,11 +556,58 @@ pub fn open_i16_with_seed_inner(
     )
 }
 
+/// Open a base-field `F_q` witness prefix `vals` (`vals.len() <= domain_len`,
+/// `8 * domain_len == params.m_len`) under balanced base-`2^8` limb-major decomposition without
+/// materializing a `Vec<i64>` buffer.
+pub fn open_q64_b8_with_seed_inner(
+    params: &KestrelParams,
+    state: &KestrelCommitState,
+    vals: &[u64],
+    domain_len: usize,
+    r_query: &[Q64Ext],
+    claim: Q64Ext,
+    extra_seed: Option<&[u8; 32]>,
+) -> KestrelProof {
+    assert!(
+        vals.len() <= domain_len && KR_ELL_G * domain_len == params.m_len,
+        "open_q64_b8: invalid shape vals.len()={}, domain_len={}, m_len={}",
+        vals.len(),
+        domain_len,
+        params.m_len
+    );
+    if params.stages.is_empty() || params.stage1_kn_beta.is_some() {
+        let mut w = vec![0i64; params.m_len];
+        FlatWitness::Q64B8 { vals, domain_len }.write_dense_i64_into(&mut w);
+        return open_inner_impl(
+            params,
+            state,
+            None,
+            Stage0Source::Dense(&w),
+            r_query,
+            claim,
+            extra_seed,
+        );
+    }
+    open_inner_impl(
+        params,
+        state,
+        None,
+        Stage0Source::DenseQ64B8 { vals, domain_len },
+        r_query,
+        claim,
+        extra_seed,
+    )
+}
+
 enum Stage0Source<'a> {
     Dense(&'a [i64]),
     DenseI16(&'a [i16]),
     DenseI8(&'a [i8]),
     DenseI32B16(&'a [i32]),
+    DenseQ64B8 {
+        vals: &'a [u64],
+        domain_len: usize,
+    },
     OneHot(&'a SparseOneHotWitness),
     SplitView {
         left: FlatWitness<'a>,
@@ -583,6 +630,9 @@ fn open_inner_impl(
         Stage0Source::DenseI16(w) => assert!(w.len() <= params.m_len),
         Stage0Source::DenseI8(w) => assert_eq!(w.len(), params.m_len),
         Stage0Source::DenseI32B16(w) => assert_eq!(w.len() * 2, params.m_len),
+        Stage0Source::DenseQ64B8 { vals, domain_len } => {
+            assert!(vals.len() <= domain_len && KR_ELL_G * domain_len == params.m_len);
+        }
         Stage0Source::OneHot(_) | Stage0Source::SplitView { .. } => {}
     }
     assert_eq!(r_query.len(), params.mu);
@@ -611,6 +661,7 @@ fn open_inner_impl(
             Stage0Source::DenseI16(_)
             | Stage0Source::DenseI8(_)
             | Stage0Source::DenseI32B16(_)
+            | Stage0Source::DenseQ64B8 { .. }
             | Stage0Source::OneHot(_)
             | Stage0Source::SplitView { .. } => {
                 unreachable!("stage1_kn_beta falls back to dense")
@@ -684,6 +735,18 @@ fn open_inner_impl(
                 assert_eq!(lay.active_m, lay.m_i, "I32B16 requires active_m == m_i");
                 compute_stage_zs_view(FlatWitness::I32B16(w), lay.r_i, lay.m_i, r_poly)
             }
+            Stage0Source::DenseQ64B8 { vals, domain_len } => {
+                assert_eq!(lay.active_m, lay.m_i, "Q64B8 requires active_m == m_i");
+                compute_stage_zs_view(
+                    FlatWitness::Q64B8 {
+                        vals,
+                        domain_len: *domain_len,
+                    },
+                    lay.r_i,
+                    lay.m_i,
+                    r_poly,
+                )
+            }
             Stage0Source::OneHot(oh) => {
                 compute_stage_zs_one_hot(oh, lay.r_i, lay.m_i, lay.active_m, r_poly)
             }
@@ -730,6 +793,16 @@ fn open_inner_impl(
             ),
             Stage0Source::DenseI32B16(w) => fold_w_view_to_rows(
                 FlatWitness::I32B16(w),
+                lay.r_i,
+                lay.m_i,
+                &cs,
+                &st0.a_tree.ntt,
+            ),
+            Stage0Source::DenseQ64B8 { vals, domain_len } => fold_w_view_to_rows(
+                FlatWitness::Q64B8 {
+                    vals,
+                    domain_len: *domain_len,
+                },
                 lay.r_i,
                 lay.m_i,
                 &cs,
@@ -977,6 +1050,11 @@ fn open_inner_impl(
             }
             Stage0Source::DenseI8(w) => w.iter().map(|&x| x as i64).collect(),
             Stage0Source::DenseI32B16(w) => decompose_i32_poly_b16(w),
+            Stage0Source::DenseQ64B8 { vals, domain_len } => {
+                let mut out = vec![0i64; params.m_len];
+                FlatWitness::Q64B8 { vals, domain_len }.write_dense_i64_into(&mut out);
+                out
+            }
             Stage0Source::OneHot(oh) => oh.to_dense_i64(params.m_len),
             Stage0Source::SplitView { .. } => {
                 unreachable!("SplitView requires at least one 2-tier outer stage")

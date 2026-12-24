@@ -6,7 +6,7 @@ use crate::bridge::{
     commit_2tier_stage_view, commit_t_hat_from_col_nodes,
 };
 use crate::flat_ajtai::FlatWitness;
-use crate::gadget::decompose_i32_poly_b16;
+use crate::gadget::{KR_ELL_G, decompose_i32_poly_b16};
 use crate::params::{KestrelCommitState, KestrelCommitment, KestrelParams};
 use crate::tree_ajtai::Q64SisNode;
 
@@ -169,6 +169,35 @@ pub fn commit_i16_inner(params: &KestrelParams, w_i16: &[i16]) -> KestrelCommitS
         for (dst, &s) in w.iter_mut().zip(w_i16.iter()) {
             *dst = s as i64;
         }
+        commit_inner(params, &w)
+    }
+}
+
+/// Commit directly to a base-field `F_q` witness prefix `vals` (`vals.len() <= domain_len`,
+/// `8 * domain_len == params.m_len`) under balanced base-`2^8` limb-major decomposition without
+/// materializing a `Vec<i64>` buffer. Bit-exact with `commit_inner` on `decompose_q64_poly_b8`.
+pub fn commit_q64_b8_inner(
+    params: &KestrelParams,
+    vals: &[u64],
+    domain_len: usize,
+) -> KestrelCommitState {
+    assert!(
+        vals.len() <= domain_len && KR_ELL_G * domain_len == params.m_len,
+        "commit_q64_b8: invalid shape vals.len()={}, domain_len={}, m_len={}",
+        vals.len(),
+        domain_len,
+        params.m_len
+    );
+    let view = FlatWitness::Q64B8 { vals, domain_len };
+    if let Some(st0) = params.stages.first() {
+        let (root, stage0_col_nodes) = commit_2tier_stage_view(st0, view);
+        KestrelCommitState {
+            commitment: KestrelCommitment { root },
+            stage0_col_nodes,
+        }
+    } else {
+        let mut w = vec![0i64; params.m_len];
+        view.write_dense_i64_into(&mut w);
         commit_inner(params, &w)
     }
 }

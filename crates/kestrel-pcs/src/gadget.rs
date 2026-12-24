@@ -366,26 +366,6 @@ pub fn decompose_i32_poly_b8(vals: &[i32]) -> Vec<i64> {
     w
 }
 
-/// Reconstruct `w_folded = G_w(w_hat) = sum_{l=0}^{ell_w-1} 256^l * w_hat[l]` (`r_i * 128` scalars)
-/// from limb-major `w_hat` using exact `i128` accumulation.
-pub(crate) fn reconstruct_w_folded_b8(w_hat: &[i64], r_i: usize, ell_w: usize) -> Vec<i64> {
-    let r_scalars = r_i * R128_D;
-    debug_assert!((1..=KR_ELL_G).contains(&ell_w) && w_hat.len() >= ell_w * r_scalars);
-    if ell_w == 1 {
-        return w_hat[..r_scalars].to_vec();
-    }
-    let mut out = vec![0i64; r_scalars];
-    for idx in 0..r_scalars {
-        let mut acc = 0i128;
-        for l in 0..ell_w {
-            acc += (w_hat[l * r_scalars + idx] as i128) * (B8_POWS_U64[l] as i128);
-        }
-        out[idx] =
-            i64::try_from(acc).expect("reconstruct_w_folded_b8: folded scalar overflowed i64");
-    }
-    out
-}
-
 /// Compute exact max absolute value `max_i |v[i]|`.
 #[inline]
 pub fn linf_norm_i64(v: &[i64]) -> u64 {
