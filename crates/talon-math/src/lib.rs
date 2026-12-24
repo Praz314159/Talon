@@ -8,6 +8,7 @@
 //! - **Sumcheck ([`sumcheck`]):** Vectorized degree-2 $\F_{q^2}$ sumcheck and unified degree-3 sumcheck.
 //! - **Wire & Transcript ([`wire`], [`transcript`]):** Canonical bit-packed binary codecs and FIPS-202 SHAKE256 Fiat–Shamir.
 
+pub mod aes128;
 pub mod arch;
 pub mod config;
 pub mod error;

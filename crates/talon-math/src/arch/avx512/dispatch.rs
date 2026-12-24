@@ -13,7 +13,7 @@ use crate::ring::r64_q32::Q32Ext8;
 use crate::ring::s648::{Challenge162Signed, I16x8, S648_D, S648_N81, S648PrimeNtt, S648RnsNtt};
 
 #[cfg(target_arch = "x86_64")]
-use super::{has_avx512_ifma, has_avx512_q64, x86};
+use super::{has_avx512_ifma, has_avx512_ifma_vaes, has_avx512_q64, has_avx512_vaes, x86};
 
 /// Single-prime 648-point `u64` NTT buffer (`81 × 8` lanes).
 pub type S648NttU64 = [[u64; 8]; S648_N81];
@@ -93,62 +93,41 @@ impl Avx512Q64Token {
     }
 
     #[inline]
-    pub fn q64_flat_gen_poly(
-        self,
-        k0: u64,
-        k1: u64,
-        row_k: usize,
-        j: usize,
-        out: &mut [u64; R128_D],
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_gen_poly_avx512(k0, k1, row_k, j, out);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (k0, k1, row_k, j, out);
-            match self._never {}
-        }
-    }
-
-    #[inline]
-    pub fn q64_flat_gen_poly_ext(
-        self,
-        k0: u64,
-        k1: u64,
-        row_k: usize,
-        j: usize,
-        out: &mut [u64; 2 * R128_D],
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_gen_poly_ext_avx512(k0, k1, row_k, j, out);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (k0, k1, row_k, j, out);
-            match self._never {}
-        }
-    }
-
-    #[inline]
     pub fn q64_flat_stream_comb(
         self,
-        k0: u64,
-        k1: u64,
+        rk: &[[u8; 16]; 11],
         row_k: usize,
         j_start: usize,
         eq_slice: &[Q64Ext],
         out: &mut [Q64Ext; R128_D],
     ) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_stream_comb_avx512(k0, k1, row_k, j_start, eq_slice, out);
+        {
+            if has_avx512_vaes() {
+                unsafe {
+                    x86::q64_flat_stream_comb_vaes512(rk, row_k, j_start, eq_slice, out);
+                }
+                return;
+            }
+            let aes = crate::aes128::Aes128Key { rk: *rk };
+            let mut acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
+            let mut poly = [0u64; R128_D];
+            for (dj, &ej) in eq_slice.iter().enumerate() {
+                if ej.c0 == 0 && ej.c1 == 0 {
+                    continue;
+                }
+                aes.gen_poly_q64(row_k, j_start + dj, &mut poly);
+                for i in 0..R128_D {
+                    acc[i].add_scaled_u64(ej, poly[i]);
+                }
+            }
+            for i in 0..R128_D {
+                out[i] = acc[i].finalize();
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (k0, k1, row_k, j_start, eq_slice, out);
+            let _ = (rk, row_k, j_start, eq_slice, out);
             match self._never {}
         }
     }
@@ -612,10 +591,235 @@ impl Avx512IfmaToken {
     }
 
     #[inline]
+    pub fn ifma_reduce_acc_store_128(
+        self,
+        acc_lo: &[u64; R128_D],
+        acc_hi: &[u64; R128_D],
+        dst: &mut [u64; R128_D],
+        p: u64,
+        c: u64,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_reduce_acc_store_128_avx512(acc_lo, acc_hi, dst, p, c);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (acc_lo, acc_hi, dst, p, c);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_reduce_acc_add_128(
+        self,
+        acc_lo: &[u64; R128_D],
+        acc_hi: &[u64; R128_D],
+        dst_mod: &mut [u64; R128_D],
+        p: u64,
+        c: u64,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_reduce_acc_add_128_avx512(acc_lo, acc_hi, dst_mod, p, c);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (acc_lo, acc_hi, dst_mod, p, c);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ifma_accum_subtile(
+        self,
+        a_plane: &[[u64; R128_D]],
+        x_buf: &[[[u64; R128_D]; 2]],
+        x_nz: &[[bool; 2]],
+        sub_cnt: usize,
+        kappa: usize,
+        plan: &IfmaNttPlan128,
+        acc_mod0: &mut [[u64; R128_D]],
+        acc_mod1: Option<&mut [[u64; R128_D]]>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_accum_subtile_avx512(
+                a_plane, x_buf, x_nz, sub_cnt, kappa, plan, acc_mod0, acc_mod1,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                a_plane, x_buf, x_nz, sub_cnt, kappa, plan, acc_mod0, acc_mod1,
+            );
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_i32_b16_to_p_128(
+        self,
+        src: &[i32],
+        dst0: &mut [u64; R128_D],
+        dst1: &mut [u64; R128_D],
+        p: u64,
+    ) -> (u64, u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_i32_b16_to_p_128_avx512(src, dst0, dst1, p)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (src, dst0, dst1, p);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_i16_to_p_128(self, src: &[i16], dst: &mut [u64; R128_D], p: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_i16_to_p_128_avx512(src, dst, p)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (src, dst, p);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_i8_to_p_128(self, src: &[i8], dst: &mut [u64; R128_D], p: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_i8_to_p_128_avx512(src, dst, p)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (src, dst, p);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_stage_zs_col_i32_b16(
+        self,
+        col: &[i32],
+        eq_poly: &[Q64Ext],
+        r_i: usize,
+        out0: &mut [Q64Ext; R128_D],
+        out1: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_stage_zs_col_i32_b16_avx512(col, eq_poly, r_i, out0, out1);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (col, eq_poly, r_i, out0, out1);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_stage_zs_col_i16(
+        self,
+        col: &[i16],
+        eq_poly: &[Q64Ext],
+        r_i: usize,
+        out: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_stage_zs_col_i16_avx512(col, eq_poly, r_i, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (col, eq_poly, r_i, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_stage_zs_col_i8(
+        self,
+        col: &[i8],
+        eq_poly: &[Q64Ext],
+        r_i: usize,
+        out: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_stage_zs_col_i8_avx512(col, eq_poly, r_i, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (col, eq_poly, r_i, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_crt2_to_q_128(
+        self,
+        r0: &[u64; R128_D],
+        r1: &[u64; R128_D],
+        dst: &mut [u64; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_crt2_to_q_128_avx512(r0, r1, dst);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (r0, r1, dst);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_crt3_to_q_128(
+        self,
+        r0: &[u64; R128_D],
+        r1: &[u64; R128_D],
+        r2: &[u64; R128_D],
+        dst: &mut [u64; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_crt3_to_q_128_avx512(r0, r1, r2, dst);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (r0, r1, r2, dst);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_crt3_to_q64ext_128(
+        self,
+        c0: &[[u64; R128_D]; 3],
+        c1: &[[u64; R128_D]; 3],
+        dst: &mut [Q64Ext],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_crt3_to_q64ext_128_avx512(c0, c1, dst);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (c0, c1, dst);
+            match self._never {}
+        }
+    }
+
+    #[inline]
     pub fn q64_flat_gen_poly_ifma(
         self,
-        k0: u64,
-        k1: u64,
+        rk: &[[u8; 16]; 11],
         row_k: usize,
         j: usize,
         plans: &[IfmaNttPlan128; 3],
@@ -623,12 +827,53 @@ impl Avx512IfmaToken {
         out: &mut [[u64; R128_D]; 3],
     ) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_gen_poly_ifma_avx512(k0, k1, row_k, j, plans, n_primes, out);
+        {
+            if has_avx512_ifma_vaes() {
+                unsafe {
+                    x86::q64_flat_gen_poly_ifma_vaes512(rk, row_k, j, plans, n_primes, out);
+                }
+                return;
+            }
+            let mut raw = [0u64; R128_D];
+            crate::aes128::Aes128Key { rk: *rk }.gen_poly_q64(row_k, j, &mut raw);
+            unsafe {
+                x86::q64_flat_poly_to_ifma_ntt_avx512(&raw, plans, n_primes, out);
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (k0, k1, row_k, j, plans, n_primes, out);
+            let _ = (rk, row_k, j, plans, n_primes, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q64_flat_gen_adj_ifma(
+        self,
+        rk: &[[u8; 16]; 11],
+        row_k: usize,
+        j: usize,
+        plans: &[IfmaNttPlan128; 3],
+        out: &mut [[u64; R128_D]; 3],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx512_ifma_vaes() {
+                unsafe {
+                    x86::q64_flat_gen_adj_ifma_vaes512(rk, row_k, j, plans, out);
+                }
+                return;
+            }
+            let mut raw = [0u64; R128_D];
+            crate::aes128::Aes128Key { rk: *rk }.gen_poly_q64(row_k, j, &mut raw);
+            let adj = crate::field::q64::negacyclic_adjoint_poly_q(&raw);
+            unsafe {
+                x86::q64_flat_poly_to_ifma_ntt_avx512(&adj, plans, 3, out);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (rk, row_k, j, plans, out);
             match self._never {}
         }
     }
@@ -636,20 +881,39 @@ impl Avx512IfmaToken {
     #[inline]
     pub fn q64_flat_stream_comb_ifma(
         self,
-        k0: u64,
-        k1: u64,
+        rk: &[[u8; 16]; 11],
         row_k: usize,
         j_start: usize,
         eq_slice: &[Q64Ext],
         out: &mut [Q64Ext; R128_D],
     ) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_stream_comb_ifma_avx512(k0, k1, row_k, j_start, eq_slice, out);
+        {
+            if has_avx512_ifma_vaes() {
+                unsafe {
+                    x86::q64_flat_stream_comb_ifma_vaes512(rk, row_k, j_start, eq_slice, out);
+                }
+                return;
+            }
+            let aes = crate::aes128::Aes128Key { rk: *rk };
+            let mut acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
+            let mut poly = [0u64; R128_D];
+            for (dj, &ej) in eq_slice.iter().enumerate() {
+                if ej.c0 == 0 && ej.c1 == 0 {
+                    continue;
+                }
+                aes.gen_poly_q64(row_k, j_start + dj, &mut poly);
+                for i in 0..R128_D {
+                    acc[i].add_scaled_u64(ej, poly[i]);
+                }
+            }
+            for i in 0..R128_D {
+                out[i] = acc[i].finalize();
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (k0, k1, row_k, j_start, eq_slice, out);
+            let _ = (rk, row_k, j_start, eq_slice, out);
             match self._never {}
         }
     }
@@ -658,8 +922,7 @@ impl Avx512IfmaToken {
     #[allow(clippy::too_many_arguments)]
     pub fn q64_flat_stream_comb_ifma_masked(
         self,
-        k0: u64,
-        k1: u64,
+        rk: &[[u8; 16]; 11],
         row_k: usize,
         g_start: usize,
         n_groups: usize,
@@ -669,24 +932,46 @@ impl Avx512IfmaToken {
         out: &mut [Q64Ext; R128_D],
     ) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64_flat_stream_comb_ifma_masked_avx512(
-                k0,
-                k1,
-                row_k,
-                g_start,
-                n_groups,
-                active_in_stride,
-                stride,
-                eq_poly,
-                out,
-            );
+        {
+            if has_avx512_ifma_vaes() {
+                unsafe {
+                    x86::q64_flat_stream_comb_ifma_masked_vaes512(
+                        rk,
+                        row_k,
+                        g_start,
+                        n_groups,
+                        active_in_stride,
+                        stride,
+                        eq_poly,
+                        out,
+                    );
+                }
+                return;
+            }
+            let aes = crate::aes128::Aes128Key { rk: *rk };
+            let mut acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
+            let mut poly = [0u64; R128_D];
+            for g in g_start..(g_start + n_groups) {
+                let j_lo = g * stride;
+                for d in 0..active_in_stride {
+                    let ej = eq_poly[j_lo + d];
+                    if ej.c0 == 0 && ej.c1 == 0 {
+                        continue;
+                    }
+                    aes.gen_poly_q64(row_k, j_lo + d, &mut poly);
+                    for i in 0..R128_D {
+                        acc[i].add_scaled_u64(ej, poly[i]);
+                    }
+                }
+            }
+            for i in 0..R128_D {
+                out[i] = acc[i].finalize();
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (
-                k0,
-                k1,
+                rk,
                 row_k,
                 g_start,
                 n_groups,

@@ -32,13 +32,13 @@ pub const IFMA_PSIS: [u64; 3] = [
 ];
 
 /// Exact CRT constants for signed 2-prime and 3-prime Garner reconstruction into $\Z_{Q_{64}}$.
-const INV_P0_MOD_P1: u64 = 1_125_822_748_115_521;
-const INV_P0P1_MOD_P2: u64 = 939_692_237_027_530;
-const P0P1: u128 = (IFMA_P0 as u128) * (IFMA_P1 as u128);
-const HALF_P0P1: u128 = (P0P1 - 1) / 2;
-const HALF_P2: u64 = (IFMA_P2 - 1) / 2;
-const P0P1_MOD_Q: u64 = 16_431_387_294_939_723_915;
-const P0P1P2_MOD_Q: u64 = 11_387_292_948_744_221_726;
+pub(crate) const INV_P0_MOD_P1: u64 = 1_125_822_748_115_521;
+pub(crate) const INV_P0P1_MOD_P2: u64 = 939_692_237_027_530;
+pub(crate) const P0P1: u128 = (IFMA_P0 as u128) * (IFMA_P1 as u128);
+pub(crate) const HALF_P0P1: u128 = (P0P1 - 1) / 2;
+pub(crate) const HALF_P2: u64 = (IFMA_P2 - 1) / 2;
+pub(crate) const P0P1_MOD_Q: u64 = 16_431_387_294_939_723_915;
+pub(crate) const P0P1P2_MOD_Q: u64 = 11_387_292_948_744_221_726;
 
 #[inline(always)]
 fn mod_pow_u64(mut base: u64, mut exp: u64, p: u64) -> u64 {

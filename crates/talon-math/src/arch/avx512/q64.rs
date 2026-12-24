@@ -1471,135 +1471,271 @@ pub unsafe fn fold_one_hot_i32_avx512(
     }
 }
 
-/// 8-wide AVX-512 SplitMix64 -> canonical `F_{q64}` generator (`r < Q64_P`),
-/// matching `FlatStreamKey::gen_poly` bit-for-bit (with exact scalar rejection fallback).
+/// Load 11 FIPS-197 AES-128 round keys broadcast across all four 128-bit lanes of ZMM registers.
 #[inline]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn splitmix64_q64_x8(st: __m512i, k1: u64) -> __m512i {
+#[target_feature(enable = "avx512f")]
+unsafe fn load_vaes512_rks(rk: &[[u8; 16]; 11]) -> [__m512i; 11] {
     unsafe {
-        let m1 = _mm512_set1_epi64(0xbf58476d1ce4e5b9u64 as i64);
-        let m2 = _mm512_set1_epi64(0x94d049bb133111ebu64 as i64);
-        let vq = _mm512_set1_epi64(Q64_P as i64);
-        let z0 = _mm512_mullo_epi64(_mm512_xor_si512(st, _mm512_srli_epi64(st, 30)), m1);
-        let z1 = _mm512_mullo_epi64(_mm512_xor_si512(z0, _mm512_srli_epi64(z0, 27)), m2);
-        let r = _mm512_xor_si512(z1, _mm512_srli_epi64(z1, 31));
-        let bad = _mm512_cmpge_epu64_mask(r, vq);
-        if bad == 0 {
-            return r;
+        let mut vrk = [_mm512_setzero_si512(); 11];
+        for r in 0..11 {
+            vrk[r] = _mm512_broadcast_i32x4(_mm_loadu_si128(rk[r].as_ptr() as *const __m128i));
         }
-        let mut st_arr = [0u64; 8];
+        vrk
+    }
+}
+
+/// Cold-path exact `< Q64_P` rejection retry for one ZMM (`4` AES blocks = `8` `u64` lanes).
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn vaes512_fix_bad_lanes(
+    st: __m512i,
+    ctr: __m512i,
+    rk: &[[u8; 16]; 11],
+    vq: __m512i,
+) -> __m512i {
+    unsafe {
+        let bad = _mm512_cmpge_epu64_mask(st, vq);
+        if bad == 0 {
+            return st;
+        }
+        let mut ctr_arr = [0u64; 8];
         let mut r_arr = [0u64; 8];
-        _mm512_storeu_si512(st_arr.as_mut_ptr() as *mut __m512i, st);
-        _mm512_storeu_si512(r_arr.as_mut_ptr() as *mut __m512i, r);
-        for lane in 0..8 {
+        _mm512_storeu_si512(ctr_arr.as_mut_ptr() as *mut __m512i, ctr);
+        _mm512_storeu_si512(r_arr.as_mut_ptr() as *mut __m512i, st);
+        let aes = crate::aes128::Aes128Key { rk: *rk };
+        for lane in 0..8usize {
             if ((bad >> lane) & 1) != 0 {
-                let mut cur = st_arr[lane].wrapping_add(k1);
-                r_arr[lane] = loop {
-                    let mut z = cur;
-                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                    let cand = z ^ (z >> 31);
-                    if cand < Q64_P {
-                        break cand;
-                    }
-                    cur = cur.wrapping_add(k1);
-                };
+                r_arr[lane] = aes.retry_q64_lane(ctr_arr[lane & !1], lane & 1);
             }
         }
         _mm512_loadu_si512(r_arr.as_ptr() as *const __m512i)
     }
 }
 
-/// 8-wide AVX-512 flat Ajtai polynomial generator: fills `out[0..128]` with canonical
-/// `< Q64_P` coefficients bit-exact with `FlatStreamKey::gen_poly(row_k, j)`.
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn q64_flat_gen_poly_avx512(
-    k0: u64,
-    k1: u64,
+/// 2-ZMM interleaved VAES-512 encryption of `(ctr_a, ctr_b)` (`8` AES blocks = `16` `< Q64_P` `u64`s).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,vaes")]
+unsafe fn vaes512_ctr2_q64_x16(
+    ctr_a: __m512i,
+    ctr_b: __m512i,
+    vrk: &[__m512i; 11],
+    rk: &[[u8; 16]; 11],
+    vq: __m512i,
+) -> (__m512i, __m512i) {
+    unsafe {
+        let mut sa = _mm512_xor_si512(ctr_a, vrk[0]);
+        let mut sb = _mm512_xor_si512(ctr_b, vrk[0]);
+        for kr in &vrk[1..10] {
+            sa = _mm512_aesenc_epi128(sa, *kr);
+            sb = _mm512_aesenc_epi128(sb, *kr);
+        }
+        sa = _mm512_aesenclast_epi128(sa, vrk[10]);
+        sb = _mm512_aesenclast_epi128(sb, vrk[10]);
+        let bad = _mm512_cmpge_epu64_mask(sa, vq) | _mm512_cmpge_epu64_mask(sb, vq);
+        if bad != 0 {
+            sa = vaes512_fix_bad_lanes(sa, ctr_a, rk, vq);
+            sb = vaes512_fix_bad_lanes(sb, ctr_b, rk, vq);
+        }
+        (sa, sb)
+    }
+}
+
+/// 4-ZMM interleaved VAES-512 encryption of 16 AES blocks (`32` `< Q64_P` `u64`s), hiding VAES latency.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,vaes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn vaes512_ctr4_q64_x32(
+    c0: __m512i,
+    c1: __m512i,
+    c2: __m512i,
+    c3: __m512i,
+    vrk: &[__m512i; 11],
+    rk: &[[u8; 16]; 11],
+    vq: __m512i,
+) -> (__m512i, __m512i, __m512i, __m512i) {
+    unsafe {
+        let mut s0 = _mm512_xor_si512(c0, vrk[0]);
+        let mut s1 = _mm512_xor_si512(c1, vrk[0]);
+        let mut s2 = _mm512_xor_si512(c2, vrk[0]);
+        let mut s3 = _mm512_xor_si512(c3, vrk[0]);
+        for kr in &vrk[1..10] {
+            s0 = _mm512_aesenc_epi128(s0, *kr);
+            s1 = _mm512_aesenc_epi128(s1, *kr);
+            s2 = _mm512_aesenc_epi128(s2, *kr);
+            s3 = _mm512_aesenc_epi128(s3, *kr);
+        }
+        s0 = _mm512_aesenclast_epi128(s0, vrk[10]);
+        s1 = _mm512_aesenclast_epi128(s1, vrk[10]);
+        s2 = _mm512_aesenclast_epi128(s2, vrk[10]);
+        s3 = _mm512_aesenclast_epi128(s3, vrk[10]);
+        let bad = _mm512_cmpge_epu64_mask(s0, vq)
+            | _mm512_cmpge_epu64_mask(s1, vq)
+            | _mm512_cmpge_epu64_mask(s2, vq)
+            | _mm512_cmpge_epu64_mask(s3, vq);
+        if bad != 0 {
+            s0 = vaes512_fix_bad_lanes(s0, c0, rk, vq);
+            s1 = vaes512_fix_bad_lanes(s1, c1, rk, vq);
+            s2 = vaes512_fix_bad_lanes(s2, c2, rk, vq);
+            s3 = vaes512_fix_bad_lanes(s3, c3, rk, vq);
+        }
+        (s0, s1, s2, s3)
+    }
+}
+
+/// 4-way interleaved x86-64 AES-NI fallback generator (`128` `< Q64_P` coefficients, bit-exact with FIPS-197).
+#[target_feature(enable = "aes")]
+pub unsafe fn q64_flat_gen_poly_aesni(
+    rk: &[[u8; 16]; 11],
     row_k: usize,
     j: usize,
     out: &mut [u64; R128_D],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
+    let base_lo = ((row_k as u64) << 40) | ((j as u64) << 6);
     unsafe {
-        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
-        let mut st_init = [0u64; 8];
-        for lane in 0..8u64 {
-            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
+        let mut rks = [_mm_setzero_si128(); 11];
+        for r in 0..11 {
+            rks[r] = _mm_loadu_si128(rk[r].as_ptr() as *const __m128i);
         }
-        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
-        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
+        let aes = crate::aes128::Aes128Key { rk: *rk };
         let dst = out.as_mut_ptr();
-        for blk in 0..(R128_D / 8) {
-            let r = splitmix64_q64_x8(st, k1);
-            _mm512_storeu_si512(dst.add(blk * 8) as *mut __m512i, r);
-            st = _mm512_add_epi64(st, vstep);
+        for g in 0..16u64 {
+            let b = g * 4;
+            let mut s0 = _mm_xor_si128(_mm_set_epi64x(0, (base_lo | b) as i64), rks[0]);
+            let mut s1 = _mm_xor_si128(_mm_set_epi64x(0, (base_lo | (b + 1)) as i64), rks[0]);
+            let mut s2 = _mm_xor_si128(_mm_set_epi64x(0, (base_lo | (b + 2)) as i64), rks[0]);
+            let mut s3 = _mm_xor_si128(_mm_set_epi64x(0, (base_lo | (b + 3)) as i64), rks[0]);
+            for kr in &rks[1..10] {
+                s0 = _mm_aesenc_si128(s0, *kr);
+                s1 = _mm_aesenc_si128(s1, *kr);
+                s2 = _mm_aesenc_si128(s2, *kr);
+                s3 = _mm_aesenc_si128(s3, *kr);
+            }
+            s0 = _mm_aesenclast_si128(s0, rks[10]);
+            s1 = _mm_aesenclast_si128(s1, rks[10]);
+            s2 = _mm_aesenclast_si128(s2, rks[10]);
+            s3 = _mm_aesenclast_si128(s3, rks[10]);
+            let off = (b * 2) as usize;
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, s0);
+            _mm_storeu_si128(dst.add(off + 2) as *mut __m128i, s1);
+            _mm_storeu_si128(dst.add(off + 4) as *mut __m128i, s2);
+            _mm_storeu_si128(dst.add(off + 6) as *mut __m128i, s3);
+            for lane in 0..8usize {
+                if out[off + lane] >= Q64_P {
+                    out[off + lane] =
+                        aes.retry_q64_lane(base_lo | (b + (lane as u64 / 2)), lane & 1);
+                }
+            }
         }
     }
 }
 
-/// 8-wide AVX-512 doubled flat Ajtai generator: fills `out[0..256]` with `[-A[row_k, j] || +A[row_k, j]]`
-/// bit-exact with `FlatStreamKey::gen_poly_ext(row_k, j)`.
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn q64_flat_gen_poly_ext_avx512(
-    k0: u64,
-    k1: u64,
+/// 4-ZMM interleaved VAES-512 flat Ajtai polynomial generator: fills `out[0..128]` with canonical
+/// `< Q64_P` coefficients bit-exact with `Aes128Key::gen_poly_q64_scalar(row_k, j)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,vaes")]
+pub unsafe fn q64_flat_gen_poly_vaes512(
+    rk: &[[u8; 16]; 11],
+    row_k: usize,
+    j: usize,
+    out: &mut [u64; R128_D],
+) {
+    unsafe {
+        let vrk = load_vaes512_rks(rk);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let base_lo = ((row_k as u64) << 40) | ((j as u64) << 6);
+        let step4 = _mm512_setr_epi64(4, 0, 4, 0, 4, 0, 4, 0);
+        let step16 = _mm512_setr_epi64(16, 0, 16, 0, 16, 0, 16, 0);
+        let mut c0 = _mm512_setr_epi64(
+            base_lo as i64,
+            0,
+            (base_lo | 1) as i64,
+            0,
+            (base_lo | 2) as i64,
+            0,
+            (base_lo | 3) as i64,
+            0,
+        );
+        let mut c1 = _mm512_add_epi64(c0, step4);
+        let mut c2 = _mm512_add_epi64(c1, step4);
+        let mut c3 = _mm512_add_epi64(c2, step4);
+        let dst = out.as_mut_ptr();
+        for g in 0..4usize {
+            let (r0, r1, r2, r3) = vaes512_ctr4_q64_x32(c0, c1, c2, c3, &vrk, rk, vq);
+            let off = g * 32;
+            _mm512_storeu_si512(dst.add(off) as *mut __m512i, r0);
+            _mm512_storeu_si512(dst.add(off + 8) as *mut __m512i, r1);
+            _mm512_storeu_si512(dst.add(off + 16) as *mut __m512i, r2);
+            _mm512_storeu_si512(dst.add(off + 24) as *mut __m512i, r3);
+            c0 = _mm512_add_epi64(c0, step16);
+            c1 = _mm512_add_epi64(c1, step16);
+            c2 = _mm512_add_epi64(c2, step16);
+            c3 = _mm512_add_epi64(c3, step16);
+        }
+    }
+}
+
+/// 4-ZMM interleaved VAES-512 doubled flat Ajtai generator: fills `out[0..256]` with `[-A || +A]`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,vaes")]
+pub unsafe fn q64_flat_gen_poly_ext_vaes512(
+    rk: &[[u8; 16]; 11],
     row_k: usize,
     j: usize,
     out: &mut [u64; 2 * R128_D],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
     unsafe {
-        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
-        let mut st_init = [0u64; 8];
-        for lane in 0..8u64 {
-            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
-        }
-        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
-        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
+        let vrk = load_vaes512_rks(rk);
         let vq = _mm512_set1_epi64(Q64_P as i64);
         let zero = _mm512_setzero_si512();
+        let base_lo = ((row_k as u64) << 40) | ((j as u64) << 6);
+        let step4 = _mm512_setr_epi64(4, 0, 4, 0, 4, 0, 4, 0);
+        let step16 = _mm512_setr_epi64(16, 0, 16, 0, 16, 0, 16, 0);
+        let mut c0 = _mm512_setr_epi64(
+            base_lo as i64,
+            0,
+            (base_lo | 1) as i64,
+            0,
+            (base_lo | 2) as i64,
+            0,
+            (base_lo | 3) as i64,
+            0,
+        );
+        let mut c1 = _mm512_add_epi64(c0, step4);
+        let mut c2 = _mm512_add_epi64(c1, step4);
+        let mut c3 = _mm512_add_epi64(c2, step4);
         let dst = out.as_mut_ptr();
-        for blk in 0..(R128_D / 8) {
-            let r = splitmix64_q64_x8(st, k1);
-            let nz = _mm512_cmpneq_epi64_mask(r, zero);
-            let nr = _mm512_mask_sub_epi64(zero, nz, vq, r);
-            _mm512_storeu_si512(dst.add(blk * 8) as *mut __m512i, nr);
-            _mm512_storeu_si512(dst.add(R128_D + blk * 8) as *mut __m512i, r);
-            st = _mm512_add_epi64(st, vstep);
+        for g in 0..4usize {
+            let (r0, r1, r2, r3) = vaes512_ctr4_q64_x32(c0, c1, c2, c3, &vrk, rk, vq);
+            let off = g * 32;
+            for (di, r) in [(0usize, r0), (8, r1), (16, r2), (24, r3)] {
+                let nz = _mm512_cmpneq_epi64_mask(r, zero);
+                let nr = _mm512_mask_sub_epi64(zero, nz, vq, r);
+                _mm512_storeu_si512(dst.add(off + di) as *mut __m512i, nr);
+                _mm512_storeu_si512(dst.add(R128_D + off + di) as *mut __m512i, r);
+            }
+            c0 = _mm512_add_epi64(c0, step16);
+            c1 = _mm512_add_epi64(c1, step16);
+            c2 = _mm512_add_epi64(c2, step16);
+            c3 = _mm512_add_epi64(c3, step16);
         }
     }
 }
 
-/// Fused 8-wide AVX-512IFMA flat Ajtai generator + centered-to-CRT conversion + forward NTT
-/// across `n_primes` (2 or 3) 50-bit IFMA primes in ONE pass over SplitMix64!
+/// Convert a canonical `[u64; 128]` polynomial in `R_q` to `n_primes` centered 50-bit IFMA NTTs.
 #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
-pub unsafe fn q64_flat_gen_poly_ifma_avx512(
-    k0: u64,
-    k1: u64,
-    row_k: usize,
-    j: usize,
+pub unsafe fn q64_flat_poly_to_ifma_ntt_avx512(
+    raw: &[u64; R128_D],
     plans: &[crate::ring::ifma_ntt::IfmaNttPlan128; 3],
     n_primes: usize,
     out: &mut [[u64; R128_D]; 3],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
     const HALF_Q: u64 = (Q64_P - 1) / 2;
     const MASK50: u64 = (1u64 << 50) - 1;
     debug_assert!(n_primes == 2 || n_primes == 3);
     unsafe {
-        let base_idx = ((row_k as u64) << 40) | ((j as u64) << 7);
-        let mut st_init = [0u64; 8];
-        for lane in 0..8u64 {
-            st_init[lane as usize] = k0.wrapping_add((base_idx | lane).wrapping_mul(GAMMA));
-        }
-        let mut st = _mm512_loadu_si512(st_init.as_ptr() as *const __m512i);
-        let vstep = _mm512_set1_epi64((8u64.wrapping_mul(GAMMA)) as i64);
         let vq64 = _mm512_set1_epi64(Q64_P as i64);
         let vhalf_q = _mm512_set1_epi64(HALF_Q as i64);
         let vmask50 = _mm512_set1_epi64(MASK50 as i64);
         let zero = _mm512_setzero_si512();
-
         let vp0 = _mm512_set1_epi64(plans[0].p as i64);
         let vc0 = _mm512_set1_epi64(plans[0].c as i64);
         let vp1 = _mm512_set1_epi64(plans[1].p as i64);
@@ -1619,16 +1755,15 @@ pub unsafe fn q64_flat_gen_poly_ifma_avx512(
             }};
         }
 
+        let rp = raw.as_ptr();
         let p0 = out[0].as_mut_ptr();
         let p1 = out[1].as_mut_ptr();
         let p2 = out[2].as_mut_ptr();
-
-        for blk in 0..(R128_D / 8) {
-            let v = splitmix64_q64_x8(st, k1);
-            st = _mm512_add_epi64(st, vstep);
+        for blk in 0..16usize {
+            let off = blk * 8;
+            let v = _mm512_loadu_si512(rp.add(off) as *const __m512i);
             let is_neg = _mm512_cmpgt_epu64_mask(v, vhalf_q);
             let mag = _mm512_mask_sub_epi64(v, is_neg, vq64, v);
-            let off = blk * 8;
             _mm512_storeu_si512(
                 p0.add(off) as *mut __m512i,
                 map_centered!(mag, is_neg, vp0, vc0),
@@ -1650,35 +1785,88 @@ pub unsafe fn q64_flat_gen_poly_ifma_avx512(
     }
 }
 
-/// Zero-spill AVX-512IFMA (`52+12` `vpmadd52`) seed-streamed flat Ajtai verifier contraction:
-/// computes `out[i] = sum_{dj=0..eq_slice.len()} eq_slice[dj] * A[row_k, j_start + dj][i] (mod Q64_P)`
-/// with zero carry masks, zero stack spills, and L1-hot 1024-element chunking.
-#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
-pub unsafe fn q64_flat_stream_comb_ifma_avx512(
-    k0: u64,
-    k1: u64,
+/// Fused 4-ZMM VAES-512 + centered-to-CRT conversion + AVX-512IFMA forward NTT across `n_primes`!
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
+pub unsafe fn q64_flat_gen_poly_ifma_vaes512(
+    rk: &[[u8; 16]; 11],
+    row_k: usize,
+    j: usize,
+    plans: &[crate::ring::ifma_ntt::IfmaNttPlan128; 3],
+    n_primes: usize,
+    out: &mut [[u64; R128_D]; 3],
+) {
+    unsafe {
+        let mut raw = [0u64; R128_D];
+        q64_flat_gen_poly_vaes512(rk, row_k, j, &mut raw);
+        q64_flat_poly_to_ifma_ntt_avx512(&raw, plans, n_primes, out);
+    }
+}
+
+/// Fused 4-ZMM VAES-512 + negacyclic adjoint + 3-prime centered CRT + IFMA forward NTT
+/// (used in `flat_expand_transpose_*_into_q64`, eliminating scalar adjoint & mod-`p` loops!).
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
+pub unsafe fn q64_flat_gen_adj_ifma_vaes512(
+    rk: &[[u8; 16]; 11],
+    row_k: usize,
+    j: usize,
+    plans: &[crate::ring::ifma_ntt::IfmaNttPlan128; 3],
+    out: &mut [[u64; R128_D]; 3],
+) {
+    unsafe {
+        let mut raw = [0u64; R128_D];
+        q64_flat_gen_poly_vaes512(rk, row_k, j, &mut raw);
+        let mut adj = [0u64; R128_D];
+        adj[0] = raw[0];
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let zero = _mm512_setzero_si512();
+        let rev_idx = _mm512_setr_epi64(7, 6, 5, 4, 3, 2, 1, 0);
+        // `adj[1..128]` = negated reverse of `raw[1..128]`: load 8-element blocks ending at `128 - 8*blk`
+        let rp = raw.as_ptr();
+        let ap = adj.as_mut_ptr();
+        for blk in 0..15usize {
+            let src_lo = R128_D - 8 - blk * 8;
+            let v = _mm512_loadu_si512(rp.add(src_lo) as *const __m512i);
+            let vr = _mm512_permutexvar_epi64(rev_idx, v);
+            let nz = _mm512_cmpneq_epi64_mask(vr, zero);
+            let neg = _mm512_mask_sub_epi64(zero, nz, vq, vr);
+            _mm512_storeu_si512(ap.add(1 + blk * 8) as *mut __m512i, neg);
+        }
+        // Remaining 7 lanes `t in 121..128` -> `raw[7..0]`
+        for t in 121..R128_D {
+            let v = raw[R128_D - t];
+            adj[t] = if v == 0 { 0 } else { Q64_P - v };
+        }
+        q64_flat_poly_to_ifma_ntt_avx512(&adj, plans, 3, out);
+    }
+}
+
+/// Zero-spill AVX-512IFMA + VAES-512 (`52+12` `vpmadd52`) seed-streamed flat Ajtai verifier contraction:
+/// computes `out[i] = sum_{dj=0..eq_slice.len()} eq_slice[dj] * A[row_k, j_start + dj][i] (mod Q64_P)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
+pub unsafe fn q64_flat_stream_comb_ifma_vaes512(
+    rk: &[[u8; 16]; 11],
     row_k: usize,
     j_start: usize,
     eq_slice: &[Q64Ext],
     out: &mut [Q64Ext; R128_D],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
     const MASK52: u64 = (1u64 << 52) - 1;
     const MASK24: u64 = (1u64 << 24) - 1;
     const CHUNK: usize = 1024;
     unsafe {
+        let vrk = load_vaes512_rks(rk);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
         let zero = _mm512_setzero_si512();
         let one = _mm512_set1_epi64(1);
         let vmask52 = _mm512_set1_epi64(MASK52 as i64);
         let vmask24 = _mm512_set1_epi64(MASK24 as i64);
         let v59 = _mm512_set1_epi64(Q64_C as i64);
         let v3481 = _mm512_set1_epi64((Q64_C * Q64_C) as i64);
-        let vstep_j = _mm512_set1_epi64((128u64.wrapping_mul(GAMMA)) as i64);
+        let vstep_j = _mm512_setr_epi64(64, 0, 64, 0, 64, 0, 64, 0);
 
         let mut acc_c0 = [zero; R128_D / 8];
         let mut acc_c1 = [zero; R128_D / 8];
 
-        // Exact reduction of `s0 + 2^52 * s1 + 2^104 * s2 (mod 2^64 - 59)` for `s2 < 2^35`.
         macro_rules! fold_ifma_q64 {
             ($s0:expr, $s1:expr, $s2:expr) => {{
                 let s1_lo = _mm512_slli_epi64($s1, 52);
@@ -1687,14 +1875,12 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
                 let c0 = _mm512_cmplt_epu64_mask(lo0, $s0);
                 let hi0 = _mm512_mask_add_epi64(s1_hi, c0, s1_hi, one);
 
-                // s2 = s2_lo (< 2^24) + 2^24 * s2_hi (< 2^11)
-                // 2^104 * s2_lo == 2^40 * (59 * s2_lo) (mod q); 2^128 * s2_hi == 3481 * s2_hi (mod q)
                 let s2_lo = _mm512_and_si512($s2, vmask24);
                 let s2_hi = _mm512_srli_epi64($s2, 24);
-                let p59 = _mm512_mul_epu32(s2_lo, v59); // < 59 * 2^24 < 2^30
+                let p59 = _mm512_mul_epu32(s2_lo, v59);
                 let p59_lo = _mm512_slli_epi64(_mm512_and_si512(p59, vmask24), 40);
-                let p59_hi = _mm512_srli_epi64(p59, 24); // < 64
-                let term_hi = _mm512_mul_epu32(s2_hi, v3481); // < 2^23
+                let p59_hi = _mm512_srli_epi64(p59, 24);
+                let term_hi = _mm512_mul_epu32(s2_hi, v3481);
 
                 let lo1 = _mm512_add_epi64(lo0, p59_lo);
                 let c1 = _mm512_cmplt_epu64_mask(lo1, lo0);
@@ -1712,25 +1898,34 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
         while ch_off < eq_slice.len() {
             let ch_len = CHUNK.min(eq_slice.len() - ch_off);
             let ch_eq = &eq_slice[ch_off..ch_off + ch_len];
-            let base_rk_j = ((row_k as u64) << 40) | (((j_start + ch_off) as u64) << 7);
+            let base_lo = ((row_k as u64) << 40) | (((j_start + ch_off) as u64) << 6);
 
             for blk_pair in 0..(R128_D / 16) {
                 let b0 = blk_pair * 2;
                 let b1 = b0 + 1;
-                let i0 = (b0 * 8) as u64;
-                let i1 = (b1 * 8) as u64;
-                let mut st_a_arr = [0u64; 8];
-                let mut st_b_arr = [0u64; 8];
-                for lane in 0..8u64 {
-                    st_a_arr[lane as usize] =
-                        k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
-                    st_b_arr[lane as usize] =
-                        k0.wrapping_add((base_rk_j | (i1 + lane)).wrapping_mul(GAMMA));
-                }
-                let mut st_a = _mm512_loadu_si512(st_a_arr.as_ptr() as *const __m512i);
-                let mut st_b = _mm512_loadu_si512(st_b_arr.as_ptr() as *const __m512i);
+                let blk_a = (b0 * 4) as u64;
+                let blk_b = (b1 * 4) as u64;
+                let mut ctr_a = _mm512_setr_epi64(
+                    (base_lo | blk_a) as i64,
+                    0,
+                    (base_lo | (blk_a + 1)) as i64,
+                    0,
+                    (base_lo | (blk_a + 2)) as i64,
+                    0,
+                    (base_lo | (blk_a + 3)) as i64,
+                    0,
+                );
+                let mut ctr_b = _mm512_setr_epi64(
+                    (base_lo | blk_b) as i64,
+                    0,
+                    (base_lo | (blk_b + 1)) as i64,
+                    0,
+                    (base_lo | (blk_b + 2)) as i64,
+                    0,
+                    (base_lo | (blk_b + 3)) as i64,
+                    0,
+                );
 
-                // Only 12 accumulator ZMMs total (zero stack spills!)
                 let mut a0_s0 = zero;
                 let mut a0_s1 = zero;
                 let mut a0_s2 = zero;
@@ -1751,7 +1946,7 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
                         let e1_lo = _mm512_set1_epi64((ej.c1 & MASK52) as i64);
                         let e1_hi = _mm512_set1_epi64((ej.c1 >> 52) as i64);
 
-                        let va = splitmix64_q64_x8(st_a, k1);
+                        let (va, vb) = vaes512_ctr2_q64_x16(ctr_a, ctr_b, &vrk, rk, vq);
                         let va_lo = _mm512_and_si512(va, vmask52);
                         let va_hi = _mm512_srli_epi64(va, 52);
 
@@ -1771,7 +1966,6 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
                         a1_s2 = _mm512_madd52hi_epu64(a1_s2, va_hi, e1_lo);
                         a1_s2 = _mm512_madd52lo_epu64(a1_s2, va_hi, e1_hi);
 
-                        let vb = splitmix64_q64_x8(st_b, k1);
                         let vb_lo = _mm512_and_si512(vb, vmask52);
                         let vb_hi = _mm512_srli_epi64(vb, 52);
 
@@ -1791,8 +1985,8 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
                         b1_s2 = _mm512_madd52hi_epu64(b1_s2, vb_hi, e1_lo);
                         b1_s2 = _mm512_madd52lo_epu64(b1_s2, vb_hi, e1_hi);
                     }
-                    st_a = _mm512_add_epi64(st_a, vstep_j);
-                    st_b = _mm512_add_epi64(st_b, vstep_j);
+                    ctr_a = _mm512_add_epi64(ctr_a, vstep_j);
+                    ctr_b = _mm512_add_epi64(ctr_b, vstep_j);
                 }
 
                 acc_c0[b0] = q64_add_x8(acc_c0[b0], fold_ifma_q64!(a0_s0, a0_s1, a0_s2));
@@ -1819,14 +2013,11 @@ pub unsafe fn q64_flat_stream_comb_ifma_avx512(
     }
 }
 
-/// Zero-spill AVX-512IFMA (`52+12` `vpmadd52`) masked flat Ajtai verifier contraction over periodic
-/// active groups (`g in g_start .. g_start + n_groups`, active positions `0..active_in_stride` of
-/// each `stride`-wide group), batching up to `1024` active columns per Crandall fold!
-#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+/// Zero-spill AVX-512IFMA + VAES-512 masked flat Ajtai verifier contraction over periodic active groups.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl,vaes")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
-    k0: u64,
-    k1: u64,
+pub unsafe fn q64_flat_stream_comb_ifma_masked_vaes512(
+    rk: &[[u8; 16]; 11],
     row_k: usize,
     g_start: usize,
     n_groups: usize,
@@ -1835,7 +2026,6 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
     eq_poly: &[Q64Ext],
     out: &mut [Q64Ext; R128_D],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
     const MASK52: u64 = (1u64 << 52) - 1;
     const MASK24: u64 = (1u64 << 24) - 1;
     const CHUNK: usize = 1024;
@@ -1844,15 +2034,13 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
         return;
     }
     if active_in_stride > CHUNK {
-        // Fallback: delegate each large group directly to the unmasked IFMA kernel.
         *out = [Q64Ext::ZERO; R128_D];
         let mut tmp = [Q64Ext::ZERO; R128_D];
         for g in g_start..(g_start + n_groups) {
             let j_lo = g * stride;
             unsafe {
-                q64_flat_stream_comb_ifma_avx512(
-                    k0,
-                    k1,
+                q64_flat_stream_comb_ifma_vaes512(
+                    rk,
                     row_k,
                     j_lo,
                     &eq_poly[j_lo..j_lo + active_in_stride],
@@ -1866,16 +2054,19 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
         return;
     }
     let groups_per_chunk = (CHUNK / active_in_stride).max(1);
-    let gap_j = (stride - active_in_stride) as u64;
+    let gap_step = ((stride - active_in_stride) as u64) << 6;
     unsafe {
+        let vrk = load_vaes512_rks(rk);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
         let zero = _mm512_setzero_si512();
         let one = _mm512_set1_epi64(1);
         let vmask52 = _mm512_set1_epi64(MASK52 as i64);
         let vmask24 = _mm512_set1_epi64(MASK24 as i64);
         let v59 = _mm512_set1_epi64(Q64_C as i64);
         let v3481 = _mm512_set1_epi64((Q64_C * Q64_C) as i64);
-        let vstep_j = _mm512_set1_epi64((128u64.wrapping_mul(GAMMA)) as i64);
-        let vstep_gap = _mm512_set1_epi64(((gap_j << 7).wrapping_mul(GAMMA)) as i64);
+        let vstep_j = _mm512_setr_epi64(64, 0, 64, 0, 64, 0, 64, 0);
+        let gs = gap_step as i64;
+        let vstep_gap = _mm512_setr_epi64(gs, 0, gs, 0, gs, 0, gs, 0);
 
         let mut acc_c0 = [zero; R128_D / 8];
         let mut acc_c1 = [zero; R128_D / 8];
@@ -1911,23 +2102,33 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
         while g_off < n_groups {
             let g_cnt = groups_per_chunk.min(n_groups - g_off);
             let g0 = g_start + g_off;
-            let base_rk_j = ((row_k as u64) << 40) | (((g0 * stride) as u64) << 7);
+            let base_lo = ((row_k as u64) << 40) | (((g0 * stride) as u64) << 6);
 
             for blk_pair in 0..(R128_D / 16) {
                 let b0 = blk_pair * 2;
                 let b1 = b0 + 1;
-                let i0 = (b0 * 8) as u64;
-                let i1 = (b1 * 8) as u64;
-                let mut st_a_arr = [0u64; 8];
-                let mut st_b_arr = [0u64; 8];
-                for lane in 0..8u64 {
-                    st_a_arr[lane as usize] =
-                        k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
-                    st_b_arr[lane as usize] =
-                        k0.wrapping_add((base_rk_j | (i1 + lane)).wrapping_mul(GAMMA));
-                }
-                let mut st_a = _mm512_loadu_si512(st_a_arr.as_ptr() as *const __m512i);
-                let mut st_b = _mm512_loadu_si512(st_b_arr.as_ptr() as *const __m512i);
+                let blk_a = (b0 * 4) as u64;
+                let blk_b = (b1 * 4) as u64;
+                let mut ctr_a = _mm512_setr_epi64(
+                    (base_lo | blk_a) as i64,
+                    0,
+                    (base_lo | (blk_a + 1)) as i64,
+                    0,
+                    (base_lo | (blk_a + 2)) as i64,
+                    0,
+                    (base_lo | (blk_a + 3)) as i64,
+                    0,
+                );
+                let mut ctr_b = _mm512_setr_epi64(
+                    (base_lo | blk_b) as i64,
+                    0,
+                    (base_lo | (blk_b + 1)) as i64,
+                    0,
+                    (base_lo | (blk_b + 2)) as i64,
+                    0,
+                    (base_lo | (blk_b + 3)) as i64,
+                    0,
+                );
 
                 let mut a0_s0 = zero;
                 let mut a0_s1 = zero;
@@ -1952,7 +2153,7 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
                             let e1_lo = _mm512_set1_epi64((ej.c1 & MASK52) as i64);
                             let e1_hi = _mm512_set1_epi64((ej.c1 >> 52) as i64);
 
-                            let va = splitmix64_q64_x8(st_a, k1);
+                            let (va, vb) = vaes512_ctr2_q64_x16(ctr_a, ctr_b, &vrk, rk, vq);
                             let va_lo = _mm512_and_si512(va, vmask52);
                             let va_hi = _mm512_srli_epi64(va, 52);
 
@@ -1972,7 +2173,6 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
                             a1_s2 = _mm512_madd52hi_epu64(a1_s2, va_hi, e1_lo);
                             a1_s2 = _mm512_madd52lo_epu64(a1_s2, va_hi, e1_hi);
 
-                            let vb = splitmix64_q64_x8(st_b, k1);
                             let vb_lo = _mm512_and_si512(vb, vmask52);
                             let vb_hi = _mm512_srli_epi64(vb, 52);
 
@@ -1992,11 +2192,11 @@ pub unsafe fn q64_flat_stream_comb_ifma_masked_avx512(
                             b1_s2 = _mm512_madd52hi_epu64(b1_s2, vb_hi, e1_lo);
                             b1_s2 = _mm512_madd52lo_epu64(b1_s2, vb_hi, e1_hi);
                         }
-                        st_a = _mm512_add_epi64(st_a, vstep_j);
-                        st_b = _mm512_add_epi64(st_b, vstep_j);
+                        ctr_a = _mm512_add_epi64(ctr_a, vstep_j);
+                        ctr_b = _mm512_add_epi64(ctr_b, vstep_j);
                     }
-                    st_a = _mm512_add_epi64(st_a, vstep_gap);
-                    st_b = _mm512_add_epi64(st_b, vstep_gap);
+                    ctr_a = _mm512_add_epi64(ctr_a, vstep_gap);
+                    ctr_b = _mm512_add_epi64(ctr_b, vstep_gap);
                 }
 
                 acc_c0[b0] = q64_add_x8(acc_c0[b0], fold_ifma_q64_m!(a0_s0, a0_s1, a0_s2));
@@ -2049,25 +2249,24 @@ pub unsafe fn q64ext_mul_scalar_64_avx512(
     }
 }
 
-/// Fused 8-wide AVX-512 seed-streamed flat Ajtai verifier contraction over `R_q` (non-IFMA fallback,
-/// 1 block at a time for zero register spills).
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-pub unsafe fn q64_flat_stream_comb_avx512(
-    k0: u64,
-    k1: u64,
+/// Fused 8-wide VAES-512 seed-streamed flat Ajtai verifier contraction over `R_q` (non-IFMA fallback).
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,vaes")]
+pub unsafe fn q64_flat_stream_comb_vaes512(
+    rk: &[[u8; 16]; 11],
     row_k: usize,
     j_start: usize,
     eq_slice: &[Q64Ext],
     out: &mut [Q64Ext; R128_D],
 ) {
-    const GAMMA: u64 = 0x9e3779b97f4a7c15;
     debug_assert!(eq_slice.len() <= 65536);
     unsafe {
+        let vrk = load_vaes512_rks(rk);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
         let zero = _mm512_setzero_si512();
         let one = _mm512_set1_epi64(1);
         let v59 = _mm512_set1_epi64(Q64_C as i64);
         let v3481 = _mm512_set1_epi64((Q64_C * Q64_C) as i64);
-        let vstep_j = _mm512_set1_epi64((128u64.wrapping_mul(GAMMA)) as i64);
+        let vstep_j = _mm512_setr_epi64(64, 0, 64, 0, 64, 0, 64, 0);
         let mut c0_buf = [0u64; R128_D];
         let mut c1_buf = [0u64; R128_D];
 
@@ -2098,15 +2297,19 @@ pub unsafe fn q64_flat_stream_comb_avx512(
             }};
         }
 
-        let base_rk_j = ((row_k as u64) << 40) | ((j_start as u64) << 7);
+        let base_lo = ((row_k as u64) << 40) | ((j_start as u64) << 6);
         for blk in 0..(R128_D / 8) {
-            let i0 = (blk * 8) as u64;
-            let mut st_arr = [0u64; 8];
-            for lane in 0..8u64 {
-                st_arr[lane as usize] =
-                    k0.wrapping_add((base_rk_j | (i0 + lane)).wrapping_mul(GAMMA));
-            }
-            let mut st = _mm512_loadu_si512(st_arr.as_ptr() as *const __m512i);
+            let b0 = (blk * 4) as u64;
+            let mut ctr = _mm512_setr_epi64(
+                (base_lo | b0) as i64,
+                0,
+                (base_lo | (b0 + 1)) as i64,
+                0,
+                (base_lo | (b0 + 2)) as i64,
+                0,
+                (base_lo | (b0 + 3)) as i64,
+                0,
+            );
 
             let mut ll0 = zero;
             let mut cll0 = zero;
@@ -2128,7 +2331,14 @@ pub unsafe fn q64_flat_stream_comb_avx512(
                     let e1_lo = _mm512_set1_epi64((ej.c1 & 0xFFFF_FFFF) as i64);
                     let e1_hi = _mm512_set1_epi64((ej.c1 >> 32) as i64);
 
-                    let va = splitmix64_q64_x8(st, k1);
+                    let mut va = _mm512_xor_si512(ctr, vrk[0]);
+                    for kr in &vrk[1..10] {
+                        va = _mm512_aesenc_epi128(va, *kr);
+                    }
+                    va = _mm512_aesenclast_epi128(va, vrk[10]);
+                    if _mm512_cmpge_epu64_mask(va, vq) != 0 {
+                        va = vaes512_fix_bad_lanes(va, ctr, rk, vq);
+                    }
                     let va_hi = _mm512_srli_epi64(va, 32);
                     lazy_mac_limb!(ll0, cll0, _mm512_mul_epu32(va, e0_lo));
                     lazy_mac_limb!(md0, cmd0, _mm512_mul_epu32(va, e0_hi));
@@ -2139,7 +2349,7 @@ pub unsafe fn q64_flat_stream_comb_avx512(
                     lazy_mac_limb!(md1, cmd1, _mm512_mul_epu32(va_hi, e1_lo));
                     lazy_mac_limb!(hh1, chh1, _mm512_mul_epu32(va_hi, e1_hi));
                 }
-                st = _mm512_add_epi64(st, vstep_j);
+                ctr = _mm512_add_epi64(ctr, vstep_j);
             }
 
             let r0 = fold_lazy_q64!(ll0, cll0, md0, cmd0, hh0, chh0);

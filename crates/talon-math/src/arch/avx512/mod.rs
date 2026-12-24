@@ -39,6 +39,32 @@ pub fn has_avx512_ifma() -> bool {
     }
 }
 
+/// Runtime check for AVX-512F/DQ/VL + VAES (`_mm512_aesenc_epi128`, AMD Zen 4/5, Intel Ice Lake+).
+#[inline]
+pub fn has_avx512_vaes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx512_q64() && std::arch::is_x86_feature_detected!("vaes")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Runtime check for combined AVX-512IFMA + VAES-512.
+#[inline]
+pub fn has_avx512_ifma_vaes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx512_ifma() && std::arch::is_x86_feature_detected!("vaes")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub mod dispatch;
 pub use dispatch::{Avx512BwToken, Avx512IfmaToken, Avx512Q64Token, S648MontParamsRef};
 
@@ -611,18 +637,7 @@ mod tests {
             }
             assert_eq!(ax_acc, ax_ref, "q64ext_axpy_slice_avx512 mismatch");
 
-            // 8. Flat AVX-512 gen_poly / gen_poly_ext / gen_poly_ifma + IFMA/non-IFMA stream comb bit-exactness!
-            let inv_sm64 = |mut z: u64| -> u64 {
-                z ^= z >> 31;
-                z ^= z >> 62;
-                z = z.wrapping_mul(0x319642b2d24d8ec3);
-                z ^= z >> 27;
-                z ^= z >> 54;
-                z = z.wrapping_mul(0x96de1b173f119089);
-                z ^= z >> 30;
-                z ^= z >> 60;
-                z
-            };
+            // 8. Flat VAES-512 / AES-NI gen_poly / gen_poly_ext / gen_poly_ifma / gen_adj_ifma + stream comb bit-exactness!
             // Cross the 1024-element IFMA chunk boundary + include edge values (0, Q64_P-1)!
             let eq_stream: Vec<Q64Ext> = (0..1300)
                 .map(|j| {
@@ -641,100 +656,120 @@ mod tests {
                     }
                 })
                 .collect();
-            let k1_s = prng.next_u64() | 1;
             let row_k = 3usize;
             let j_start = 17usize;
-            let base_idx = ((row_k as u64) << 40) | ((j_start as u64) << 7);
-            // Force lane 0 of j_start to hit `u64::MAX >= Q64_P` so rejection fallback is tested!
-            let k0_reject =
-                inv_sm64(u64::MAX).wrapping_sub(base_idx.wrapping_mul(0x9e3779b97f4a7c15));
             let ifma_test = crate::ring::ifma_ntt::IfmaCrtNtt128::new();
-            for &k0_s in &[prng.next_u64(), k0_reject] {
+            let mut key_bytes = [0u8; 16];
+            for b in &mut key_bytes {
+                *b = (prng.next_u64() & 0xff) as u8;
+            }
+            let aes_key = crate::aes128::Aes128Key::new(key_bytes);
+            let mut ref_poly = [0u64; R128_D];
+            aes_key.gen_poly_q64_scalar(row_k, j_start, &mut ref_poly);
+
+            if super::has_avx512_vaes() {
                 let mut got_poly = [0u64; R128_D];
                 let mut got_ext = [0u64; 2 * R128_D];
-                q64_flat_gen_poly_avx512(k0_s, k1_s, row_k, j_start, &mut got_poly);
-                q64_flat_gen_poly_ext_avx512(k0_s, k1_s, row_k, j_start, &mut got_ext);
-
+                q64_flat_gen_poly_vaes512(&aes_key.rk, row_k, j_start, &mut got_poly);
+                q64_flat_gen_poly_ext_vaes512(&aes_key.rk, row_k, j_start, &mut got_ext);
+                assert_eq!(got_poly, ref_poly, "q64_flat_gen_poly_vaes512 mismatch");
+                for i in 0..R128_D {
+                    assert_eq!(got_ext[R128_D + i], ref_poly[i]);
+                    assert_eq!(
+                        got_ext[i],
+                        if ref_poly[i] == 0 {
+                            0
+                        } else {
+                            Q64_P - ref_poly[i]
+                        }
+                    );
+                }
                 let mut got_comb = [Q64Ext::ZERO; R128_D];
-                q64_flat_stream_comb_avx512(k0_s, k1_s, row_k, j_start, &eq_stream, &mut got_comb);
+                q64_flat_stream_comb_vaes512(
+                    &aes_key.rk,
+                    row_k,
+                    j_start,
+                    &eq_stream,
+                    &mut got_comb,
+                );
                 let mut got_ifma_comb = [Q64Ext::ZERO; R128_D];
-                if super::has_avx512_ifma() {
-                    q64_flat_stream_comb_ifma_avx512(
-                        k0_s,
-                        k1_s,
+                if super::has_avx512_ifma_vaes() {
+                    q64_flat_stream_comb_ifma_vaes512(
+                        &aes_key.rk,
                         row_k,
                         j_start,
                         &eq_stream,
                         &mut got_ifma_comb,
                     );
                     let mut got_ifma_ntt = [[0u64; R128_D]; 3];
-                    q64_flat_gen_poly_ifma_avx512(
-                        k0_s,
-                        k1_s,
+                    q64_flat_gen_poly_ifma_vaes512(
+                        &aes_key.rk,
                         row_k,
                         j_start,
                         &ifma_test.plans,
                         3,
                         &mut got_ifma_ntt,
                     );
+                    let mut got_adj_ntt = [[0u64; R128_D]; 3];
+                    q64_flat_gen_adj_ifma_vaes512(
+                        &aes_key.rk,
+                        row_k,
+                        j_start,
+                        &ifma_test.plans,
+                        &mut got_adj_ntt,
+                    );
+                    let adj_ref = crate::field::q64::negacyclic_adjoint_poly_q(&ref_poly);
                     for r in 0..3 {
                         let mut exp_p = [0u64; R128_D];
+                        let mut exp_a = [0u64; R128_D];
                         for i in 0..R128_D {
                             exp_p[i] = crate::ring::ifma_ntt::centered_q64_to_ifma_p(
-                                got_poly[i],
+                                ref_poly[i],
+                                ifma_test.plans[r].p,
+                            );
+                            exp_a[i] = crate::ring::ifma_ntt::centered_q64_to_ifma_p(
+                                adj_ref[i],
                                 ifma_test.plans[r].p,
                             );
                         }
                         ifma_ntt128_fwd_avx512(&mut exp_p, &ifma_test.plans[r]);
+                        ifma_ntt128_fwd_avx512(&mut exp_a, &ifma_test.plans[r]);
                         assert_eq!(
                             got_ifma_ntt[r], exp_p,
                             "q64_flat_gen_poly_ifma mismatch r={r}"
                         );
+                        assert_eq!(
+                            got_adj_ntt[r], exp_a,
+                            "q64_flat_gen_adj_ifma mismatch r={r}"
+                        );
                     }
                 }
-
                 let mut ref_acc = [crate::field::q64::Q64ExtAcc::ZERO; R128_D];
+                let mut tmp_p = [0u64; R128_D];
                 for (dj, &ej) in eq_stream.iter().enumerate() {
-                    let j = j_start + dj;
+                    aes_key.gen_poly_q64_scalar(row_k, j_start + dj, &mut tmp_p);
                     for i in 0..R128_D {
-                        let idx = ((row_k as u64) << 40) | ((j as u64) << 7) | (i as u64);
-                        let mut st = k0_s.wrapping_add(idx.wrapping_mul(0x9e3779b97f4a7c15));
-                        let r = loop {
-                            let mut z = st;
-                            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                            let cand = z ^ (z >> 31);
-                            if cand < Q64_P {
-                                break cand;
-                            }
-                            st = st.wrapping_add(k1_s);
-                        };
-                        if dj == 0 {
-                            assert_eq!(got_poly[i], r, "q64_flat_gen_poly mismatch at {i}");
-                            assert_eq!(
-                                got_ext[R128_D + i],
-                                r,
-                                "q64_flat_gen_poly_ext + mismatch at {i}"
-                            );
-                            assert_eq!(
-                                got_ext[i],
-                                if r == 0 { 0 } else { Q64_P - r },
-                                "q64_flat_gen_poly_ext - mismatch at {i}"
-                            );
-                        }
-                        ref_acc[i].add_scaled_u64(ej, r);
+                        ref_acc[i].add_scaled_u64(ej, tmp_p[i]);
                     }
                 }
                 for i in 0..R128_D {
                     let exp = ref_acc[i].finalize();
-                    assert_eq!(got_comb[i], exp, "q64_flat_stream_comb mismatch at {i}");
-                    if super::has_avx512_ifma() {
+                    assert_eq!(
+                        got_comb[i], exp,
+                        "q64_flat_stream_comb_vaes512 mismatch at {i}"
+                    );
+                    if super::has_avx512_ifma_vaes() {
                         assert_eq!(
                             got_ifma_comb[i], exp,
-                            "q64_flat_stream_comb_ifma mismatch at {i}"
+                            "q64_flat_stream_comb_ifma_vaes512 mismatch at {i}"
                         );
                     }
                 }
+            }
+            if std::arch::is_x86_feature_detected!("aes") {
+                let mut got_aesni = [0u64; R128_D];
+                q64_flat_gen_poly_aesni(&aes_key.rk, row_k, j_start, &mut got_aesni);
+                assert_eq!(got_aesni, ref_poly, "q64_flat_gen_poly_aesni mismatch");
             }
         }
     }
@@ -970,7 +1005,7 @@ mod tests {
             }
         }
 
-        // 4c. q64_flat_stream_comb_ifma_masked_avx512 & q64ext_mul_scalar_64_avx512
+        // 4c. q64_flat_stream_comb_ifma_masked_vaes512 & Wave-3 IFMA reduce/CRT/stage-zs kernels
         {
             let stride = 64usize;
             let active = 48usize;
@@ -981,13 +1016,12 @@ mod tests {
                     c1: prng.next_u64() % Q64_P,
                 })
                 .collect();
-            let k0_m = prng.next_u64();
-            let k1_m = prng.next_u64() | 1;
-            if super::has_avx512_ifma() {
+            let aes_m = crate::aes128::Aes128Key::new([0x3Cu8; 16]);
+            if super::has_avx512_ifma_vaes() {
                 let mut got_m = [Q64Ext::ZERO; R128_D];
                 unsafe {
-                    q64_flat_stream_comb_ifma_masked_avx512(
-                        k0_m, k1_m, 2, 3, n_groups, active, stride, &eq_m, &mut got_m,
+                    q64_flat_stream_comb_ifma_masked_vaes512(
+                        &aes_m.rk, 2, 3, n_groups, active, stride, &eq_m, &mut got_m,
                     );
                 }
                 let mut exp_m = [Q64Ext::ZERO; R128_D];
@@ -995,9 +1029,8 @@ mod tests {
                 for g in 3..(3 + n_groups) {
                     let j_lo = g * stride;
                     unsafe {
-                        q64_flat_stream_comb_ifma_avx512(
-                            k0_m,
-                            k1_m,
+                        q64_flat_stream_comb_ifma_vaes512(
+                            &aes_m.rk,
                             2,
                             j_lo,
                             &eq_m[j_lo..j_lo + active],
@@ -1010,8 +1043,257 @@ mod tests {
                 }
                 assert_eq!(
                     got_m, exp_m,
-                    "q64_flat_stream_comb_ifma_masked_avx512 mismatch"
+                    "q64_flat_stream_comb_ifma_masked_vaes512 mismatch"
                 );
+            }
+
+            if super::has_avx512_ifma() {
+                use crate::ring::ifma_ntt::{
+                    IFMA_CS, IFMA_P0, IFMA_P1, IFMA_P2, crt_ifma2_to_q, crt_ifma3_to_q,
+                    reduce_ifma_acc,
+                };
+                // Edge-case test of vectorized ifma_reduce_acc_store_128 + crt2 + crt3
+                let mut lo = [0u64; R128_D];
+                let mut hi = [0u64; R128_D];
+                lo[0] = u64::MAX;
+                hi[0] = (1u64 << 62) - 1;
+                lo[1] = 0;
+                hi[1] = 0;
+                for i in 2..R128_D {
+                    lo[i] = prng.next_u64();
+                    hi[i] = prng.next_u64() & ((1u64 << 62) - 1);
+                }
+                for r in 0..3 {
+                    let p = [IFMA_P0, IFMA_P1, IFMA_P2][r];
+                    let c = IFMA_CS[r];
+                    let mut got_red = [0u64; R128_D];
+                    unsafe { ifma_reduce_acc_store_128_avx512(&lo, &hi, &mut got_red, p, c) };
+                    for i in 0..R128_D {
+                        assert_eq!(
+                            got_red[i],
+                            reduce_ifma_acc(lo[i], hi[i], p, c),
+                            "ifma_reduce_acc_store_128 mismatch r={r} i={i}"
+                        );
+                    }
+                }
+                let r0: [u64; R128_D] = std::array::from_fn(|i| match i {
+                    0 => 0,
+                    1 => IFMA_P0 - 1,
+                    2 => IFMA_P1,
+                    _ => prng.next_u64() % IFMA_P0,
+                });
+                let r1: [u64; R128_D] = std::array::from_fn(|i| match i {
+                    0 => 0,
+                    1 => IFMA_P1 - 1,
+                    2 => 0,
+                    _ => prng.next_u64() % IFMA_P1,
+                });
+                let r2: [u64; R128_D] = std::array::from_fn(|i| match i {
+                    0 => 0,
+                    1 => IFMA_P2 - 1,
+                    2 => (IFMA_P2 - 1) / 2,
+                    _ => prng.next_u64() % IFMA_P2,
+                });
+                let mut got_c2 = [0u64; R128_D];
+                let mut got_c3 = [0u64; R128_D];
+                let mut got_c3_ext = [Q64Ext::ZERO; R128_D];
+                let c0_arr = [r0, r1, r2];
+                let c1_arr = [r2, r0, r1];
+                unsafe {
+                    ifma_crt2_to_q_128_avx512(&r0, &r1, &mut got_c2);
+                    ifma_crt3_to_q_128_avx512(&r0, &r1, &r2, &mut got_c3);
+                    ifma_crt3_to_q64ext_128_avx512(&c0_arr, &c1_arr, &mut got_c3_ext);
+                }
+                for i in 0..R128_D {
+                    assert_eq!(got_c2[i], crt_ifma2_to_q(r0[i], r1[i]), "crt2 mismatch {i}");
+                    assert_eq!(
+                        got_c3[i],
+                        crt_ifma3_to_q(r0[i], r1[i], r2[i]),
+                        "crt3 mismatch {i}"
+                    );
+                    assert_eq!(
+                        got_c3_ext[i],
+                        Q64Ext {
+                            c0: crt_ifma3_to_q(c0_arr[0][i], c0_arr[1][i], c0_arr[2][i]),
+                            c1: crt_ifma3_to_q(c1_arr[0][i], c1_arr[1][i], c1_arr[2][i]),
+                        },
+                        "crt3_ext mismatch {i}"
+                    );
+                }
+
+                // Register-tiled ifma_accum_subtile_avx512 (both 2-col and 1-col paths!)
+                let ifma_sub = crate::ring::ifma_ntt::IfmaCrtNtt128::new();
+                let plan_s = &ifma_sub.plans[0];
+                let sub_cnt = 13usize;
+                let kappa_s = 5usize;
+                let a_plane: Vec<[u64; R128_D]> = (0..sub_cnt * kappa_s)
+                    .map(|_| std::array::from_fn(|_| prng.next_u64() % plan_s.p))
+                    .collect();
+                let x_buf: Vec<[[u64; R128_D]; 2]> = (0..sub_cnt)
+                    .map(|_| {
+                        [
+                            std::array::from_fn(|_| prng.next_u64() % (2 * plan_s.p)),
+                            std::array::from_fn(|_| prng.next_u64() % (2 * plan_s.p)),
+                        ]
+                    })
+                    .collect();
+                let x_nz: Vec<[bool; 2]> = (0..sub_cnt).map(|j| [j % 3 != 0, j % 4 != 1]).collect();
+                let mut acc0_got = vec![[0u64; R128_D]; kappa_s];
+                let mut acc1_got = vec![[0u64; R128_D]; kappa_s];
+                let mut acc_single_got = vec![[0u64; R128_D]; kappa_s];
+                for k in 0..kappa_s {
+                    for i in 0..R128_D {
+                        let init = prng.next_u64() % plan_s.p;
+                        acc0_got[k][i] = init;
+                        acc_single_got[k][i] = init;
+                        acc1_got[k][i] = prng.next_u64() % plan_s.p;
+                    }
+                }
+                let mut acc0_exp = acc0_got.clone();
+                let mut acc1_exp = acc1_got.clone();
+                for k in 0..kappa_s {
+                    for i in 0..R128_D {
+                        let mut s0 = acc0_exp[k][i] as u128;
+                        let mut s1 = acc1_exp[k][i] as u128;
+                        for sdj in 0..sub_cnt {
+                            let av = a_plane[sdj * kappa_s + k][i] as u128;
+                            if x_nz[sdj][0] {
+                                s0 += av * (x_buf[sdj][0][i] as u128);
+                            }
+                            if x_nz[sdj][1] {
+                                s1 += av * (x_buf[sdj][1][i] as u128);
+                            }
+                        }
+                        acc0_exp[k][i] = (s0 % (plan_s.p as u128)) as u64;
+                        acc1_exp[k][i] = (s1 % (plan_s.p as u128)) as u64;
+                    }
+                }
+                unsafe {
+                    ifma_accum_subtile_avx512(
+                        &a_plane,
+                        &x_buf,
+                        &x_nz,
+                        sub_cnt,
+                        kappa_s,
+                        plan_s,
+                        &mut acc0_got,
+                        Some(&mut acc1_got),
+                    );
+                    ifma_accum_subtile_avx512(
+                        &a_plane,
+                        &x_buf,
+                        &x_nz,
+                        sub_cnt,
+                        kappa_s,
+                        plan_s,
+                        &mut acc_single_got,
+                        None,
+                    );
+                }
+                assert_eq!(acc0_got, acc0_exp, "ifma_accum_subtile 2-col col0 mismatch");
+                assert_eq!(acc1_got, acc1_exp, "ifma_accum_subtile 2-col col1 mismatch");
+                assert_eq!(
+                    acc_single_got, acc0_exp,
+                    "ifma_accum_subtile 1-col mismatch"
+                );
+
+                // Fused i32_b16 converter + i16 + i8 converters + stage_zs_col_{i32_b16,i16,i8}
+                let r_rows = 20usize;
+                let mut col_i32: Vec<i32> = (0..r_rows * R128_D)
+                    .map(|_| prng.next_u64() as i32)
+                    .collect();
+                col_i32[0] = i32::MIN;
+                col_i32[1] = i32::MAX;
+                col_i32[2] = -32768;
+                col_i32[3] = 32767;
+                let eq_r: Vec<Q64Ext> = (0..r_rows)
+                    .map(|_| Q64Ext {
+                        c0: prng.next_u64() % Q64_P,
+                        c1: prng.next_u64() % Q64_P,
+                    })
+                    .collect();
+                let mut d0_p = [0u64; R128_D];
+                let mut d1_p = [0u64; R128_D];
+                unsafe {
+                    ifma_i32_b16_to_p_128_avx512(&col_i32[..R128_D], &mut d0_p, &mut d1_p, IFMA_P0);
+                }
+                for i in 0..R128_D {
+                    let rem = col_i32[i] as i64;
+                    let d0 = (rem as u16) as i16 as i64;
+                    let d1 = (rem - d0) >> 16;
+                    assert_eq!(
+                        d0_p[i],
+                        crate::ring::ifma_ntt::i64_small_to_ifma_p(d0, IFMA_P0)
+                    );
+                    assert_eq!(
+                        d1_p[i],
+                        crate::ring::ifma_ntt::i64_small_to_ifma_p(d1, IFMA_P0)
+                    );
+                }
+                let mut z0_got = [Q64Ext::ZERO; R128_D];
+                let mut z1_got = [Q64Ext::ZERO; R128_D];
+                unsafe {
+                    ifma_stage_zs_col_i32_b16_avx512(
+                        &col_i32,
+                        &eq_r,
+                        r_rows,
+                        &mut z0_got,
+                        &mut z1_got,
+                    );
+                }
+                for k in 0..R128_D {
+                    let mut e0 = crate::field::q64::Q64ExtAcc::ZERO;
+                    let mut e1 = crate::field::q64::Q64ExtAcc::ZERO;
+                    for rho in 0..r_rows {
+                        let rem = col_i32[rho * R128_D + k] as i64;
+                        let d0 = (rem as u16) as i16 as i64;
+                        let d1 = (rem - d0) >> 16;
+                        e0.add_scaled_i64(eq_r[rho], d0);
+                        e1.add_scaled_i64(eq_r[rho], d1);
+                    }
+                    assert_eq!(z0_got[k], e0.finalize(), "zs_i32_b16 z0 mismatch {k}");
+                    assert_eq!(z1_got[k], e1.finalize(), "zs_i32_b16 z1 mismatch {k}");
+                }
+                let col_i16: Vec<i16> = (0..r_rows * R128_D)
+                    .map(|_| prng.next_u64() as i16)
+                    .collect();
+                let mut d16_p = [0u64; R128_D];
+                unsafe { ifma_i16_to_p_128_avx512(&col_i16[..R128_D], &mut d16_p, IFMA_P0) };
+                for i in 0..R128_D {
+                    assert_eq!(
+                        d16_p[i],
+                        crate::ring::ifma_ntt::i64_small_to_ifma_p(col_i16[i] as i64, IFMA_P0)
+                    );
+                }
+                let mut z16_got = [Q64Ext::ZERO; R128_D];
+                unsafe { ifma_stage_zs_col_i16_avx512(&col_i16, &eq_r, r_rows, &mut z16_got) };
+                for k in 0..R128_D {
+                    let mut e = crate::field::q64::Q64ExtAcc::ZERO;
+                    for rho in 0..r_rows {
+                        e.add_scaled_i64(eq_r[rho], col_i16[rho * R128_D + k] as i64);
+                    }
+                    assert_eq!(z16_got[k], e.finalize(), "zs_i16 mismatch {k}");
+                }
+                let col_i8: Vec<i8> = (0..r_rows * R128_D)
+                    .map(|_| prng.next_u64() as i8)
+                    .collect();
+                let mut d8_p = [0u64; R128_D];
+                unsafe { ifma_i8_to_p_128_avx512(&col_i8[..R128_D], &mut d8_p, IFMA_P0) };
+                for i in 0..R128_D {
+                    assert_eq!(
+                        d8_p[i],
+                        crate::ring::ifma_ntt::i64_small_to_ifma_p(col_i8[i] as i64, IFMA_P0)
+                    );
+                }
+                let mut z8_got = [Q64Ext::ZERO; R128_D];
+                unsafe { ifma_stage_zs_col_i8_avx512(&col_i8, &eq_r, r_rows, &mut z8_got) };
+                for k in 0..R128_D {
+                    let mut e = crate::field::q64::Q64ExtAcc::ZERO;
+                    for rho in 0..r_rows {
+                        e.add_scaled_i64(eq_r[rho], col_i8[rho * R128_D + k] as i64);
+                    }
+                    assert_eq!(z8_got[k], e.finalize(), "zs_i8 mismatch {k}");
+                }
             }
 
             let s_q = Q64Ext {
