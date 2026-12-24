@@ -1,6 +1,6 @@
 //! Balanced base-2^8 gadget decomposition and negacyclic convolution helpers over `Q64Ext`.
 
-use talon_math::config::{par_for_chunks_mut, par_map_range};
+use talon_math::config::{num_threads, par_scope};
 use talon_math::field::q64::{
     build_eq_table_q64_lsb, q_inv, q_mul, q_neg, q_to_centered_i64, Q64Ext, Q64ExtAcc, Q64_P,
     R128_D,
@@ -96,28 +96,24 @@ pub const fn gadget_b8_point_ext2() -> ([Q64Ext; 4], Q64Ext) {
 pub fn decompose_q64_poly_b8(vals: &[u64]) -> Vec<i64> {
     let len = vals.len();
     let mut w = vec![0i64; KR_ELL_G * len];
-    if len >= 16_384 {
-        let n_chunks = 64usize.min(len / 4096).max(1);
-        let chunk_sz = len.div_ceil(n_chunks);
-        let chunks: Vec<[Vec<i64>; KR_ELL_G]> = par_map_range(n_chunks, |ci| {
-            let start = ci * chunk_sz;
-            let end = (start + chunk_sz).min(len);
-            let cnt = end.saturating_sub(start);
-            let mut limbs: [Vec<i64>; KR_ELL_G] = std::array::from_fn(|_| vec![0i64; cnt]);
-            for i in 0..cnt {
-                let ds = gadget_decompose_q64_b8(vals[start + i]);
-                for l in 0..KR_ELL_G {
-                    limbs[l][i] = ds[l];
-                }
-            }
-            limbs
-        });
-        par_for_chunks_mut(&mut w, len, |l, dst| {
-            let mut off = 0usize;
-            for ch in &chunks {
-                let sl = &ch[l];
-                dst[off..off + sl.len()].copy_from_slice(sl);
-                off += sl.len();
+    if len >= 16_384 && num_threads() > 1 {
+        let nt = num_threads();
+        let ch = len.div_ceil(nt);
+        let mut it = w.chunks_mut(len);
+        let mut limb_iters: [std::slice::ChunksMut<'_, i64>; KR_ELL_G] =
+            std::array::from_fn(|_| it.next().unwrap().chunks_mut(ch));
+        par_scope(|s| {
+            for v_ch in vals.chunks(ch) {
+                let dsts: [&mut [i64]; KR_ELL_G] =
+                    std::array::from_fn(|l| limb_iters[l].next().unwrap());
+                s.spawn(move || {
+                    for (i, &v) in v_ch.iter().enumerate() {
+                        let ds = gadget_decompose_q64_b8(v);
+                        for l in 0..KR_ELL_G {
+                            dsts[l][i] = ds[l];
+                        }
+                    }
+                });
             }
         });
     } else {
@@ -136,12 +132,36 @@ pub fn decompose_q64_poly_b8(vals: &[u64]) -> Vec<i64> {
 pub fn decompose_q64_ext_poly_b8(vals: &[Q64Ext]) -> Vec<i64> {
     let len = vals.len();
     let mut w = vec![0i64; 2 * KR_ELL_G * len];
-    for (i, &v) in vals.iter().enumerate() {
-        let d0 = gadget_decompose_q64_b8(v.c0);
-        let d1 = gadget_decompose_q64_b8(v.c1);
-        for l in 0..KR_ELL_G {
-            w[l * len + i] = d0[l];
-            w[(KR_ELL_G + l) * len + i] = d1[l];
+    if len >= 16_384 && num_threads() > 1 {
+        let nt = num_threads();
+        let ch = len.div_ceil(nt);
+        let mut it = w.chunks_mut(len);
+        let mut limb_iters: [std::slice::ChunksMut<'_, i64>; 2 * KR_ELL_G] =
+            std::array::from_fn(|_| it.next().unwrap().chunks_mut(ch));
+        par_scope(|s| {
+            for v_ch in vals.chunks(ch) {
+                let dsts: [&mut [i64]; 2 * KR_ELL_G] =
+                    std::array::from_fn(|l| limb_iters[l].next().unwrap());
+                s.spawn(move || {
+                    for (i, &v) in v_ch.iter().enumerate() {
+                        let d0 = gadget_decompose_q64_b8(v.c0);
+                        let d1 = gadget_decompose_q64_b8(v.c1);
+                        for l in 0..KR_ELL_G {
+                            dsts[l][i] = d0[l];
+                            dsts[KR_ELL_G + l][i] = d1[l];
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, &v) in vals.iter().enumerate() {
+            let d0 = gadget_decompose_q64_b8(v.c0);
+            let d1 = gadget_decompose_q64_b8(v.c1);
+            for l in 0..KR_ELL_G {
+                w[l * len + i] = d0[l];
+                w[(KR_ELL_G + l) * len + i] = d1[l];
+            }
         }
     }
     w
@@ -229,6 +249,53 @@ pub(crate) fn eval_eq_bits_q64(r_high: &[Q64Ext], mut idx: usize) -> Q64Ext {
     acc
 }
 
+/// Constant 1-coordinate LSB gadget evaluation point `r_0` and scale factor `C_16`
+/// such that for any 2-limb base-`2^16` decomposed signed 32-bit polynomial `w[l * L + i] = d_l(f[i])`
+/// (`l = 0..2`, `d_0 in [-32768, 32767]`, `d_1 in [-32768, 32768]`):
+/// `w~(r_poly || [r_0]) == C_16 * f~(r_poly)`.
+pub const fn gadget_b16_point_i32() -> (Q64Ext, Q64Ext) {
+    let inv0 = q_inv((1u64 << 16) + 1);
+    let r0 = Q64Ext::from_base(q_mul(1u64 << 16, inv0));
+    let c = Q64Ext::from_base(inv0);
+    (r0, c)
+}
+
+/// Decompose a signed 32-bit polynomial of length `L` into `2 * L` signed 16-bit limbs
+/// (`d_0 in [-32768, 32767]`, `d_1 in [-32768, 32768]`) laid out limb-major
+/// `w[l * L + i] = d_l(vals[i])` (`l = 0..2`), exact over `Z` for every `i32` (`d_0 + 2^16 d_1 == v`)!
+///
+/// Halves witness length and peak RAM relative to 4-byte decomposition while keeping Stage-0
+/// flat Ajtai on the 2-prime AVX-512IFMA path (`stage1_ell_w = 4`, $\ge 128$-bit PQ Core-SVP).
+pub fn decompose_i32_poly_b16(vals: &[i32]) -> Vec<i64> {
+    let len = vals.len();
+    let mut w = vec![0i64; 2 * len];
+    if len >= 16_384 && num_threads() > 1 {
+        let (w0, w1) = w.split_at_mut(len);
+        let nt = num_threads();
+        let ch = len.div_ceil(nt);
+        par_scope(|s| {
+            for ((c0, c1), v_ch) in w0.chunks_mut(ch).zip(w1.chunks_mut(ch)).zip(vals.chunks(ch)) {
+                s.spawn(move || {
+                    for i in 0..v_ch.len() {
+                        let rem = v_ch[i] as i64;
+                        let d0 = (rem as u16) as i16 as i64;
+                        c0[i] = d0;
+                        c1[i] = (rem - d0) >> 16;
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, &v) in vals.iter().enumerate() {
+            let rem = v as i64;
+            let d0 = (rem as u16) as i16 as i64;
+            w[i] = d0;
+            w[len + i] = (rem - d0) >> 16;
+        }
+    }
+    w
+}
+
 /// Constant 2-coordinate LSB gadget evaluation point `(r_0, r_1)` and scale factor `C_32`
 /// such that for any 4-limb base-`2^8` decomposed signed 32-bit polynomial `w[l * L + i] = d_l(f[i])`
 /// (`l = 0..4`): `w~(r_poly || [r_0, r_1]) == C_32 * f~(r_poly)`.
@@ -249,38 +316,47 @@ pub const fn gadget_b8_point_i32() -> ([Q64Ext; 2], Q64Ext) {
 pub fn decompose_i32_poly_b8(vals: &[i32]) -> Vec<i64> {
     let len = vals.len();
     let mut w = vec![0i64; 4 * len];
-    if len >= 16_384 {
-        let n_chunks = 64usize.min(len / 4096).max(1);
-        let chunk_sz = len.div_ceil(n_chunks);
-        let chunks: Vec<[Vec<i64>; 4]> = par_map_range(n_chunks, |ci| {
-            let start = ci * chunk_sz;
-            let end = (start + chunk_sz).min(len);
-            let cnt = end.saturating_sub(start);
-            let mut limbs: [Vec<i64>; 4] = std::array::from_fn(|_| vec![0i64; cnt]);
-            let mut d = [0i64; 4];
-            for i in 0..cnt {
-                decompose_i64_b8(vals[start + i] as i64, 4, &mut d);
-                for l in 0..4 {
-                    limbs[l][i] = d[l];
-                }
-            }
-            limbs
-        });
-        par_for_chunks_mut(&mut w, len, |l, dst| {
-            let mut off = 0usize;
-            for ch in &chunks {
-                let sl = &ch[l];
-                dst[off..off + sl.len()].copy_from_slice(sl);
-                off += sl.len();
+    if len >= 16_384 && num_threads() > 1 {
+        let (w0, rest) = w.split_at_mut(len);
+        let (w1, rest) = rest.split_at_mut(len);
+        let (w2, w3) = rest.split_at_mut(len);
+        let nt = num_threads();
+        let ch = len.div_ceil(nt);
+        par_scope(|s| {
+            for (((c0, c1), (c2, c3)), v_ch) in w0
+                .chunks_mut(ch)
+                .zip(w1.chunks_mut(ch))
+                .zip(w2.chunks_mut(ch).zip(w3.chunks_mut(ch)))
+                .zip(vals.chunks(ch))
+            {
+                s.spawn(move || {
+                    for i in 0..v_ch.len() {
+                        let mut rem = v_ch[i] as i64;
+                        let r0 = (rem as u8) as i8 as i64;
+                        c0[i] = r0;
+                        rem = (rem - r0) >> 8;
+                        let r1 = (rem as u8) as i8 as i64;
+                        c1[i] = r1;
+                        rem = (rem - r1) >> 8;
+                        let r2 = (rem as u8) as i8 as i64;
+                        c2[i] = r2;
+                        c3[i] = (rem - r2) >> 8;
+                    }
+                });
             }
         });
     } else {
-        let mut d = [0i64; 4];
         for (i, &v) in vals.iter().enumerate() {
-            decompose_i64_b8(v as i64, 4, &mut d);
-            for l in 0..4 {
-                w[l * len + i] = d[l];
-            }
+            let mut rem = v as i64;
+            let r0 = (rem as u8) as i8 as i64;
+            w[i] = r0;
+            rem = (rem - r0) >> 8;
+            let r1 = (rem as u8) as i8 as i64;
+            w[len + i] = r1;
+            rem = (rem - r1) >> 8;
+            let r2 = (rem as u8) as i8 as i64;
+            w[2 * len + i] = r2;
+            w[3 * len + i] = (rem - r2) >> 8;
         }
     }
     w

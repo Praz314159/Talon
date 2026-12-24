@@ -33,7 +33,7 @@ const FLAT_TILE_POLYS: usize = 64;
 #[cfg(target_arch = "x86_64")]
 const FLAT_DENSE_TILE_POLYS: usize = 256;
 #[cfg(target_arch = "x86_64")]
-const FLAT_MAX_KAPPA: usize = 8;
+const FLAT_MAX_KAPPA: usize = 12;
 
 /// Compact 16-byte deterministic key generating an unstructured flat uniform matrix
 /// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded SplitMix64 with exact

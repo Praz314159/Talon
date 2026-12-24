@@ -28,9 +28,10 @@ pub use engine::{
 };
 pub use error::VerifyError;
 pub use gadget::{
-    decompose_i32_poly_b8, decompose_i64_b8, decompose_q64_ext_poly_b8, decompose_q64_poly_b8,
-    gadget_b8_point_ext2, gadget_b8_point_i32, gadget_b8_point_q64, gadget_decompose_q64_b8,
-    linf_norm_i64, KR_ELL_G, KR_GADGET_BASE, KR_GADGET_BITS, KR_GADGET_HALF,
+    decompose_i32_poly_b16, decompose_i32_poly_b8, decompose_i64_b8, decompose_q64_ext_poly_b8,
+    decompose_q64_poly_b8, gadget_b16_point_i32, gadget_b8_point_ext2, gadget_b8_point_i32,
+    gadget_b8_point_q64, gadget_decompose_q64_b8, linf_norm_i64, KR_ELL_G, KR_GADGET_BASE,
+    KR_GADGET_BITS, KR_GADGET_HALF,
 };
 pub use params::{
     KestrelCommitState, KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof,

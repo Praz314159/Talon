@@ -15,7 +15,7 @@ use kestrel_bin::{
     verify as bin_verify, BinaryWitness, KestrelBinParams,
 };
 use kestrel_pcs::{
-    commit as pcs_commit, decompose_i32_poly_b8, gadget_b8_point_i32, open as pcs_open,
+    commit as pcs_commit, decompose_i32_poly_b16, gadget_b16_point_i32, open as pcs_open,
     verify as pcs_verify, KestrelParams, KestrelProfile, TailMode,
 };
 use peregrine::{
@@ -100,12 +100,12 @@ fn parse_cli() -> Cli {
 
 fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
     println!(
-        "\n=== Kestrel RoKoko/Akita Parity (32-bit signed witness, 4-byte base-2^8 decomp, ell_w=2, threads={}, AVX-512={}) ===",
+        "\n=== Kestrel RoKoko/Akita Parity (32-bit signed witness, 2x16-bit base-2^16 decomp, ell_w=4, threads={}, AVX-512={}) ===",
         cfg.resolved_threads(),
         talon_math::arch::avx512::has_avx512_q64(),
     );
     let seed = [0x42u8; 32];
-    let (r_gad, c_32) = gadget_b8_point_i32();
+    let (r_gad, c_16) = gadget_b16_point_i32();
     for &(label, mu, profile) in &[
         ("2^20 P160", 20usize, KestrelProfile::Profile160),
         ("2^26 P160", 26, KestrelProfile::Profile160),
@@ -131,8 +131,11 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
             claim = claim.add(eq[i].scale_i64(w_i32[i] as i64));
         }
         let mut r_full = r.clone();
-        r_full.extend_from_slice(&r_gad);
-        let claim_scaled = claim.mul(c_32);
+        r_full.push(r_gad);
+        let claim_scaled = claim.mul(c_16);
+        let n_sc = 2 * m_len;
+        let rms16 = 32768.0f64 / 3.0f64.sqrt();
+        let stage0_beta_w = ((32.0 * (n_sc as f64)).sqrt() * rms16 * 1.15).ceil() as u128;
 
         for mode in [
             TailMode::Fanned,
@@ -147,18 +150,19 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
                 TailMode::Tucked => "Tucked   ",
             };
             let t_su = Instant::now();
-            let params = KestrelParams::setup_with_tail_mode(
+            let params = KestrelParams::setup_with_tail_mode_and_beta_w(
                 &seed,
-                4 * m_len,
+                n_sc,
                 profile,
-                2,
+                4,
                 None,
                 mode,
+                Some(stage0_beta_w),
             );
             let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let w = decompose_i32_poly_b8(&w_i32);
+            let w = decompose_i32_poly_b16(&w_i32);
             let st = pcs_commit(&params, &w, cfg);
             let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
 
