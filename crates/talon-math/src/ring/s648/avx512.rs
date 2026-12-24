@@ -3,9 +3,11 @@
 #![cfg(target_arch = "x86_64")]
 #![allow(unused_unsafe)]
 
-use super::ntt::S648PrimeNtt;
+use super::embed::{pack_4_f2_162_to_s648_bytes_avx512, unpack_s648_bytes_to_4_f2_162_avx512};
+use super::ntt::{S648PrimeNtt, S648RnsNtt};
 use super::simd::I16x8;
-use super::S648_N81;
+use super::{S648_D, S648_N81};
+use crate::field::f2_162::F2_162;
 use std::arch::x86_64::*;
 
 impl S648PrimeNtt {
@@ -1073,5 +1075,316 @@ impl S648PrimeNtt {
             dst[i] = Self::barrett_avx512(_mm512_add_epi16(dst[i], red), p_vec, vbar_vec, c512);
         }
         }
+    }
+}
+
+/// Evaluate a packed `S648` column against `eq` over $\F_{2^{162}}$ using AVX-512BW unpacking.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
+pub unsafe fn s648_z1_col_packed_avx512(col: &[[u8; S648_N81]], eq: &[F2_162]) -> F2_162 {
+    let mut acc = F2_162::ZERO;
+    for (rho, bytes) in col.iter().enumerate() {
+        let q = unsafe { unpack_s648_bytes_to_4_f2_162_avx512(bytes) };
+        let base = rho * 4;
+        for u in 0..4 {
+            if !q[u].is_zero() {
+                acc = acc.add(q[u].mul(eq[base + u]));
+            }
+        }
+    }
+    acc
+}
+
+/// Commit a 4- or 8-column block of `F2_162` witness entries over `S648` via 4-way AVX-512BW LUT-NTT.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
+pub unsafe fn s648_commit_col_block_f2_avx512<const KAPPA_S: usize, const NP: usize>(
+    rns: &S648RnsNtt,
+    p_idx: [usize; NP],
+    ntt_mont: &[Vec<[I16x8; S648_N81]>; NP],
+    w1: &[F2_162],
+    r_s: usize,
+    j_start: usize,
+    n_cols: usize,
+) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
+    unsafe {
+        debug_assert!(n_cols <= 8 && n_cols.is_multiple_of(4) && r_s.is_multiple_of(4));
+        let col_elems = r_s * 4;
+        let n_quads = n_cols / 4;
+        let mut col_ntt_avx = vec![[[[_mm512_setzero_si512(); S648_N81]; KAPPA_S]; NP]; n_quads];
+        let mut packed_bytes = [[[0u8; S648_N81]; 4]; 8];
+        let mut w_rows = [[_mm512_setzero_si512(); S648_N81]; 4];
+
+        for rho_blk in (0..r_s).step_by(4) {
+            for c_idx in 0..n_cols {
+                let col_base = (j_start + c_idx) * col_elems;
+                for r in 0..4 {
+                    let elem_base = col_base + (rho_blk + r) * 4;
+                    let quad = [
+                        *w1.get_unchecked(elem_base),
+                        *w1.get_unchecked(elem_base + 1),
+                        *w1.get_unchecked(elem_base + 2),
+                        *w1.get_unchecked(elem_base + 3),
+                    ];
+                    pack_4_f2_162_to_s648_bytes_avx512(&quad, &mut packed_bytes[c_idx][r]);
+                }
+            }
+            for ps in 0..NP {
+                let ntt_p = &rns.primes[p_idx[ps]];
+                let a_slice = &ntt_mont[ps];
+                for q_idx in 0..n_quads {
+                    let c0 = q_idx * 4;
+                    for r in 0..4 {
+                        ntt_p.forward_bin_bytes_4way_lazy_avx512(
+                            &packed_bytes[c0][r],
+                            &packed_bytes[c0 + 1][r],
+                            &packed_bytes[c0 + 2][r],
+                            &packed_bytes[c0 + 3][r],
+                            &mut w_rows[r],
+                        );
+                    }
+                    if KAPPA_S == 1 {
+                        ntt_p.ajtai_mac_4rows_4cols_rank1_avx512(
+                            a_slice,
+                            rho_blk,
+                            &w_rows,
+                            &mut col_ntt_avx[q_idx][ps][0],
+                        );
+                    } else {
+                        let (s0, s1) = col_ntt_avx[q_idx][ps].split_at_mut(1);
+                        ntt_p.ajtai_mac_4rows_4cols_avx512(
+                            a_slice,
+                            rho_blk,
+                            &w_rows,
+                            &mut s0[0],
+                            &mut s1[0],
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut out = vec![[[[0i16; S648_D]; KAPPA_S]; NP]; n_cols];
+        for q_idx in 0..n_quads {
+            let c0 = q_idx * 4;
+            for ps in 0..NP {
+                let ntt_p = &rns.primes[p_idx[ps]];
+                for k in 0..KAPPA_S {
+                    ntt_p.barrett_slice_avx512(&mut col_ntt_avx[q_idx][ps][k]);
+                    let mut unpacked = [[I16x8::default(); S648_N81]; 4];
+                    for i in 0..S648_N81 {
+                        let u = S648PrimeNtt::unpack4_i16x8_avx512(col_ntt_avx[q_idx][ps][k][i]);
+                        for lane in 0..4 {
+                            unpacked[lane][i] = u[lane];
+                        }
+                    }
+                    for lane in 0..4 {
+                        out[c0 + lane][ps][k] = ntt_p.inverse_i16(&unpacked[lane]);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Commit a 4- or 8-column block of native packed `S648` witness bytes via 4-way AVX-512BW LUT-NTT.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn s648_commit_col_block_packed_avx512<const KAPPA_S: usize, const NP: usize>(
+    rns: &S648RnsNtt,
+    p_idx: [usize; NP],
+    ntt_mont: &[Vec<[I16x8; S648_N81]>; NP],
+    w1_packed: &[[u8; S648_N81]],
+    r_s: usize,
+    j_start: usize,
+    n_cols: usize,
+) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
+    unsafe {
+        debug_assert!(n_cols <= 8 && n_cols.is_multiple_of(4) && r_s.is_multiple_of(4));
+        let n_quads = n_cols / 4;
+        let mut col_ntt_avx = vec![[[[_mm512_setzero_si512(); S648_N81]; KAPPA_S]; NP]; n_quads];
+        let mut w_rows = [[_mm512_setzero_si512(); S648_N81]; 4];
+
+        for rho_blk in (0..r_s).step_by(4) {
+            for ps in 0..NP {
+                let ntt_p = &rns.primes[p_idx[ps]];
+                let a_slice = &ntt_mont[ps];
+                for q_idx in 0..n_quads {
+                    let c0 = j_start + q_idx * 4;
+                    let b0 = c0 * r_s + rho_blk;
+                    let b1 = (c0 + 1) * r_s + rho_blk;
+                    let b2 = (c0 + 2) * r_s + rho_blk;
+                    let b3 = (c0 + 3) * r_s + rho_blk;
+                    for r in 0..4 {
+                        ntt_p.forward_bin_bytes_4way_lazy_avx512(
+                            w1_packed.get_unchecked(b0 + r),
+                            w1_packed.get_unchecked(b1 + r),
+                            w1_packed.get_unchecked(b2 + r),
+                            w1_packed.get_unchecked(b3 + r),
+                            &mut w_rows[r],
+                        );
+                    }
+                    if KAPPA_S == 1 {
+                        ntt_p.ajtai_mac_4rows_4cols_rank1_avx512(
+                            a_slice,
+                            rho_blk,
+                            &w_rows,
+                            &mut col_ntt_avx[q_idx][ps][0],
+                        );
+                    } else {
+                        let (s0, s1) = col_ntt_avx[q_idx][ps].split_at_mut(1);
+                        ntt_p.ajtai_mac_4rows_4cols_avx512(
+                            a_slice,
+                            rho_blk,
+                            &w_rows,
+                            &mut s0[0],
+                            &mut s1[0],
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut out = vec![[[[0i16; S648_D]; KAPPA_S]; NP]; n_cols];
+        for q_idx in 0..n_quads {
+            let c0 = q_idx * 4;
+            for ps in 0..NP {
+                let ntt_p = &rns.primes[p_idx[ps]];
+                for k in 0..KAPPA_S {
+                    ntt_p.barrett_slice_avx512(&mut col_ntt_avx[q_idx][ps][k]);
+                    let mut unpacked = [[I16x8::default(); S648_N81]; 4];
+                    for i in 0..S648_N81 {
+                        let u = S648PrimeNtt::unpack4_i16x8_avx512(col_ntt_avx[q_idx][ps][k][i]);
+                        for lane in 0..4 {
+                            unpacked[lane][i] = u[lane];
+                        }
+                    }
+                    for lane in 0..4 {
+                        out[c0 + lane][ps][k] = ntt_p.inverse_i16(&unpacked[lane]);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 1-prime (`p = 17497`) AVX-512BW worker folding `F2_162` columns `[j_begin..j_end)` over `S648`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
+pub unsafe fn s648_fold_1prime_worker_f2_avx512(
+    ntt1: &S648PrimeNtt,
+    w1: &[F2_162],
+    c_ntt1: &[[I16x8; S648_N81]],
+    r_s: usize,
+    j_begin: usize,
+    j_end: usize,
+) -> Vec<[I16x8; S648_N81]> {
+    unsafe {
+        let col_elems = r_s * 4;
+        let n_rquads = r_s / 4;
+        let mut acc1 = vec![[I16x8::default(); S648_N81]; r_s];
+        const RQ_TILE: usize = 16;
+        let mut tile_acc = [[_mm512_setzero_si512(); S648_N81]; RQ_TILE];
+        let mut w_cols = [[_mm512_setzero_si512(); S648_N81]; 4];
+        let mut b4 = [[0u8; S648_N81]; 4];
+
+        for rq_base in (0..n_rquads).step_by(RQ_TILE) {
+            let tile_len = (n_rquads - rq_base).min(RQ_TILE);
+            for t in 0..tile_len {
+                tile_acc[t] = [_mm512_setzero_si512(); S648_N81];
+            }
+            for j_blk in (j_begin..j_end).step_by(4) {
+                let n_c = (j_end - j_blk).min(4);
+                let c_slice = &c_ntt1[j_blk..j_blk + n_c];
+                for t in 0..tile_len {
+                    let rho0 = (rq_base + t) * 4;
+                    for o in 0..n_c {
+                        let col_base = (j_blk + o) * col_elems + rho0 * 4;
+                        for r in 0..4 {
+                            let base = col_base + r * 4;
+                            let quad = [
+                                *w1.get_unchecked(base),
+                                *w1.get_unchecked(base + 1),
+                                *w1.get_unchecked(base + 2),
+                                *w1.get_unchecked(base + 3),
+                            ];
+                            pack_4_f2_162_to_s648_bytes_avx512(&quad, &mut b4[r]);
+                        }
+                        ntt1.forward_bin_bytes_4way_lazy_avx512(
+                            &b4[0],
+                            &b4[1],
+                            &b4[2],
+                            &b4[3],
+                            &mut w_cols[o],
+                        );
+                    }
+                    ntt1.fold_mac_4cols_4rows_avx512(c_slice, &w_cols[..n_c], &mut tile_acc[t]);
+                }
+            }
+            for t in 0..tile_len {
+                let rho0 = (rq_base + t) * 4;
+                ntt1.barrett_slice_avx512(&mut tile_acc[t]);
+                for i in 0..S648_N81 {
+                    let u = S648PrimeNtt::unpack4_i16x8_avx512(tile_acc[t][i]);
+                    for r in 0..4 {
+                        acc1[rho0 + r][i] = u[r];
+                    }
+                }
+            }
+        }
+        acc1
+    }
+}
+
+/// 1-prime (`p = 17497`) AVX-512BW worker folding packed `S648` columns `[j_begin..j_end)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn s648_fold_1prime_worker_packed_avx512(
+    ntt1: &S648PrimeNtt,
+    w1_packed: &[[u8; S648_N81]],
+    c_ntt1: &[[I16x8; S648_N81]],
+    r_s: usize,
+    j_begin: usize,
+    j_end: usize,
+) -> Vec<[I16x8; S648_N81]> {
+    unsafe {
+        let n_rquads = r_s / 4;
+        let mut acc1 = vec![[I16x8::default(); S648_N81]; r_s];
+        const RQ_TILE: usize = 16;
+        let mut tile_acc = [[_mm512_setzero_si512(); S648_N81]; RQ_TILE];
+        let mut w_cols = [[_mm512_setzero_si512(); S648_N81]; 4];
+
+        for rq_base in (0..n_rquads).step_by(RQ_TILE) {
+            let tile_len = (n_rquads - rq_base).min(RQ_TILE);
+            for t in 0..tile_len {
+                tile_acc[t] = [_mm512_setzero_si512(); S648_N81];
+            }
+            for j_blk in (j_begin..j_end).step_by(4) {
+                let n_c = (j_end - j_blk).min(4);
+                let c_slice = &c_ntt1[j_blk..j_blk + n_c];
+                for t in 0..tile_len {
+                    let rho0 = (rq_base + t) * 4;
+                    for o in 0..n_c {
+                        let base = (j_blk + o) * r_s + rho0;
+                        ntt1.forward_bin_bytes_4way_lazy_avx512(
+                            w1_packed.get_unchecked(base),
+                            w1_packed.get_unchecked(base + 1),
+                            w1_packed.get_unchecked(base + 2),
+                            w1_packed.get_unchecked(base + 3),
+                            &mut w_cols[o],
+                        );
+                    }
+                    ntt1.fold_mac_4cols_4rows_avx512(c_slice, &w_cols[..n_c], &mut tile_acc[t]);
+                }
+            }
+            for t in 0..tile_len {
+                let rho0 = (rq_base + t) * 4;
+                ntt1.barrett_slice_avx512(&mut tile_acc[t]);
+                for i in 0..S648_N81 {
+                    let u = S648PrimeNtt::unpack4_i16x8_avx512(tile_acc[t][i]);
+                    for r in 0..4 {
+                        acc1[rho0 + r][i] = u[r];
+                    }
+                }
+            }
+        }
+        acc1
     }
 }

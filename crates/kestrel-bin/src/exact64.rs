@@ -1,6 +1,7 @@
 //! Exact 64-bit integer 648-point cyclotomic convolution over `S_{648}` via 2×31-bit Montgomery CRT
 //! (AVX-512F/DQ vectorized on x86-64, portable scalar fallback otherwise).
 
+use talon_math::arch::avx512::{Avx512Q64Token, S648MontParamsRef};
 use talon_math::config::{num_threads, par_map_range};
 use talon_math::ring::s648::{Challenge162Signed, S648_D, S648_N81};
 
@@ -189,6 +190,20 @@ impl PrimeNtt648U64 {
             r3_fwd_a2_m,
             r3_inv_a1,
             r3_inv_a2,
+        }
+    }
+
+    #[inline]
+    fn mont_params_ref(&self) -> S648MontParamsRef<'_> {
+        S648MontParamsRef {
+            p: self.p,
+            pinv: self.pinv,
+            w6_m: self.w6_m,
+            fwd_l1_m: self.fwd_l1_m,
+            fwd_l2_m: self.fwd_l2_m,
+            w3_m: self.w3_m,
+            r3_fwd_a1_m: &self.r3_fwd_a1_m,
+            r3_fwd_a2_m: &self.r3_fwd_a2_m,
         }
     }
 
@@ -388,72 +403,40 @@ impl ExactS648Mul64 {
     ) -> [[i64; S648_D]; 2] {
         let n_chunks = num_threads().min(r_s).max(1);
         let chunk_sz = r_s.div_ceil(n_chunks);
-        let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<_> =
-            par_map_range(n_chunks, |ci| {
-                let start = ci * chunk_sz;
-                let end = (start + chunk_sz).min(r_s);
-                #[cfg(target_arch = "x86_64")]
-                if use_avx {
-                    return unsafe {
-                        use std::arch::x86_64::*;
-                        let mut acc0 = [[_mm512_setzero_si512(); S648_N81]; 2];
-                        let mut acc1 = [[_mm512_setzero_si512(); S648_N81]; 2];
-                        for rho in start..end {
-                            let w0 = talon_math::arch::avx512::x86::ntt648_fwd_i64_avx512(
-                                &w1[rho], self.n0.p, self.n0.pinv, self.n0.w6_m, self.n0.fwd_l1_m,
-                                self.n0.fwd_l2_m, self.n0.w3_m, &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                            );
-                            let w1n = talon_math::arch::avx512::x86::ntt648_fwd_i64_avx512(
-                                &w1[rho], self.n1.p, self.n1.pinv, self.n1.w6_m, self.n1.fwd_l1_m,
-                                self.n1.fwd_l2_m, self.n1.w3_m, &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                            );
-                            for k in 0..2 {
-                                let a0 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                    &a_coeffs[rho * 2 + k], self.n0.p, self.n0.pinv, self.n0.w6_m,
-                                    self.n0.fwd_l1_m, self.n0.fwd_l2_m, self.n0.w3_m,
-                                    &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                                );
-                                let a1 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                    &a_coeffs[rho * 2 + k], self.n1.p, self.n1.pinv, self.n1.w6_m,
-                                    self.n1.fwd_l1_m, self.n1.fwd_l2_m, self.n1.w3_m,
-                                    &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                                );
-                                talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc0[k], &a0, &w0, self.n0.p, self.n0.pinv);
-                                talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc1[k], &a1, &w1n, self.n1.p, self.n1.pinv);
-                            }
-                        }
-                        let mut out0 = [[[0u64; 8]; S648_N81]; 2];
-                        let mut out1 = [[[0u64; 8]; S648_N81]; 2];
-                        for k in 0..2 {
-                            for i in 0..S648_N81 {
-                                _mm512_storeu_si512(out0[k][i].as_mut_ptr() as *mut __m512i, acc0[k][i]);
-                                _mm512_storeu_si512(out1[k][i].as_mut_ptr() as *mut __m512i, acc1[k][i]);
-                            }
-                        }
-                        (out0, out1)
-                    };
-                }
-                let mut acc0 = [[[0u64; 8]; S648_N81]; 2];
-                let mut acc1 = [[[0u64; 8]; S648_N81]; 2];
-                let p0 = self.n0.p;
-                let p1 = self.n1.p;
-                for rho in start..end {
-                    let w0 = self.n0.forward_i64(&w1[rho]);
-                    let w1n = self.n1.forward_i64(&w1[rho]);
-                    for k in 0..2 {
-                        let a0 = self.n0.forward_i16(&a_coeffs[rho * 2 + k]);
-                        let a1 = self.n1.forward_i16(&a_coeffs[rho * 2 + k]);
-                        for i in 0..S648_N81 {
-                            for l in 0..8 {
-                                acc0[k][i][l] = (acc0[k][i][l] + (a0[i][l] * w0[i][l]) % p0) % p0;
-                                acc1[k][i][l] = (acc1[k][i][l] + (a1[i][l] * w1n[i][l]) % p1) % p1;
-                            }
+        let avx_q64 = Avx512Q64Token::try_new();
+        let partials: Vec<_> = par_map_range(n_chunks, |ci| {
+            let start = ci * chunk_sz;
+            let end = (start + chunk_sz).min(r_s);
+            if let Some(avx) = avx_q64 {
+                return avx.s648_mont_dot_ajtai_chunk(
+                    self.n0.mont_params_ref(),
+                    self.n1.mont_params_ref(),
+                    a_coeffs,
+                    w1,
+                    start,
+                    end,
+                );
+            }
+            let mut acc0 = [[[0u64; 8]; S648_N81]; 2];
+            let mut acc1 = [[[0u64; 8]; S648_N81]; 2];
+            let p0 = self.n0.p;
+            let p1 = self.n1.p;
+            for rho in start..end {
+                let w0 = self.n0.forward_i64(&w1[rho]);
+                let w1n = self.n1.forward_i64(&w1[rho]);
+                for k in 0..2 {
+                    let a0 = self.n0.forward_i16(&a_coeffs[rho * 2 + k]);
+                    let a1 = self.n1.forward_i16(&a_coeffs[rho * 2 + k]);
+                    for i in 0..S648_N81 {
+                        for l in 0..8 {
+                            acc0[k][i][l] = (acc0[k][i][l] + (a0[i][l] * w0[i][l]) % p0) % p0;
+                            acc1[k][i][l] = (acc1[k][i][l] + (a1[i][l] * w1n[i][l]) % p1) % p1;
                         }
                     }
                 }
-                (acc0, acc1)
-            });
+            }
+            (acc0, acc1)
+        });
 
         let mut tot0 = [[[0u64; 8]; S648_N81]; 2];
         let mut tot1 = [[[0u64; 8]; S648_N81]; 2];
@@ -467,7 +450,7 @@ impl ExactS648Mul64 {
                 }
             }
         }
-        if use_avx {
+        if avx_q64.is_some() {
             // Cancel the single Montgomery R^{-1} factor from `ntt648_mont_mac_avx512`!
             for k in 0..2 {
                 for i in 0..S648_N81 {
@@ -499,66 +482,38 @@ impl ExactS648Mul64 {
     ) -> [i64; S648_D] {
         let n_chunks = num_threads().min(r_s).max(1);
         let chunk_sz = r_s.div_ceil(n_chunks);
-        let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<_> =
-            par_map_range(n_chunks, |ci| {
-                let start = ci * chunk_sz;
-                let end = (start + chunk_sz).min(r_s);
-                #[cfg(target_arch = "x86_64")]
-                if use_avx {
-                    return unsafe {
-                        use std::arch::x86_64::*;
-                        let mut acc0 = [_mm512_setzero_si512(); S648_N81];
-                        let mut acc1 = [_mm512_setzero_si512(); S648_N81];
-                        for rho in start..end {
-                            let w0 = talon_math::arch::avx512::x86::ntt648_fwd_i64_avx512(
-                                &w1[rho], self.n0.p, self.n0.pinv, self.n0.w6_m, self.n0.fwd_l1_m,
-                                self.n0.fwd_l2_m, self.n0.w3_m, &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                            );
-                            let w1n = talon_math::arch::avx512::x86::ntt648_fwd_i64_avx512(
-                                &w1[rho], self.n1.p, self.n1.pinv, self.n1.w6_m, self.n1.fwd_l1_m,
-                                self.n1.fwd_l2_m, self.n1.w3_m, &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                            );
-                            let a0 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                &a_coeffs[rho], self.n0.p, self.n0.pinv, self.n0.w6_m,
-                                self.n0.fwd_l1_m, self.n0.fwd_l2_m, self.n0.w3_m,
-                                &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                            );
-                            let a1 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                &a_coeffs[rho], self.n1.p, self.n1.pinv, self.n1.w6_m,
-                                self.n1.fwd_l1_m, self.n1.fwd_l2_m, self.n1.w3_m,
-                                &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                            );
-                            talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc0, &a0, &w0, self.n0.p, self.n0.pinv);
-                            talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc1, &a1, &w1n, self.n1.p, self.n1.pinv);
-                        }
-                        let mut out0 = [[0u64; 8]; S648_N81];
-                        let mut out1 = [[0u64; 8]; S648_N81];
-                        for i in 0..S648_N81 {
-                            _mm512_storeu_si512(out0[i].as_mut_ptr() as *mut __m512i, acc0[i]);
-                            _mm512_storeu_si512(out1[i].as_mut_ptr() as *mut __m512i, acc1[i]);
-                        }
-                        (out0, out1)
-                    };
-                }
-                let mut acc0 = [[0u64; 8]; S648_N81];
-                let mut acc1 = [[0u64; 8]; S648_N81];
-                let p0 = self.n0.p;
-                let p1 = self.n1.p;
-                for rho in start..end {
-                    let w0 = self.n0.forward_i64(&w1[rho]);
-                    let w1n = self.n1.forward_i64(&w1[rho]);
-                    let a0 = self.n0.forward_i16(&a_coeffs[rho]);
-                    let a1 = self.n1.forward_i16(&a_coeffs[rho]);
-                    for i in 0..S648_N81 {
-                        for l in 0..8 {
-                            acc0[i][l] = (acc0[i][l] + (a0[i][l] * w0[i][l]) % p0) % p0;
-                            acc1[i][l] = (acc1[i][l] + (a1[i][l] * w1n[i][l]) % p1) % p1;
-                        }
+        let avx_q64 = Avx512Q64Token::try_new();
+        let partials: Vec<_> = par_map_range(n_chunks, |ci| {
+            let start = ci * chunk_sz;
+            let end = (start + chunk_sz).min(r_s);
+            if let Some(avx) = avx_q64 {
+                return avx.s648_mont_dot_ajtai_rank1_chunk(
+                    self.n0.mont_params_ref(),
+                    self.n1.mont_params_ref(),
+                    a_coeffs,
+                    w1,
+                    start,
+                    end,
+                );
+            }
+            let mut acc0 = [[0u64; 8]; S648_N81];
+            let mut acc1 = [[0u64; 8]; S648_N81];
+            let p0 = self.n0.p;
+            let p1 = self.n1.p;
+            for rho in start..end {
+                let w0 = self.n0.forward_i64(&w1[rho]);
+                let w1n = self.n1.forward_i64(&w1[rho]);
+                let a0 = self.n0.forward_i16(&a_coeffs[rho]);
+                let a1 = self.n1.forward_i16(&a_coeffs[rho]);
+                for i in 0..S648_N81 {
+                    for l in 0..8 {
+                        acc0[i][l] = (acc0[i][l] + (a0[i][l] * w0[i][l]) % p0) % p0;
+                        acc1[i][l] = (acc1[i][l] + (a1[i][l] * w1n[i][l]) % p1) % p1;
                     }
                 }
-                (acc0, acc1)
-            });
+            }
+            (acc0, acc1)
+        });
         let mut tot0 = [[0u64; 8]; S648_N81];
         let mut tot1 = [[0u64; 8]; S648_N81];
         for (p0a, p1a) in partials {
@@ -569,7 +524,7 @@ impl ExactS648Mul64 {
                 }
             }
         }
-        if use_avx {
+        if avx_q64.is_some() {
             for i in 0..S648_N81 {
                 for l in 0..8 {
                     tot0[i][l] = (tot0[i][l] * self.n0.r_mod_p) % self.n0.p;
@@ -595,74 +550,41 @@ impl ExactS648Mul64 {
         let m_s = t_cols.len();
         let n_chunks = num_threads().min(m_s).max(1);
         let chunk_sz = m_s.div_ceil(n_chunks);
-        let use_avx = talon_math::arch::avx512::has_avx512_q64();
-        let partials: Vec<_> =
-            par_map_range(n_chunks, |ci| {
-                let start = ci * chunk_sz;
-                let end = (start + chunk_sz).min(m_s);
-                #[cfg(target_arch = "x86_64")]
-                if use_avx {
-                    return unsafe {
-                        use std::arch::x86_64::*;
-                        let mut acc0 = [[_mm512_setzero_si512(); S648_N81]; NC];
-                        let mut acc1 = [[_mm512_setzero_si512(); S648_N81]; NC];
-                        for j in start..end {
-                            let c_poly = cs[j].to_s648_i16();
-                            let c0 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                &c_poly, self.n0.p, self.n0.pinv, self.n0.w6_m, self.n0.fwd_l1_m,
-                                self.n0.fwd_l2_m, self.n0.w3_m, &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                            );
-                            let c1 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                &c_poly, self.n1.p, self.n1.pinv, self.n1.w6_m, self.n1.fwd_l1_m,
-                                self.n1.fwd_l2_m, self.n1.w3_m, &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                            );
-                            for ch in 0..NC {
-                                let t0 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                    &t_cols[j][ch], self.n0.p, self.n0.pinv, self.n0.w6_m,
-                                    self.n0.fwd_l1_m, self.n0.fwd_l2_m, self.n0.w3_m,
-                                    &self.n0.r3_fwd_a1_m, &self.n0.r3_fwd_a2_m,
-                                );
-                                let t1 = talon_math::arch::avx512::x86::ntt648_fwd_i16_avx512(
-                                    &t_cols[j][ch], self.n1.p, self.n1.pinv, self.n1.w6_m,
-                                    self.n1.fwd_l1_m, self.n1.fwd_l2_m, self.n1.w3_m,
-                                    &self.n1.r3_fwd_a1_m, &self.n1.r3_fwd_a2_m,
-                                );
-                                talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc0[ch], &t0, &c0, self.n0.p, self.n0.pinv);
-                                talon_math::arch::avx512::x86::ntt648_mont_mac_avx512(&mut acc1[ch], &t1, &c1, self.n1.p, self.n1.pinv);
-                            }
-                        }
-                        let mut out0 = [[[0u64; 8]; S648_N81]; NC];
-                        let mut out1 = [[[0u64; 8]; S648_N81]; NC];
-                        for ch in 0..NC {
-                            for i in 0..S648_N81 {
-                                _mm512_storeu_si512(out0[ch][i].as_mut_ptr() as *mut __m512i, acc0[ch][i]);
-                                _mm512_storeu_si512(out1[ch][i].as_mut_ptr() as *mut __m512i, acc1[ch][i]);
-                            }
-                        }
-                        (out0, out1)
-                    };
-                }
-                let mut acc0 = [[[0u64; 8]; S648_N81]; NC];
-                let mut acc1 = [[[0u64; 8]; S648_N81]; NC];
-                let p0 = self.n0.p;
-                let p1 = self.n1.p;
-                for j in start..end {
-                    let c_poly = cs[j].to_s648_i16();
-                    let c0 = self.n0.forward_i16(&c_poly);
-                    let c1 = self.n1.forward_i16(&c_poly);
-                    for ch in 0..NC {
-                        let t0 = self.n0.forward_i16(&t_cols[j][ch]);
-                        let t1 = self.n1.forward_i16(&t_cols[j][ch]);
-                        for i in 0..S648_N81 {
-                            for l in 0..8 {
-                                acc0[ch][i][l] = (acc0[ch][i][l] + (t0[i][l] * c0[i][l]) % p0) % p0;
-                                acc1[ch][i][l] = (acc1[ch][i][l] + (t1[i][l] * c1[i][l]) % p1) % p1;
-                            }
+        let avx_q64 = Avx512Q64Token::try_new();
+        let partials: Vec<_> = par_map_range(n_chunks, |ci| {
+            let start = ci * chunk_sz;
+            let end = (start + chunk_sz).min(m_s);
+            if let Some(avx) = avx_q64 {
+                return avx.s648_mont_dot_t_chunk::<NC>(
+                    self.n0.mont_params_ref(),
+                    self.n1.mont_params_ref(),
+                    t_cols,
+                    cs,
+                    start,
+                    end,
+                );
+            }
+            let mut acc0 = [[[0u64; 8]; S648_N81]; NC];
+            let mut acc1 = [[[0u64; 8]; S648_N81]; NC];
+            let p0 = self.n0.p;
+            let p1 = self.n1.p;
+            for j in start..end {
+                let c_poly = cs[j].to_s648_i16();
+                let c0 = self.n0.forward_i16(&c_poly);
+                let c1 = self.n1.forward_i16(&c_poly);
+                for ch in 0..NC {
+                    let t0 = self.n0.forward_i16(&t_cols[j][ch]);
+                    let t1 = self.n1.forward_i16(&t_cols[j][ch]);
+                    for i in 0..S648_N81 {
+                        for l in 0..8 {
+                            acc0[ch][i][l] = (acc0[ch][i][l] + (t0[i][l] * c0[i][l]) % p0) % p0;
+                            acc1[ch][i][l] = (acc1[ch][i][l] + (t1[i][l] * c1[i][l]) % p1) % p1;
                         }
                     }
                 }
-                (acc0, acc1)
-            });
+            }
+            (acc0, acc1)
+        });
         let mut tot0 = [[[0u64; 8]; S648_N81]; NC];
         let mut tot1 = [[[0u64; 8]; S648_N81]; NC];
         for (p0a, p1a) in partials {
@@ -675,7 +597,7 @@ impl ExactS648Mul64 {
                 }
             }
         }
-        if use_avx {
+        if avx_q64.is_some() {
             for ch in 0..NC {
                 for i in 0..S648_N81 {
                     for l in 0..8 {

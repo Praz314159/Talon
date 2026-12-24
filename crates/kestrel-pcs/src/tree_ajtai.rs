@@ -8,6 +8,8 @@ use crate::flat_ajtai::{
     flat_eval_transpose_split_parts, flat_expand_transpose_q64, flat_expand_transpose_split_q64,
     FlatStreamKey,
 };
+#[cfg(target_arch = "x86_64")]
+use talon_math::arch::avx512::Avx512IfmaToken;
 use talon_math::field::goldilocks::{gl_add_nc, gl_mul_nc};
 use talon_math::field::q64::{
     crt_p1_p2_to_q, p2_add_nc, p2_mul_nc, q_add, q_canon, q_mul, q_sub, DualNegacyclicNtt128,
@@ -263,7 +265,7 @@ impl Q64TreeAjtai {
         eq_coeff: &[Q64Ext],
     ) -> Q64Ext {
         #[cfg(target_arch = "x86_64")]
-        if talon_math::arch::avx512::has_avx512_ifma() && aks.len() <= 16 {
+        if let Some(ifma) = Avx512IfmaToken::try_new().filter(|_| aks.len() <= 16) {
             let mut c0_r = [[0u64; R128_D]; 3];
             let mut c1_r = [[0u64; R128_D]; 3];
             let mut a0 = [0u64; R128_D];
@@ -288,36 +290,22 @@ impl Q64TreeAjtai {
                         b0[t] = centered_q64_to_ifma_p(cur[k][t].c0, plan.p);
                         b1[t] = centered_q64_to_ifma_p(cur[k][t].c1, plan.p);
                     }
-                    unsafe {
-                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a0, plan);
-                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut a1, plan);
-                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut b0, plan);
-                        talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut b1, plan);
-                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                            &mut c0_lo, &mut c0_hi, &a0, &b0,
-                        );
-                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                            &mut c0_lo, &mut c0_hi, &a1, &b1,
-                        );
-                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                            &mut c0_lo, &mut c0_hi, &a1, &b1,
-                        );
-                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                            &mut c1_lo, &mut c1_hi, &a0, &b1,
-                        );
-                        talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                            &mut c1_lo, &mut c1_hi, &a1, &b0,
-                        );
-                    }
+                    ifma.ifma_ntt128_fwd(&mut a0, plan);
+                    ifma.ifma_ntt128_fwd(&mut a1, plan);
+                    ifma.ifma_ntt128_fwd(&mut b0, plan);
+                    ifma.ifma_ntt128_fwd(&mut b1, plan);
+                    ifma.ifma_deferred_mac_128(&mut c0_lo, &mut c0_hi, &a0, &b0);
+                    ifma.ifma_deferred_mac_128(&mut c0_lo, &mut c0_hi, &a1, &b1);
+                    ifma.ifma_deferred_mac_128(&mut c0_lo, &mut c0_hi, &a1, &b1);
+                    ifma.ifma_deferred_mac_128(&mut c1_lo, &mut c1_hi, &a0, &b1);
+                    ifma.ifma_deferred_mac_128(&mut c1_lo, &mut c1_hi, &a1, &b0);
                 }
                 for i in 0..R128_D {
                     c0_r[r][i] = reduce_ifma_acc(c0_lo[i], c0_hi[i], plan.p, plan.c);
                     c1_r[r][i] = reduce_ifma_acc(c1_lo[i], c1_hi[i], plan.p, plan.c);
                 }
-                unsafe {
-                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut c0_r[r], plan);
-                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut c1_r[r], plan);
-                }
+                ifma.ifma_ntt128_inv(&mut c0_r[r], plan);
+                ifma.ifma_ntt128_inv(&mut c1_r[r], plan);
             }
             let mut dot = Q64ExtAcc::ZERO;
             for i in 0..R128_D {

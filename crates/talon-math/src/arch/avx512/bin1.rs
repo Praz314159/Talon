@@ -260,6 +260,12 @@ impl Avx512FalconDotPlan {
         }
     }
 
+    /// Safe runtime-dispatched wrapper for [`Self::dot_i16_avx512_ifma`].
+    #[inline]
+    pub fn dot_i16(&self, _tok: super::Avx512IfmaToken, row: &[i16; 512]) -> Q64Ext {
+        unsafe { self.dot_i16_avx512_ifma(row) }
+    }
+
     /// Compute `<u, row>` in `Q64Ext` for centered Falcon coefficients `row[b] in [-6144, 6144]`
     /// using 256 AVX-512IFMA (`vpmadd52lo`) instructions with zero 52-bit overflow!
     #[target_feature(enable = "avx512f,avx512ifma")]

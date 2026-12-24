@@ -1,5 +1,6 @@
 //! Core helpers for 2-tier Kestrel stage commits, folding, bridge sumchecks, and sparse one-hot witnesses.
 
+use talon_math::arch::avx512::{Avx512IfmaToken, Avx512Q64Token};
 use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range};
 use talon_math::field::goldilocks::{gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc, GOLDILOCKS_P};
 use talon_math::field::q64::{
@@ -162,8 +163,6 @@ pub(crate) fn commit_2tier_stage_one_hot(
         let chunk_cols = (active_m / (num_threads().max(1) * 2)).clamp(1, 8);
         par_for_chunks_mut(&mut col_nodes, chunk_cols, |ci, dst_nodes| {
             let mut ops: Vec<(u16, u8)> = Vec::with_capacity((tile_len >> log_k).max(1));
-            #[cfg(target_arch = "x86_64")]
-            let mut tmp = [0u64; R128_D];
             for (dj_col, dst_node) in dst_nodes.iter_mut().enumerate() {
                 let j = ci * chunk_cols + dj_col;
                 let leaf_start = j * col_scalars + rho_base * R128_D;
@@ -194,15 +193,11 @@ pub(crate) fn commit_2tier_stage_one_hot(
                 if ops.is_empty() {
                     continue;
                 }
-                #[cfg(target_arch = "x86_64")]
-                if talon_math::arch::avx512::has_avx512_q64() {
+                if let Some(avx) = Avx512Q64Token::try_new() {
+                    let mut tmp = [0u64; R128_D];
                     for k in 0..kappa {
                         let row_table = &tile_ref[k * tile_polys..(k + 1) * tile_polys];
-                        unsafe {
-                            talon_math::arch::avx512::x86::q64_sparse_leaf_acc_avx512(
-                                row_table, &ops, &mut tmp,
-                            );
-                        }
+                        avx.q64_sparse_leaf_acc(row_table, &ops, &mut tmp);
                         let dst = &mut dst_node.polys[k];
                         for i in 0..R128_D {
                             dst[i] = q_add(dst[i], tmp[i]);
@@ -400,15 +395,8 @@ pub(crate) fn fold_and_decompose_w_one_hot(
             if ops.is_empty() {
                 continue;
             }
-            #[cfg(target_arch = "x86_64")]
-            if talon_math::arch::avx512::has_avx512_q64() {
-                unsafe {
-                    talon_math::arch::avx512::x86::fold_one_hot_i32_avx512(
-                        &cs_ext,
-                        ops,
-                        &mut rows[r],
-                    );
-                }
+            if let Some(avx) = Avx512Q64Token::try_new() {
+                avx.fold_one_hot_i32(&cs_ext, ops, &mut rows[r]);
                 continue;
             }
             for &(col_j, off) in ops {
@@ -554,15 +542,11 @@ pub(crate) fn compute_stage_zs(w: &[i64], r_i: usize, m_i: usize, r_poly: &[Q64E
     let col_scalars = r_i * R128_D;
     par_map_range(m_i, |j| {
         let col = &w[j * col_scalars..(j + 1) * col_scalars];
-        #[cfg(target_arch = "x86_64")]
-        if talon_math::arch::avx512::has_avx512_ifma() && r_i >= 4 {
+        if let Some(ifma) = Avx512IfmaToken::try_new()
+            && r_i >= 4
+        {
             let mut out = [Q64Ext::ZERO; R128_D];
-            let ok = unsafe {
-                talon_math::arch::avx512::x86::ifma_stage_zs_col_32b_avx512(
-                    col, &eq_poly, r_i, &mut out,
-                )
-            };
-            if ok {
+            if ifma.ifma_stage_zs_col_32b(col, &eq_poly, r_i, &mut out) {
                 return out;
             }
         }
@@ -618,9 +602,8 @@ pub(crate) fn fold_and_decompose_w(
 
     // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `m_i <= 2048`)
     #[cfg(target_arch = "x86_64")]
-    let bands: Vec<Vec<[i64; R128_D]>> = if talon_math::arch::avx512::has_avx512_ifma()
-        && m_i <= 2048
-        && m_i >= 4
+    let bands: Vec<Vec<[i64; R128_D]>> = if let Some(ifma_tok) = Avx512IfmaToken::try_new()
+        .filter(|_| m_i <= 2048 && m_i >= 4)
     {
         let ifma = shared_ifma_ntt();
         let plan0 = &ifma.plans[0];
@@ -660,26 +643,16 @@ pub(crate) fn fold_and_decompose_w(
                     let ch = &c_hat[j];
                     for lr in 0..b_len {
                         let src = &w[col_base + lr * R128_D..col_base + (lr + 1) * R128_D];
-                        unsafe {
-                            let or_mag =
-                                talon_math::arch::avx512::x86::ifma_i64_small_to_p_128_avx512(
-                                    src, &mut x, p0,
-                                );
-                            if or_mag == 0 {
-                                continue;
-                            }
-                            if or_mag >= (1u64 << 32) {
-                                ov = true;
-                                break;
-                            }
-                            talon_math::arch::avx512::x86::ifma_ntt128_fwd_avx512(&mut x, plan0);
-                            talon_math::arch::avx512::x86::ifma_deferred_mac_128_avx512(
-                                &mut acc_lo[lr],
-                                &mut acc_hi[lr],
-                                ch,
-                                &x,
-                            );
+                        let or_mag = ifma_tok.ifma_i64_small_to_p_128(src, &mut x, p0);
+                        if or_mag == 0 {
+                            continue;
                         }
+                        if or_mag >= (1u64 << 32) {
+                            ov = true;
+                            break;
+                        }
+                        ifma_tok.ifma_ntt128_fwd(&mut x, plan0);
+                        ifma_tok.ifma_deferred_mac_128(&mut acc_lo[lr], &mut acc_hi[lr], ch, &x);
                     }
                     if ov {
                         break;
@@ -703,9 +676,7 @@ pub(crate) fn fold_and_decompose_w(
             let mut out = vec![[0i64; R128_D]; b_len];
             for lr in 0..b_len {
                 let mut poly = acc_mod[lr];
-                unsafe {
-                    talon_math::arch::avx512::x86::ifma_ntt128_inv_avx512(&mut poly, plan0);
-                }
+                ifma_tok.ifma_ntt128_inv(&mut poly, plan0);
                 for k in 0..R128_D {
                     out[lr][k] = ifma_p_to_centered_i64(poly[k], p0);
                 }

@@ -1,0 +1,683 @@
+//! Safe zero-cost capability tokens for runtime-dispatched AVX-512 kernels.
+//!
+//! Each token (`Avx512Q64Token`, `Avx512IfmaToken`, `Avx512BwToken`) can only be constructed via
+//! `try_new()` after verifying the required x86-64 CPUID feature flags at runtime. All protocol
+//! crates (`kestrel-pcs`, `peregrine`, `kestrel-bin`) acquire a token once outside hot loops and
+//! invoke SIMD kernels through safe methods, enabling `#![forbid(unsafe_code)]` across every
+//! protocol crate with zero runtime overhead.
+
+use crate::field::f2_162::F2_162;
+use crate::field::q64::{Q64Ext, R128_D};
+use crate::ring::ifma_ntt::IfmaNttPlan128;
+use crate::ring::r64_q32::Q32Ext8;
+use crate::ring::s648::{Challenge162Signed, I16x8, S648PrimeNtt, S648RnsNtt, S648_D, S648_N81};
+
+#[cfg(target_arch = "x86_64")]
+use super::{has_avx512_ifma, has_avx512_q64, x86};
+
+/// Single-prime 648-point `u64` NTT buffer (`81 × 8` lanes).
+pub type S648NttU64 = [[u64; 8]; S648_N81];
+
+/// Dual-prime 31-bit Montgomery NTT accumulator pair across `NC` channels.
+pub type S648NttPair<const NC: usize> = ([S648NttU64; NC], [S648NttU64; NC]);
+
+/// Borrowed 31-bit Montgomery NTT parameters for exact `S648` convolution chunks.
+#[derive(Clone, Copy)]
+pub struct S648MontParamsRef<'a> {
+    pub p: u64,
+    pub pinv: u64,
+    pub w6_m: u64,
+    pub fwd_l1_m: [u64; 2],
+    pub fwd_l2_m: [u64; 4],
+    pub w3_m: u64,
+    pub r3_fwd_a1_m: &'a [Vec<[u64; 8]>; 4],
+    pub r3_fwd_a2_m: &'a [Vec<[u64; 8]>; 4],
+}
+
+/// Zero-sized capability token proving at runtime that AVX-512F/DQ/BW/VL + BMI2 are supported.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx512Q64Token {
+    #[cfg(target_arch = "x86_64")]
+    _priv: (),
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: core::convert::Infallible,
+}
+
+impl Avx512Q64Token {
+    /// Acquire the capability token if the host CPU supports AVX-512F/DQ/BW/VL + BMI2.
+    #[inline]
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx512_q64() {
+                return Some(Self { _priv: () });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn q64_sparse_leaf_acc(
+        self,
+        table: &[[u64; 2 * R128_D]],
+        ops: &[(u16, u8)],
+        out: &mut [u64; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_sparse_leaf_acc_avx512(table, ops, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, table, ops, out);
+    }
+
+    #[inline]
+    pub fn fold_one_hot_i32(
+        self,
+        cs_ext: &[[i32; 2 * R128_D]],
+        ops: &[(u16, u8)],
+        out: &mut [i64; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::fold_one_hot_i32_avx512(cs_ext, ops, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, cs_ext, ops, out);
+    }
+
+    #[inline]
+    pub fn q64_flat_gen_poly(self, k0: u64, k1: u64, row_k: usize, j: usize, out: &mut [u64; R128_D]) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_gen_poly_avx512(k0, k1, row_k, j, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, k0, k1, row_k, j, out);
+    }
+
+    #[inline]
+    pub fn q64_flat_gen_poly_ext(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        j: usize,
+        out: &mut [u64; 2 * R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_gen_poly_ext_avx512(k0, k1, row_k, j, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, k0, k1, row_k, j, out);
+    }
+
+    #[inline]
+    pub fn q64_flat_stream_comb(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        j_start: usize,
+        eq_slice: &[Q64Ext],
+        out: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_stream_comb_avx512(k0, k1, row_k, j_start, eq_slice, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, k0, k1, row_k, j_start, eq_slice, out);
+    }
+
+    #[inline]
+    pub fn gl_mac_slice(self, acc: &mut [u64], a: &[u64], b: &[u64]) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::gl_mac_slice_avx512(acc, a, b);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, acc, a, b);
+    }
+
+    #[inline]
+    pub fn p2_mac_slice(self, acc: &mut [u64], a: &[u64], b: &[u64]) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::p2_mac_slice_avx512(acc, a, b);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, acc, a, b);
+    }
+
+    #[inline]
+    pub fn gl_mul4_slice(
+        self,
+        h: &[u64],
+        e0: &[u64],
+        e1: &[u64],
+        e2: &[u64],
+        e3: &[u64],
+        o0: &mut [u64],
+        o1: &mut [u64],
+        o2: &mut [u64],
+        o3: &mut [u64],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::gl_mul4_slice_avx512(h, e0, e1, e2, e3, o0, o1, o2, o3);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, h, e0, e1, e2, e3, o0, o1, o2, o3);
+    }
+
+    #[inline]
+    pub fn q64ext_negacyclic_conv_dot(
+        self,
+        a: &[Q64Ext; R128_D],
+        b_ext_c0: &[u64; 2 * R128_D],
+        b_ext_c1: &[u64; 2 * R128_D],
+        target: &[Q64Ext; R128_D],
+    ) -> Q64Ext {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_negacyclic_conv_dot_avx512(a, b_ext_c0, b_ext_c1, target)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (a, b_ext_c0, b_ext_c1, target);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn shake256_x8_squeeze(self, inputs: [&[u8]; 8], outputs: &mut [&mut [u8]; 8]) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::shake256_x8_squeeze(inputs, outputs);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, inputs, outputs);
+    }
+
+    #[inline]
+    pub fn shake256_x8_32(self, inputs: [&[u8]; 8]) -> [[u8; 32]; 8] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::shake256_x8_32(inputs)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = inputs;
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q32ext8_eval_row_slots(
+        self,
+        weights: &[Q32Ext8],
+        a_row: &[[Q32Ext8; 8]],
+    ) -> [Q32Ext8; 8] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_q32ext8_eval_row_slots(weights, a_row)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (weights, a_row);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn acc_q32_ext8_poly(
+        self,
+        vals: &[[i64; 4]],
+        lim: usize,
+        eqp: [u32; 8],
+        acc: &mut [[[u64; 8]; 4]; 64],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_acc_q32_ext8_poly(vals, lim, eqp, acc);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, vals, lim, eqp, acc);
+    }
+
+    #[inline]
+    pub fn peregrine_round0_sig_eval(
+        self,
+        s1_0: &[i64],
+        s1_1: &[i64],
+        s2_0: &[i64],
+        s2_1: &[i64],
+        k_0: &[i64],
+        k_1: &[i64],
+        ht_0: &[Q64Ext],
+        ht_1: &[Q64Ext],
+        eq_rcoef: &[Q64Ext],
+        falcon_q: i64,
+    ) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::peregrine_round0_sig_eval_avx512(
+                s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef, falcon_q,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef, falcon_q,
+            );
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn peregrine_roundk_sig_eval(
+        self,
+        s1_0: &[Q64Ext],
+        s1_1: &[Q64Ext],
+        s2_0: &[Q64Ext],
+        s2_1: &[Q64Ext],
+        k_0: &[Q64Ext],
+        k_1: &[Q64Ext],
+        ht_0: &[Q64Ext],
+        ht_1: &[Q64Ext],
+        eq_rcoef: &[Q64Ext],
+        falcon_q: u64,
+    ) -> (Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::peregrine_roundk_sig_eval_avx512(
+                s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef, falcon_q,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef, falcon_q,
+            );
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn q64ext_msb_fold_i64(self, lo: &[i64], hi: &[i64], dst: &mut [Q64Ext], r: Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_msb_fold_i64_avx512(lo, hi, dst, r);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, lo, hi, dst, r);
+    }
+
+    #[inline]
+    pub fn q64ext_msb_fold_in_place(self, lo: &mut [Q64Ext], hi: &[Q64Ext], r: Q64Ext) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64ext_msb_fold_in_place_avx512(lo, hi, r);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, lo, hi, r);
+    }
+
+    #[inline]
+    pub fn adj_t_8cols(
+        self,
+        aext: &[Q64Ext],
+        c0: usize,
+        cs_pos: &[[u8; 40]],
+        cs_sgn: &[[i8; 40]],
+        out_chunk: &mut [Q64Ext],
+        ms: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::adj_t_8cols_avx512(aext, c0, cs_pos, cs_sgn, out_chunk, ms);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, aext, c0, cs_pos, cs_sgn, out_chunk, ms);
+    }
+
+    #[inline]
+    pub fn add_alpha_e_row_weights(
+        self,
+        ae_c0: &[u64; 324],
+        ae_c1: &[u64; 324],
+        bits: &[usize],
+        row_w: &mut [Q64Ext; S648_D],
+        u: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::add_alpha_e_row_weights_avx512(ae_c0, ae_c1, bits, row_w, u);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, ae_c0, ae_c1, bits, row_w, u);
+    }
+
+    #[inline]
+    pub fn s648_mont_dot_ajtai_chunk(
+        self,
+        n0: S648MontParamsRef<'_>,
+        n1: S648MontParamsRef<'_>,
+        a_coeffs: &[[i16; S648_D]],
+        w1: &[[i64; S648_D]],
+        start: usize,
+        end: usize,
+    ) -> S648NttPair<2> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::s648_mont_dot_ajtai_chunk_avx512(n0, n1, a_coeffs, w1, start, end)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (n0, n1, a_coeffs, w1, start, end);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_mont_dot_ajtai_rank1_chunk(
+        self,
+        n0: S648MontParamsRef<'_>,
+        n1: S648MontParamsRef<'_>,
+        a_coeffs: &[[i16; S648_D]],
+        w1: &[[i64; S648_D]],
+        start: usize,
+        end: usize,
+    ) -> (S648NttU64, S648NttU64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::s648_mont_dot_ajtai_rank1_chunk_avx512(n0, n1, a_coeffs, w1, start, end)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (n0, n1, a_coeffs, w1, start, end);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_mont_dot_t_chunk<const NC: usize>(
+        self,
+        n0: S648MontParamsRef<'_>,
+        n1: S648MontParamsRef<'_>,
+        t_cols: &[[[i16; S648_D]; NC]],
+        cs: &[Challenge162Signed],
+        start: usize,
+        end: usize,
+    ) -> S648NttPair<NC> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::s648_mont_dot_t_chunk_avx512(n0, n1, t_cols, cs, start, end)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (n0, n1, t_cols, cs, start, end);
+            match self._never {}
+        }
+    }
+}
+
+/// Zero-sized capability token proving at runtime that AVX-512F/DQ/IFMA/VL are supported.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx512IfmaToken {
+    #[cfg(target_arch = "x86_64")]
+    _priv: (),
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: core::convert::Infallible,
+}
+
+impl Avx512IfmaToken {
+    /// Acquire the capability token if the host CPU supports AVX-512IFMA (`vpmadd52`).
+    #[inline]
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx512_ifma() {
+                return Some(Self { _priv: () });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn ifma_stage_zs_col_32b(
+        self,
+        col: &[i64],
+        eq_poly: &[Q64Ext],
+        r_i: usize,
+        out: &mut [Q64Ext; R128_D],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_stage_zs_col_32b_avx512(col, eq_poly, r_i, out)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (col, eq_poly, r_i, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_i64_small_to_p_128(self, src: &[i64], dst: &mut [u64; R128_D], p: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_i64_small_to_p_128_avx512(src, dst, p)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (src, dst, p);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_ntt128_fwd(self, a: &mut [u64; R128_D], plan: &IfmaNttPlan128) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_ntt128_fwd_avx512(a, plan);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, a, plan);
+    }
+
+    #[inline]
+    pub fn ifma_ntt128_inv(self, a: &mut [u64; R128_D], plan: &IfmaNttPlan128) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_ntt128_inv_avx512(a, plan);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, a, plan);
+    }
+
+    #[inline]
+    pub fn ifma_deferred_mac_128(
+        self,
+        acc_lo: &mut [u64; R128_D],
+        acc_hi: &mut [u64; R128_D],
+        a: &[u64; R128_D],
+        b: &[u64; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_deferred_mac_128_avx512(acc_lo, acc_hi, a, b);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, acc_lo, acc_hi, a, b);
+    }
+
+    #[inline]
+    pub fn q64_flat_gen_poly_ifma(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        j: usize,
+        plans: &[IfmaNttPlan128; 3],
+        n_primes: usize,
+        out: &mut [[u64; R128_D]; 3],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_gen_poly_ifma_avx512(k0, k1, row_k, j, plans, n_primes, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, k0, k1, row_k, j, plans, n_primes, out);
+    }
+
+    #[inline]
+    pub fn q64_flat_stream_comb_ifma(
+        self,
+        k0: u64,
+        k1: u64,
+        row_k: usize,
+        j_start: usize,
+        eq_slice: &[Q64Ext],
+        out: &mut [Q64Ext; R128_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::q64_flat_stream_comb_ifma_avx512(k0, k1, row_k, j_start, eq_slice, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self._never, k0, k1, row_k, j_start, eq_slice, out);
+    }
+}
+
+/// Zero-sized capability token proving at runtime that AVX-512BW + VL + BMI2 are supported.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx512BwToken {
+    #[cfg(target_arch = "x86_64")]
+    _priv: (),
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: core::convert::Infallible,
+}
+
+impl Avx512BwToken {
+    /// Acquire the capability token if the host CPU supports AVX-512BW + VL + BMI2.
+    #[inline]
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::ring::s648::has_avx512bw() {
+                return Some(Self { _priv: () });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn s648_z1_col_packed(self, col: &[[u8; S648_N81]], eq: &[F2_162]) -> F2_162 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_z1_col_packed_avx512(col, eq)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (col, eq);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_commit_col_block_f2<const KAPPA_S: usize, const NP: usize>(
+        self,
+        rns: &S648RnsNtt,
+        p_idx: [usize; NP],
+        ntt_mont: &[Vec<[I16x8; S648_N81]>; NP],
+        w1: &[F2_162],
+        r_s: usize,
+        j_start: usize,
+        n_cols: usize,
+    ) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_commit_col_block_f2_avx512::<KAPPA_S, NP>(
+                rns, p_idx, ntt_mont, w1, r_s, j_start, n_cols,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (rns, p_idx, ntt_mont, w1, r_s, j_start, n_cols);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_commit_col_block_packed<const KAPPA_S: usize, const NP: usize>(
+        self,
+        rns: &S648RnsNtt,
+        p_idx: [usize; NP],
+        ntt_mont: &[Vec<[I16x8; S648_N81]>; NP],
+        w1_packed: &[[u8; S648_N81]],
+        r_s: usize,
+        j_start: usize,
+        n_cols: usize,
+    ) -> Vec<[[[i16; S648_D]; KAPPA_S]; NP]> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_commit_col_block_packed_avx512::<KAPPA_S, NP>(
+                rns, p_idx, ntt_mont, w1_packed, r_s, j_start, n_cols,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (rns, p_idx, ntt_mont, w1_packed, r_s, j_start, n_cols);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_fold_1prime_worker_f2(
+        self,
+        ntt1: &S648PrimeNtt,
+        w1: &[F2_162],
+        c_ntt1: &[[I16x8; S648_N81]],
+        r_s: usize,
+        j_begin: usize,
+        j_end: usize,
+    ) -> Vec<[I16x8; S648_N81]> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_fold_1prime_worker_f2_avx512(
+                ntt1, w1, c_ntt1, r_s, j_begin, j_end,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ntt1, w1, c_ntt1, r_s, j_begin, j_end);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn s648_fold_1prime_worker_packed(
+        self,
+        ntt1: &S648PrimeNtt,
+        w1_packed: &[[u8; S648_N81]],
+        c_ntt1: &[[I16x8; S648_N81]],
+        r_s: usize,
+        j_begin: usize,
+        j_end: usize,
+    ) -> Vec<[I16x8; S648_N81]> {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_fold_1prime_worker_packed_avx512(
+                ntt1, w1_packed, c_ntt1, r_s, j_begin, j_end,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ntt1, w1_packed, c_ntt1, r_s, j_begin, j_end);
+            match self._never {}
+        }
+    }
+}

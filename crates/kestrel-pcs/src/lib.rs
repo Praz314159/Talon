@@ -11,6 +11,8 @@
 //! - **Canonical wire codecs:** [`KestrelCommitment::to_bytes`] and [`KestrelProof::to_bytes`]
 //!   serialize tightly packed, strictly validated proofs.
 
+#![forbid(unsafe_code)]
+
 pub(crate) mod bridge;
 mod engine;
 pub mod error;

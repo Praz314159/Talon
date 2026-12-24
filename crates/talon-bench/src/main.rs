@@ -8,6 +8,8 @@
 //! Usage:
 //!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
 
+#![forbid(unsafe_code)]
+
 use std::time::Instant;
 
 use kestrel_bin::{

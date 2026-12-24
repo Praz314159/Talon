@@ -14,6 +14,8 @@
 //! - **Epoch-registry mode** ([`EpochRegistry`] + [`Peregrine::aggregate_epoch`] / [`Peregrine::verify_epoch`]):
 //!   precommitted validator set via `kestrel-pcs` Split-Root opening (zero raw public keys on verifier).
 
+#![forbid(unsafe_code)]
+
 mod epoch;
 pub mod error;
 pub mod ntt_ring;

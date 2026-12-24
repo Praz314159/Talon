@@ -39,6 +39,9 @@ pub fn has_avx512_ifma() -> bool {
     }
 }
 
+pub mod dispatch;
+pub use dispatch::{Avx512BwToken, Avx512IfmaToken, Avx512Q64Token, S648MontParamsRef};
+
 #[cfg(target_arch = "x86_64")]
 pub mod bin1;
 #[cfg(target_arch = "x86_64")]

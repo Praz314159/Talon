@@ -192,13 +192,8 @@ pub(crate) fn negacyclic_conv_dot_q64ext(
     b_ext_c1: &[u64; 2 * R128_D],
     target: &[Q64Ext; R128_D],
 ) -> Q64Ext {
-    #[cfg(target_arch = "x86_64")]
-    if talon_math::arch::avx512::has_avx512_q64() {
-        return unsafe {
-            talon_math::arch::avx512::x86::q64ext_negacyclic_conv_dot_avx512(
-                a, b_ext_c0, b_ext_c1, target,
-            )
-        };
+    if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
+        return avx.q64ext_negacyclic_conv_dot(a, b_ext_c0, b_ext_c1, target);
     }
     let _ = (b_ext_c0, b_ext_c1);
     let mut conv = [Q64ExtAcc::ZERO; R128_D];

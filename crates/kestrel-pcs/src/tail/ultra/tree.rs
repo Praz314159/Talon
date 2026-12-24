@@ -100,8 +100,8 @@ impl Q32TruncatedTreeAjtai {
         (row_ntt, row_k0)
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn gen_row_group_x8(
+        avx: talon_math::arch::avx512::Avx512Q64Token,
         ntt: &PartialNtt64Q32,
         seed: &[u8; 32],
         domain_id: u64,
@@ -135,9 +135,7 @@ impl Q32TruncatedTreeAjtai {
                 b6.as_mut_slice(),
                 b7.as_mut_slice(),
             ];
-            unsafe {
-                talon_math::arch::avx512::x86::shake256_x8_squeeze(in_refs, &mut out_refs);
-            }
+            avx.shake256_x8_squeeze(in_refs, &mut out_refs);
         }
         let mut out = Vec::with_capacity(count);
         for l in 0..count {
@@ -208,60 +206,52 @@ impl Q32TruncatedTreeAjtai {
         for &(_, kappa, n_polys) in specs {
             assert!(n_polys >= 1 && kappa >= 1);
         }
-        #[cfg(target_arch = "x86_64")]
-        let use_x8 = talon_math::arch::avx512::has_avx512_q64();
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_x8 = false;
-
-        if use_x8 {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut tasks: Vec<(usize, u64, usize, usize, usize)> = Vec::new();
-                for (mi, &(dom, kappa, np)) in specs.iter().enumerate() {
-                    let mut k = 0usize;
-                    while k < kappa {
-                        let cnt = (kappa - k).min(8);
-                        tasks.push((mi, dom, k, cnt, np));
-                        k += cnt;
-                    }
+        if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
+            let mut tasks: Vec<(usize, u64, usize, usize, usize)> = Vec::new();
+            for (mi, &(dom, kappa, np)) in specs.iter().enumerate() {
+                let mut k = 0usize;
+                while k < kappa {
+                    let cnt = (kappa - k).min(8);
+                    tasks.push((mi, dom, k, cnt, np));
+                    k += cnt;
                 }
-                let run_task = |ti: usize| {
-                    let (mi, dom, k, cnt, np) = tasks[ti];
-                    let rows = if cnt >= 2 {
-                        Self::gen_row_group_x8(ntt, seed, dom, k, cnt, np)
-                    } else {
-                        vec![Self::gen_row_scalar(ntt, seed, dom, k, np)]
-                    };
-                    (mi, rows)
-                };
-                let groups: Vec<_> = if tasks.len() >= 2 && num_threads() > 1 {
-                    par_map_range(tasks.len(), run_task)
-                } else {
-                    (0..tasks.len()).map(run_task).collect()
-                };
-                let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
-                    .iter()
-                    .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
-                    .collect();
-                for (mi, rows) in groups {
-                    let (ref mut a_ntt, ref mut a_k0) = mats[mi];
-                    for (mut rn, mut rk) in rows {
-                        a_ntt.append(&mut rn);
-                        a_k0.append(&mut rk);
-                    }
-                }
-                return specs
-                    .iter()
-                    .zip(mats)
-                    .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
-                        ntt: Arc::clone(ntt),
-                        kappa,
-                        n_polys,
-                        a_ntt,
-                        a_k0,
-                    })
-                    .collect();
             }
+            let run_task = |ti: usize| {
+                let (mi, dom, k, cnt, np) = tasks[ti];
+                let rows = if cnt >= 2 {
+                    Self::gen_row_group_x8(avx, ntt, seed, dom, k, cnt, np)
+                } else {
+                    vec![Self::gen_row_scalar(ntt, seed, dom, k, np)]
+                };
+                (mi, rows)
+            };
+            let groups: Vec<_> = if tasks.len() >= 2 && num_threads() > 1 {
+                par_map_range(tasks.len(), run_task)
+            } else {
+                (0..tasks.len()).map(run_task).collect()
+            };
+            let mut mats: Vec<(Vec<[u32; R64_D]>, Vec<[Q32Ext8; R64_SLOTS]>)> = specs
+                .iter()
+                .map(|&(_, k, np)| (Vec::with_capacity(k * np), Vec::with_capacity(k * np)))
+                .collect();
+            for (mi, rows) in groups {
+                let (ref mut a_ntt, ref mut a_k0) = mats[mi];
+                for (mut rn, mut rk) in rows {
+                    a_ntt.append(&mut rn);
+                    a_k0.append(&mut rk);
+                }
+            }
+            return specs
+                .iter()
+                .zip(mats)
+                .map(|(&(_, kappa, n_polys), (a_ntt, a_k0))| Self {
+                    ntt: Arc::clone(ntt),
+                    kappa,
+                    n_polys,
+                    a_ntt,
+                    a_k0,
+                })
+                .collect();
         }
 
         let mut tasks: Vec<(usize, u64, usize, usize)> = Vec::new();
@@ -392,14 +382,10 @@ impl Q32TruncatedTreeAjtai {
         let eval_row = |row: usize| -> Q32Ext8 {
             let base = row * np;
             let al_r = &alpha[row];
-            #[cfg(target_arch = "x86_64")]
-            if talon_math::arch::avx512::has_avx512_q64() && len <= 4_000_000 {
-                let dots = unsafe {
-                    talon_math::arch::avx512::x86::avx512_q32ext8_eval_row_slots(
-                        &weights[..len],
-                        &self.a_k0[base..base + len],
-                    )
-                };
+            if let Some(avx) =
+                talon_math::arch::avx512::Avx512Q64Token::try_new().filter(|_| len <= 4_000_000)
+            {
+                let dots = avx.q32ext8_eval_row_slots(&weights[..len], &self.a_k0[base..base + len]);
                 let mut row_tot = Q32Ext8::ZERO;
                 for s in 0..R64_SLOTS {
                     row_tot = row_tot.add(eq_slot[s].mul(al_r[s]).mul(dots[s]));

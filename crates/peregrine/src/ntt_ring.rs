@@ -112,28 +112,12 @@ pub fn compute_h_tilde_from_hat(
     let mut b1 = [0u64; FALCON_N];
     let mut b2 = [0u64; FALCON_N];
     let mut b3 = [0u64; FALCON_N];
-    #[cfg(target_arch = "x86_64")]
-    let used_avx = if talon_math::arch::avx512::has_avx512_q64() {
-        unsafe {
-            talon_math::arch::avx512::x86::gl_mul4_slice_avx512(
-                h_ntt_gl,
-                &eq_hat[0],
-                &eq_hat[1],
-                &eq_hat[2],
-                &eq_hat[3],
-                &mut b0,
-                &mut b1,
-                &mut b2,
-                &mut b3,
-            );
-        }
-        true
+    if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
+        avx.gl_mul4_slice(
+            h_ntt_gl, &eq_hat[0], &eq_hat[1], &eq_hat[2], &eq_hat[3], &mut b0, &mut b1, &mut b2,
+            &mut b3,
+        );
     } else {
-        false
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let used_avx = false;
-    if !used_avx {
         for k in 0..FALCON_N {
             let hk = h_ntt_gl[k];
             b0[k] = gl_mul_nc(hk, eq_hat[0][k]);

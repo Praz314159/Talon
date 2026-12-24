@@ -23,7 +23,7 @@ pub(crate) fn fast_streaming_i16_dot_masked(
     let mut parts = vec![Q64ExtAcc::ZERO; nt];
 
     #[cfg(target_arch = "x86_64")]
-    if talon_math::arch::avx512::has_avx512_ifma() {
+    if let Some(avx) = talon_math::arch::avx512::Avx512IfmaToken::try_new() {
         let plan = talon_math::arch::avx512::x86::Avx512FalconDotPlan::new(u);
         let plan_ref = &plan;
         par_scope(|scope| {
@@ -36,7 +36,7 @@ pub(crate) fn fast_streaming_i16_dot_masked(
                         if bitmask.is_some_and(|bm| !bm[i]) {
                             continue;
                         }
-                        let row_val = unsafe { plan_ref.dot_i16_avx512_ifma(&rows[i]) };
+                        let row_val = plan_ref.dot_i16(avx, &rows[i]);
                         acc.add_mul(eq_sig[i], row_val);
                     }
                     *slot = acc;
@@ -143,22 +143,28 @@ pub(crate) fn absorb_streaming_statement_i16(
         }
     };
 
+    let avx_q64 = talon_math::arch::avx512::Avx512Q64Token::try_new();
     let group_digests: Vec<Vec<[u8; 32]>> = par_map_range(n_groups, |gid| {
         let base = gid * 8;
         let cnt = (n_leaves - base).min(8);
-        #[cfg(target_arch = "x86_64")]
+        let full_uniform = cnt == 8 && (base + 8) * LEAF_SIGS <= pks.len();
+        if full_uniform
+            && let Some(avx) = avx_q64
         {
-            let full_uniform = cnt == 8 && (base + 8) * LEAF_SIGS <= pks.len();
-            if full_uniform && talon_math::arch::avx512::has_avx512_q64() {
-                let cap = 4 + LEAF_SIGS * FALCON_N * if matches!(targets, StreamingTargets::PerRecord(_)) { 4 } else { 2 };
-                let mut bufs: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::with_capacity(cap));
-                for k in 0..8 {
-                    fill_leaf(base + k, &mut bufs[k]);
-                }
-                let refs: [&[u8]; 8] = std::array::from_fn(|k| bufs[k].as_slice());
-                let d8 = unsafe { talon_math::arch::avx512::x86::shake256_x8_32(refs) };
-                return d8.to_vec();
+            let cap = 4
+                + LEAF_SIGS
+                    * FALCON_N
+                    * if matches!(targets, StreamingTargets::PerRecord(_)) {
+                        4
+                    } else {
+                        2
+                    };
+            let mut bufs: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::with_capacity(cap));
+            for k in 0..8 {
+                fill_leaf(base + k, &mut bufs[k]);
             }
+            let refs: [&[u8]; 8] = std::array::from_fn(|k| bufs[k].as_slice());
+            return avx.shake256_x8_32(refs).to_vec();
         }
         let mut buf = Vec::new();
         let mut res = Vec::with_capacity(cnt);

@@ -8,6 +8,7 @@ use kestrel_pcs::{
     verify_split_with_seed, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof,
     Q64SisNode,
 };
+use talon_math::arch::avx512::{Avx512BwToken, Avx512Q64Token};
 use talon_math::config::{num_threads, par_map_range, ProverConfig};
 use talon_math::field::f2_162::{
     build_eq_table_f2_162_lsb, eval_mle_f2_162_lsb, F2_162, F2_162_WIRE_BYTES, R162_D,
@@ -21,8 +22,6 @@ use talon_math::projections::bin1::{
     Bin1Proj2Level, BIN1_2L_EXTRACTION_FACTOR, BIN1_2L_NORM_SQ_NUM, BIN1_OUT,
 };
 use talon_math::projections::kane_nelson::{absorb_kn_y, checked_l2_norm_sq_i64, dot_eta_y};
-#[cfg(target_arch = "x86_64")]
-use talon_math::ring::s648::{has_avx512bw, unpack_s648_bytes_to_4_f2_162_avx512};
 use talon_math::ring::s648::{
     unpack_s648_bytes_to_4_f2_162, unpack_s648_to_4_r162_i64, Challenge162Signed, S648RnsNtt,
     S648_D, S648_PRIMES,
@@ -487,38 +486,26 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
                 acc
             })
         }
-        BinaryWitness::PackedS648(pk) => par_map_range(lay.m_s, |j| {
-            let col = &pk[j * lay.r_s..(j + 1) * lay.r_s];
-            #[cfg(target_arch = "x86_64")]
-            if has_avx512bw() {
-                #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
-                unsafe fn z1_col_avx(col: &[[u8; 81]], eq: &[F2_162]) -> F2_162 {
-                    let mut acc = F2_162::ZERO;
-                    for (rho, bytes) in col.iter().enumerate() {
-                        let q = unsafe { unpack_s648_bytes_to_4_f2_162_avx512(bytes) };
-                        let base = rho * 4;
-                        for u in 0..4 {
-                            if !q[u].is_zero() {
-                                acc = acc.add(q[u].mul(eq[base + u]));
-                            }
+        BinaryWitness::PackedS648(pk) => {
+            let avx_bw = Avx512BwToken::try_new();
+            par_map_range(lay.m_s, |j| {
+                let col = &pk[j * lay.r_s..(j + 1) * lay.r_s];
+                if let Some(avx) = avx_bw {
+                    return avx.s648_z1_col_packed(col, &eq_row_sub);
+                }
+                let mut acc = F2_162::ZERO;
+                for (rho, bytes) in col.iter().enumerate() {
+                    let q = unpack_s648_bytes_to_4_f2_162(bytes);
+                    let base = rho * 4;
+                    for u in 0..4 {
+                        if !q[u].is_zero() {
+                            acc = acc.add(q[u].mul(eq_row_sub[base + u]));
                         }
                     }
-                    acc
                 }
-                return unsafe { z1_col_avx(col, &eq_row_sub) };
-            }
-            let mut acc = F2_162::ZERO;
-            for (rho, bytes) in col.iter().enumerate() {
-                let q = unpack_s648_bytes_to_4_f2_162(bytes);
-                let base = rho * 4;
-                for u in 0..4 {
-                    if !q[u].is_zero() {
-                        acc = acc.add(q[u].mul(eq_row_sub[base + u]));
-                    }
-                }
-            }
-            acc
-        }),
+                acc
+            })
+        }
     };
     for &zj in &z1 {
         zj.absorb_into(b"kb_z1", &mut tr);
@@ -708,7 +695,7 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
     let slot_stride = 2usize << log_m;
     let nt_l = num_threads().min(16);
     let slots_per_t = (total_t_slots.div_ceil(nt_l) + 7) & !7;
-    let use_avx = talon_math::arch::avx512::has_avx512_q64();
+    let avx_q64 = Avx512Q64Token::try_new();
     let cs_pos_arr: Vec<[u8; 40]> = cs.iter().map(|c| c.pos).collect();
     let cs_sgn_arr: Vec<[i8; 40]> = cs.iter().map(|c| c.sgn).collect();
     talon_math::config::par_scope(|s| {
@@ -723,30 +710,26 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
             s.spawn(move || {
                 let n_sl = chunk.len() / slot_stride;
                 let mut ds = 0usize;
-                #[cfg(target_arch = "x86_64")]
-                if use_avx {
+                if let Some(avx) = avx_q64 {
                     while ds + 8 <= n_sl {
                         let g_slot = slot0 + ds;
                         let ch = g_slot / S648_D;
                         let c = g_slot - ch * S648_D;
                         if c + 8 <= S648_D {
-                            unsafe {
-                                talon_math::arch::avx512::x86::adj_t_8cols_avx512(
-                                    &aext_ref[ch],
-                                    c,
-                                    pos_ref,
-                                    sgn_ref,
-                                    &mut chunk[ds * slot_stride..(ds + 8) * slot_stride],
-                                    ms,
-                                );
-                            }
+                            avx.adj_t_8cols(
+                                &aext_ref[ch],
+                                c,
+                                pos_ref,
+                                sgn_ref,
+                                &mut chunk[ds * slot_stride..(ds + 8) * slot_stride],
+                                ms,
+                            );
                             ds += 8;
                             continue;
                         }
                         break;
                     }
                 }
-                let _ = (use_avx, pos_ref, sgn_ref);
                 while ds < n_sl {
                     let g_slot = slot0 + ds;
                     let ch = g_slot / S648_D;
@@ -806,11 +789,8 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
                 for limb in 0..4 {
                     let dst = &mut gl_acc[limb];
                     let src = &ext_ntt[limb];
-                    #[cfg(target_arch = "x86_64")]
-                    if use_avx {
-                        unsafe {
-                            talon_math::arch::avx512::x86::gl_mac_slice_avx512(dst, &a_ntt, src);
-                        }
+                    if let Some(avx) = avx_q64 {
+                        avx.gl_mac_slice(dst, &a_ntt, src);
                         continue;
                     }
                     for idx in 0..GL_N2048 {
@@ -836,20 +816,10 @@ pub(crate) fn open_inner<const KAPPA_S: usize, const NP: usize>(
                     word &= word - 1;
                 }
             }
-            #[cfg(target_arch = "x86_64")]
-            if use_avx {
-                unsafe {
-                    talon_math::arch::avx512::x86::add_alpha_e_row_weights_avx512(
-                        &ae_c0,
-                        &ae_c1,
-                        &bits[..nb],
-                        &mut row_w,
-                        u,
-                    );
-                }
+            if let Some(avx) = avx_q64 {
+                avx.add_alpha_e_row_weights(&ae_c0, &ae_c1, &bits[..nb], &mut row_w, u);
                 continue;
             }
-            let _ = (&ae_c0, &ae_c1);
             for c in 0..R162_D {
                 let mut acc = Q64ExtAcc::ZERO;
                 for bi in 0..nb {

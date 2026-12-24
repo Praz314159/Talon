@@ -2,7 +2,8 @@
 
 use std::arch::x86_64::*;
 
-use crate::ring::s648::{S648_D, S648_N81};
+use super::dispatch::{S648MontParamsRef, S648NttPair, S648NttU64};
+use crate::ring::s648::{Challenge162Signed, S648_D, S648_N81};
 
 
 // =========================================================================
@@ -261,6 +262,228 @@ pub unsafe fn ntt648_mont_mac_avx512(
             let prod = mont31_mul_x8(a[i], b[i], vp, vpinv);
             acc[i] = mod31_add_x8(acc[i], prod, vp);
         }
+    }
+}
+
+/// Rank-2 (`kappa_S = 2`) chunked exact `A_1 * w_1` Montgomery dot product over `S_{648}`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn s648_mont_dot_ajtai_chunk_avx512(
+    n0: S648MontParamsRef<'_>,
+    n1: S648MontParamsRef<'_>,
+    a_coeffs: &[[i16; S648_D]],
+    w1: &[[i64; S648_D]],
+    start: usize,
+    end: usize,
+) -> S648NttPair<2> {
+    unsafe {
+        let mut acc0 = [[_mm512_setzero_si512(); S648_N81]; 2];
+        let mut acc1 = [[_mm512_setzero_si512(); S648_N81]; 2];
+        for rho in start..end {
+            let w0 = ntt648_fwd_i64_avx512(
+                &w1[rho],
+                n0.p,
+                n0.pinv,
+                n0.w6_m,
+                n0.fwd_l1_m,
+                n0.fwd_l2_m,
+                n0.w3_m,
+                n0.r3_fwd_a1_m,
+                n0.r3_fwd_a2_m,
+            );
+            let w1n = ntt648_fwd_i64_avx512(
+                &w1[rho],
+                n1.p,
+                n1.pinv,
+                n1.w6_m,
+                n1.fwd_l1_m,
+                n1.fwd_l2_m,
+                n1.w3_m,
+                n1.r3_fwd_a1_m,
+                n1.r3_fwd_a2_m,
+            );
+            for k in 0..2 {
+                let a0 = ntt648_fwd_i16_avx512(
+                    &a_coeffs[rho * 2 + k],
+                    n0.p,
+                    n0.pinv,
+                    n0.w6_m,
+                    n0.fwd_l1_m,
+                    n0.fwd_l2_m,
+                    n0.w3_m,
+                    n0.r3_fwd_a1_m,
+                    n0.r3_fwd_a2_m,
+                );
+                let a1 = ntt648_fwd_i16_avx512(
+                    &a_coeffs[rho * 2 + k],
+                    n1.p,
+                    n1.pinv,
+                    n1.w6_m,
+                    n1.fwd_l1_m,
+                    n1.fwd_l2_m,
+                    n1.w3_m,
+                    n1.r3_fwd_a1_m,
+                    n1.r3_fwd_a2_m,
+                );
+                ntt648_mont_mac_avx512(&mut acc0[k], &a0, &w0, n0.p, n0.pinv);
+                ntt648_mont_mac_avx512(&mut acc1[k], &a1, &w1n, n1.p, n1.pinv);
+            }
+        }
+        let mut out0 = [[[0u64; 8]; S648_N81]; 2];
+        let mut out1 = [[[0u64; 8]; S648_N81]; 2];
+        for k in 0..2 {
+            for i in 0..S648_N81 {
+                _mm512_storeu_si512(out0[k][i].as_mut_ptr() as *mut __m512i, acc0[k][i]);
+                _mm512_storeu_si512(out1[k][i].as_mut_ptr() as *mut __m512i, acc1[k][i]);
+            }
+        }
+        (out0, out1)
+    }
+}
+
+/// Rank-1 (`kappa_S = 1`) chunked exact `A_1 * w_1` Montgomery dot product over `S_{648}`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn s648_mont_dot_ajtai_rank1_chunk_avx512(
+    n0: S648MontParamsRef<'_>,
+    n1: S648MontParamsRef<'_>,
+    a_coeffs: &[[i16; S648_D]],
+    w1: &[[i64; S648_D]],
+    start: usize,
+    end: usize,
+) -> (S648NttU64, S648NttU64) {
+    unsafe {
+        let mut acc0 = [_mm512_setzero_si512(); S648_N81];
+        let mut acc1 = [_mm512_setzero_si512(); S648_N81];
+        for rho in start..end {
+            let w0 = ntt648_fwd_i64_avx512(
+                &w1[rho],
+                n0.p,
+                n0.pinv,
+                n0.w6_m,
+                n0.fwd_l1_m,
+                n0.fwd_l2_m,
+                n0.w3_m,
+                n0.r3_fwd_a1_m,
+                n0.r3_fwd_a2_m,
+            );
+            let w1n = ntt648_fwd_i64_avx512(
+                &w1[rho],
+                n1.p,
+                n1.pinv,
+                n1.w6_m,
+                n1.fwd_l1_m,
+                n1.fwd_l2_m,
+                n1.w3_m,
+                n1.r3_fwd_a1_m,
+                n1.r3_fwd_a2_m,
+            );
+            let a0 = ntt648_fwd_i16_avx512(
+                &a_coeffs[rho],
+                n0.p,
+                n0.pinv,
+                n0.w6_m,
+                n0.fwd_l1_m,
+                n0.fwd_l2_m,
+                n0.w3_m,
+                n0.r3_fwd_a1_m,
+                n0.r3_fwd_a2_m,
+            );
+            let a1 = ntt648_fwd_i16_avx512(
+                &a_coeffs[rho],
+                n1.p,
+                n1.pinv,
+                n1.w6_m,
+                n1.fwd_l1_m,
+                n1.fwd_l2_m,
+                n1.w3_m,
+                n1.r3_fwd_a1_m,
+                n1.r3_fwd_a2_m,
+            );
+            ntt648_mont_mac_avx512(&mut acc0, &a0, &w0, n0.p, n0.pinv);
+            ntt648_mont_mac_avx512(&mut acc1, &a1, &w1n, n1.p, n1.pinv);
+        }
+        let mut out0 = [[0u64; 8]; S648_N81];
+        let mut out1 = [[0u64; 8]; S648_N81];
+        for i in 0..S648_N81 {
+            _mm512_storeu_si512(out0[i].as_mut_ptr() as *mut __m512i, acc0[i]);
+            _mm512_storeu_si512(out1[i].as_mut_ptr() as *mut __m512i, acc1[i]);
+        }
+        (out0, out1)
+    }
+}
+
+/// `NC`-channel chunked exact `T_1 * c_1` Montgomery dot product over `S_{648}`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn s648_mont_dot_t_chunk_avx512<const NC: usize>(
+    n0: S648MontParamsRef<'_>,
+    n1: S648MontParamsRef<'_>,
+    t_cols: &[[[i16; S648_D]; NC]],
+    cs: &[Challenge162Signed],
+    start: usize,
+    end: usize,
+) -> S648NttPair<NC> {
+    unsafe {
+        let mut acc0 = [[_mm512_setzero_si512(); S648_N81]; NC];
+        let mut acc1 = [[_mm512_setzero_si512(); S648_N81]; NC];
+        for j in start..end {
+            let c_poly = cs[j].to_s648_i16();
+            let c0 = ntt648_fwd_i16_avx512(
+                &c_poly,
+                n0.p,
+                n0.pinv,
+                n0.w6_m,
+                n0.fwd_l1_m,
+                n0.fwd_l2_m,
+                n0.w3_m,
+                n0.r3_fwd_a1_m,
+                n0.r3_fwd_a2_m,
+            );
+            let c1 = ntt648_fwd_i16_avx512(
+                &c_poly,
+                n1.p,
+                n1.pinv,
+                n1.w6_m,
+                n1.fwd_l1_m,
+                n1.fwd_l2_m,
+                n1.w3_m,
+                n1.r3_fwd_a1_m,
+                n1.r3_fwd_a2_m,
+            );
+            for ch in 0..NC {
+                let t0 = ntt648_fwd_i16_avx512(
+                    &t_cols[j][ch],
+                    n0.p,
+                    n0.pinv,
+                    n0.w6_m,
+                    n0.fwd_l1_m,
+                    n0.fwd_l2_m,
+                    n0.w3_m,
+                    n0.r3_fwd_a1_m,
+                    n0.r3_fwd_a2_m,
+                );
+                let t1 = ntt648_fwd_i16_avx512(
+                    &t_cols[j][ch],
+                    n1.p,
+                    n1.pinv,
+                    n1.w6_m,
+                    n1.fwd_l1_m,
+                    n1.fwd_l2_m,
+                    n1.w3_m,
+                    n1.r3_fwd_a1_m,
+                    n1.r3_fwd_a2_m,
+                );
+                ntt648_mont_mac_avx512(&mut acc0[ch], &t0, &c0, n0.p, n0.pinv);
+                ntt648_mont_mac_avx512(&mut acc1[ch], &t1, &c1, n1.p, n1.pinv);
+            }
+        }
+        let mut out0 = [[[0u64; 8]; S648_N81]; NC];
+        let mut out1 = [[[0u64; 8]; S648_N81]; NC];
+        for ch in 0..NC {
+            for i in 0..S648_N81 {
+                _mm512_storeu_si512(out0[ch][i].as_mut_ptr() as *mut __m512i, acc0[ch][i]);
+                _mm512_storeu_si512(out1[ch][i].as_mut_ptr() as *mut __m512i, acc1[ch][i]);
+            }
+        }
+        (out0, out1)
     }
 }
 

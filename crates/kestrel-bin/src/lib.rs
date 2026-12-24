@@ -9,6 +9,8 @@
 //! - [`KestrelBinR1StrictParams`] (`KAPPA_S = 1, NP = 3`, $q_1 \approx 2^{41.59}$): `101b` PQ strict / `127b` PQ direct.
 //! - [`KestrelBinR1FastParams`] (`KAPPA_S = 1, NP = 2`, $q_1 \approx 2^{28.34}$): `100b` PQ direct, `5 GB/s` commit.
 
+#![forbid(unsafe_code)]
+
 pub mod error;
 pub mod exact64;
 pub mod protocol;

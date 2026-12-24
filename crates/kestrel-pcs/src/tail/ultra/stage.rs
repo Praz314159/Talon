@@ -442,8 +442,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     }
 
     let eval_range = |p_lo: usize, p_hi: usize| -> Q32Ext8 {
-        #[cfg(target_arch = "x86_64")]
-        if talon_math::arch::avx512::has_avx512_q64() {
+        if let Some(avx) = talon_math::arch::avx512::Avx512Q64Token::try_new() {
             let mut poly_acc_u64 = [[[0u64; 8]; ULTRA_LIFTS]; R64_D];
             let mut dot_buf = [[0i64; 4]; 1024];
             let mut tot_buf = [[0i64; 4]; R64_D];
@@ -492,14 +491,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                             acc_l
                         };
                     }
-                    unsafe {
-                        talon_math::arch::avx512::x86::avx512_acc_q32_ext8_poly(
-                            &tot_buf,
-                            R64_D,
-                            eqp.c,
-                            &mut poly_acc_u64,
-                        );
-                    }
+                    avx.acc_q32_ext8_poly(&tot_buf, R64_D, eqp.c, &mut poly_acc_u64);
                 }
                 p += batch_p;
             }
