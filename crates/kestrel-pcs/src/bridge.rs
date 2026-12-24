@@ -1608,7 +1608,24 @@ pub(crate) fn fold_w_view_to_rows(
                                 }
                                 FlatWitness::I8(ws) => {
                                     let lo = j * col_scalars + rho_off;
-                                    ifma_tok.ifma_i8_to_p_128(&ws[lo..lo + R128_D], &mut x0, p0)
+                                    if lo >= ws.len() {
+                                        continue;
+                                    }
+                                    if lo + R128_D <= ws.len() {
+                                        ifma_tok.ifma_i8_to_p_128(&ws[lo..lo + R128_D], &mut x0, p0)
+                                    } else {
+                                        let Some(src) = poly_slice_clamped(
+                                            &w,
+                                            j,
+                                            col_scalars,
+                                            m_i,
+                                            rho_off,
+                                            &mut w_scratch,
+                                        ) else {
+                                            continue;
+                                        };
+                                        ifma_tok.ifma_i64_small_to_p_128(src, &mut x0, p0)
+                                    }
                                 }
                                 _ => {
                                     let Some(src) = poly_slice_clamped(

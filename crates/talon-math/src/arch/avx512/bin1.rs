@@ -10,7 +10,7 @@
 use std::arch::x86_64::*;
 
 use crate::field::q64::{Q64Ext, q_reduce128};
-use crate::ring::r64_q32::{Q32_C, Q32_OMEGA16, Q32_P64, Q32Ext8, q32_from_i64, q32_mul};
+use crate::ring::r64_q32::{Q32_C, Q32_OMEGA16, Q32_P64, Q32Ext8, q32_mul};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq")]
