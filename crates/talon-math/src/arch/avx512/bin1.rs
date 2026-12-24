@@ -1340,3 +1340,152 @@ pub unsafe fn avx512_q32_slot_dot_row(
     }
     out
 }
+
+/// 8-wide AVX-512IFMA `KestrelBin` verifier `a_bar` chunk contraction:
+/// computes `out[c] = sum_{rho = r_lo..r_hi} a_polys[rho * kappa_s + k][c] * eq_r[rho]` over `F_{q^2}`
+/// where `|a_polys| <= 9720` (`BIAS = 10240 -> u in [520, 19960] < 2^15`, `u * 32b < 2^47 < 2^52`).
+/// Tiles `rho` in L2-resident 256-row blocks and accumulates 32 coefficients (4 ZMMs) in registers!
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn avx512_ifma_s648_a_bar_chunk(
+    a_polys: &[[i16; 648]],
+    eq_r: &[Q64Ext],
+    r_lo: usize,
+    r_hi: usize,
+    kappa_s: usize,
+    k: usize,
+    out: &mut [Q64Ext; 648],
+) {
+    use crate::field::q64::{q_add, q_mul, q_reduce128, q_sub};
+    const BIAS: i64 = 10_240;
+    const RHO_TILE: usize = 256;
+    const MASK32: u64 = 0xFFFF_FFFF;
+
+    out.fill(Q64Ext::ZERO);
+    if r_lo >= r_hi {
+        return;
+    }
+
+    unsafe {
+        let v_bias = _mm512_set1_epi64(BIAS);
+        let zero = _mm512_setzero_si512();
+        let mut acc_c0 = [0u64; 648];
+        let mut acc_c1 = [0u64; 648];
+        let mut sum_eq = Q64Ext::ZERO;
+
+        let mut e0_lo = [0u64; RHO_TILE];
+        let mut e0_hi = [0u64; RHO_TILE];
+        let mut e1_lo = [0u64; RHO_TILE];
+        let mut e1_hi = [0u64; RHO_TILE];
+
+        let mut r_base = r_lo;
+        while r_base < r_hi {
+            let r_len = RHO_TILE.min(r_hi - r_base);
+            for t in 0..r_len {
+                let e = *eq_r.get_unchecked(r_base + t);
+                sum_eq = sum_eq.add(e);
+                e0_lo[t] = e.c0 & MASK32;
+                e0_hi[t] = e.c0 >> 32;
+                e1_lo[t] = e.c1 & MASK32;
+                e1_hi[t] = e.c1 >> 32;
+            }
+
+            // Sweep `c` in 20 × 32-coeff tiles (`640`) + 1 × 8-coeff tail (`648`)
+            let mut c = 0usize;
+            while c + 32 <= 648 {
+                let mut l0 = [zero; 4];
+                let mut h0 = [zero; 4];
+                let mut l1 = [zero; 4];
+                let mut h1 = [zero; 4];
+                for t in 0..r_len {
+                    let row_ptr = a_polys
+                        .get_unchecked((r_base + t) * kappa_s + k)
+                        .as_ptr()
+                        .add(c);
+                    let ve0l = _mm512_set1_epi64(e0_lo[t] as i64);
+                    let ve0h = _mm512_set1_epi64(e0_hi[t] as i64);
+                    let ve1l = _mm512_set1_epi64(e1_lo[t] as i64);
+                    let ve1h = _mm512_set1_epi64(e1_hi[t] as i64);
+                    for g in 0..4 {
+                        let u = _mm512_add_epi64(
+                            _mm512_cvtepi16_epi64(_mm_loadu_si128(
+                                row_ptr.add(g * 8) as *const __m128i
+                            )),
+                            v_bias,
+                        );
+                        l0[g] = _mm512_madd52lo_epu64(l0[g], u, ve0l);
+                        h0[g] = _mm512_madd52lo_epu64(h0[g], u, ve0h);
+                        l1[g] = _mm512_madd52lo_epu64(l1[g], u, ve1l);
+                        h1[g] = _mm512_madd52lo_epu64(h1[g], u, ve1h);
+                    }
+                }
+                let mut t_l0 = [0u64; 8];
+                let mut t_h0 = [0u64; 8];
+                let mut t_l1 = [0u64; 8];
+                let mut t_h1 = [0u64; 8];
+                for g in 0..4 {
+                    _mm512_storeu_si512(t_l0.as_mut_ptr() as *mut __m512i, l0[g]);
+                    _mm512_storeu_si512(t_h0.as_mut_ptr() as *mut __m512i, h0[g]);
+                    _mm512_storeu_si512(t_l1.as_mut_ptr() as *mut __m512i, l1[g]);
+                    _mm512_storeu_si512(t_h1.as_mut_ptr() as *mut __m512i, h1[g]);
+                    let base = c + g * 8;
+                    for lane in 0..8 {
+                        let v0 = (t_l0[lane] as u128) + ((t_h0[lane] as u128) << 32);
+                        let v1 = (t_l1[lane] as u128) + ((t_h1[lane] as u128) << 32);
+                        acc_c0[base + lane] = q_add(acc_c0[base + lane], q_reduce128(v0));
+                        acc_c1[base + lane] = q_add(acc_c1[base + lane], q_reduce128(v1));
+                    }
+                }
+                c += 32;
+            }
+            // Final 8 coefficients `640..648`
+            {
+                let mut l0 = zero;
+                let mut h0 = zero;
+                let mut l1 = zero;
+                let mut h1 = zero;
+                for t in 0..r_len {
+                    let row_ptr = a_polys
+                        .get_unchecked((r_base + t) * kappa_s + k)
+                        .as_ptr()
+                        .add(640);
+                    let ve0l = _mm512_set1_epi64(e0_lo[t] as i64);
+                    let ve0h = _mm512_set1_epi64(e0_hi[t] as i64);
+                    let ve1l = _mm512_set1_epi64(e1_lo[t] as i64);
+                    let ve1h = _mm512_set1_epi64(e1_hi[t] as i64);
+                    let u = _mm512_add_epi64(
+                        _mm512_cvtepi16_epi64(_mm_loadu_si128(row_ptr as *const __m128i)),
+                        v_bias,
+                    );
+                    l0 = _mm512_madd52lo_epu64(l0, u, ve0l);
+                    h0 = _mm512_madd52lo_epu64(h0, u, ve0h);
+                    l1 = _mm512_madd52lo_epu64(l1, u, ve1l);
+                    h1 = _mm512_madd52lo_epu64(h1, u, ve1h);
+                }
+                let mut t_l0 = [0u64; 8];
+                let mut t_h0 = [0u64; 8];
+                let mut t_l1 = [0u64; 8];
+                let mut t_h1 = [0u64; 8];
+                _mm512_storeu_si512(t_l0.as_mut_ptr() as *mut __m512i, l0);
+                _mm512_storeu_si512(t_h0.as_mut_ptr() as *mut __m512i, h0);
+                _mm512_storeu_si512(t_l1.as_mut_ptr() as *mut __m512i, l1);
+                _mm512_storeu_si512(t_h1.as_mut_ptr() as *mut __m512i, h1);
+                for lane in 0..8 {
+                    let v0 = (t_l0[lane] as u128) + ((t_h0[lane] as u128) << 32);
+                    let v1 = (t_l1[lane] as u128) + ((t_h1[lane] as u128) << 32);
+                    acc_c0[640 + lane] = q_add(acc_c0[640 + lane], q_reduce128(v0));
+                    acc_c1[640 + lane] = q_add(acc_c1[640 + lane], q_reduce128(v1));
+                }
+            }
+            r_base += r_len;
+        }
+
+        let sub0 = q_mul(sum_eq.c0, BIAS as u64);
+        let sub1 = q_mul(sum_eq.c1, BIAS as u64);
+        for c in 0..648 {
+            out[c] = Q64Ext {
+                c0: q_sub(acc_c0[c], sub0),
+                c1: q_sub(acc_c1[c], sub1),
+            };
+        }
+    }
+}

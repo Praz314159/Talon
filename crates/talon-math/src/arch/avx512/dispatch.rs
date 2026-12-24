@@ -1019,6 +1019,67 @@ impl Avx512IfmaToken {
             match self._never {}
         }
     }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn s648_a_bar_chunk(
+        self,
+        a_polys: &[[i16; S648_D]],
+        eq_r: &[Q64Ext],
+        r_lo: usize,
+        r_hi: usize,
+        kappa_s: usize,
+        k: usize,
+        out: &mut [Q64Ext; S648_D],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::avx512_ifma_s648_a_bar_chunk(a_polys, eq_r, r_lo, r_hi, kappa_s, k, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (a_polys, eq_r, r_lo, r_hi, kappa_s, k, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_s648_mac_deferred(
+        self,
+        acc_lo: &mut [[u64; 8]; S648_N81],
+        acc_hi: &mut [[u64; 8]; S648_N81],
+        a: &[[u64; 8]; S648_N81],
+        b: &[[u64; 8]; S648_N81],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_s648_mac_deferred_avx512(acc_lo, acc_hi, a, b);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (acc_lo, acc_hi, a, b);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    pub fn ifma_s648_reduce_acc(
+        self,
+        acc_lo: &[[u64; 8]; S648_N81],
+        acc_hi: &[[u64; 8]; S648_N81],
+        plan: &crate::ring::s648::IfmaNttPlan648,
+        out: &mut [[u64; 8]; S648_N81],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::ifma_s648_reduce_acc_avx512(acc_lo, acc_hi, plan, out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (acc_lo, acc_hi, plan, out);
+            match self._never {}
+        }
+    }
 }
 
 /// Zero-sized capability token proving at runtime that AVX-512BW + VL + BMI2 are supported.
@@ -1146,6 +1207,58 @@ impl Avx512BwToken {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (ntt1, w1_packed, c_ntt1, r_s, j_begin, j_end);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn s648_fold_1prime_rows_f2(
+        self,
+        ntt1: &S648PrimeNtt,
+        w1: &[F2_162],
+        c_ntt1: &[[I16x8; S648_N81]],
+        r_s: usize,
+        m_s: usize,
+        rho_begin: usize,
+        rho_end: usize,
+        out: &mut [[i64; S648_D]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_fold_1prime_rows_f2_avx512(
+                ntt1, w1, c_ntt1, r_s, m_s, rho_begin, rho_end, out,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ntt1, w1, c_ntt1, r_s, m_s, rho_begin, rho_end, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn s648_fold_1prime_rows_packed(
+        self,
+        ntt1: &S648PrimeNtt,
+        w1_packed: &[[u8; S648_N81]],
+        c_ntt1: &[[I16x8; S648_N81]],
+        r_s: usize,
+        m_s: usize,
+        rho_begin: usize,
+        rho_end: usize,
+        out: &mut [[i64; S648_D]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::ring::s648::avx512::s648_fold_1prime_rows_packed_avx512(
+                ntt1, w1_packed, c_ntt1, r_s, m_s, rho_begin, rho_end, out,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (ntt1, w1_packed, c_ntt1, r_s, m_s, rho_begin, rho_end, out);
             match self._never {}
         }
     }

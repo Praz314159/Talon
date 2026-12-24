@@ -8,10 +8,12 @@
 #[cfg(target_arch = "x86_64")]
 pub mod avx512;
 pub mod embed;
+pub mod ifma648;
 pub mod ntt;
 pub mod simd;
 
 pub use embed::*;
+pub use ifma648::*;
 pub use ntt::*;
 pub use simd::*;
 

@@ -16,7 +16,7 @@ use crate::ring::ifma_ntt::{
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
-unsafe fn ifma_shoup_mul_x8(
+pub(crate) unsafe fn ifma_shoup_mul_x8(
     x: __m512i,
     w: __m512i,
     ws: __m512i,
@@ -531,7 +531,7 @@ pub unsafe fn ifma_stage_zs_col_32b_avx512(
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn ifma_reduce_acc_x8(
+pub(crate) unsafe fn ifma_reduce_acc_x8(
     lo: __m512i,
     hi: __m512i,
     vp: __m512i,

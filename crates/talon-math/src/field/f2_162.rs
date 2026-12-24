@@ -171,7 +171,7 @@ impl F2_162 {
 
     /// Reduce a 324-bit polynomial `p[0..6]` (top bit <= 322) modulo `X^162 + X^81 + 1`.
     #[inline(always)]
-    const fn reduce_324(p: [u64; 6]) -> Self {
+    pub const fn reduce_324(p: [u64; 6]) -> Self {
         // Low 162 bits: p[0], p[1], p[2] & TOP_MASK_34
         let mut l0 = p[0];
         let mut l1 = p[1];

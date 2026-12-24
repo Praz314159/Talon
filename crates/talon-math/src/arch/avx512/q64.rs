@@ -914,7 +914,8 @@ pub unsafe fn sumcheck_round0_fold_a_i64_avx512(
 }
 
 /// 8-wide AVX-512 `adjT` kernel for Bridge 1 (`c0..c0+8` contiguous in `aext`, `B8_W1 = 256` scaling)!
-/// Computes `out_chunk[dc * 2*ms + j] = sum_t ±aext[(k<<2) + c0 + dc]` and `out_chunk[dc * 2*ms + ms + j] = 256 * val`!
+/// Uses deferred `pos`/`neg` carry-count accumulation (`1` reduction per 40 terms instead of 40)
+/// and exact 5-instruction Crandall shift-fold `x * 256 mod (2^64 - 59)`!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn adj_t_8cols_avx512(
     aext: &[Q64Ext],
@@ -927,32 +928,79 @@ pub unsafe fn adj_t_8cols_avx512(
     debug_assert_eq!(out_chunk.len(), 8 * 2 * ms);
     let slot_stride = 2 * ms;
     unsafe {
-        let v256 = _mm512_set1_epi64(256);
+        let zero = _mm512_setzero_si512();
+        let one = _mm512_set1_epi64(1);
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let v59 = _mm512_set1_epi64(Q64_C as i64);
         let aext_ptr = aext.as_ptr();
         let mut val0 = [0u64; 8];
         let mut val1 = [0u64; 8];
         let mut sc0 = [0u64; 8];
         let mut sc1 = [0u64; 8];
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+        unsafe fn mul256_q64_x8(x: __m512i, vq: __m512i, v59: __m512i) -> __m512i {
+            unsafe {
+                // x < Q64_P -> x * 256 == (x << 8) + 59 * (x >> 56)  (mod 2^64 - 59)
+                let lo = _mm512_slli_epi64(x, 8);
+                let hi59 = _mm512_mul_epu32(_mm512_srli_epi64(x, 56), v59);
+                let s = _mm512_add_epi64(lo, hi59);
+                let c = _mm512_cmplt_epu64_mask(s, lo);
+                let s2 = _mm512_mask_add_epi64(s, c, s, v59);
+                let ge = _mm512_cmpge_epu64_mask(s2, vq);
+                _mm512_mask_sub_epi64(s2, ge, s2, vq)
+            }
+        }
+
         for j in 0..ms {
             let pos = &cs_pos[j];
             let sgn = &cs_sgn[j];
-            let mut acc0 = _mm512_setzero_si512();
-            let mut acc1 = _mm512_setzero_si512();
+            let mut p0_lo = zero;
+            let mut p0_hi = zero;
+            let mut p1_lo = zero;
+            let mut p1_hi = zero;
+            let mut n0_lo = zero;
+            let mut n0_hi = zero;
+            let mut n1_lo = zero;
+            let mut n1_hi = zero;
             for t in 0..40 {
                 let k = pos[t] as usize;
                 let sg = sgn[t];
                 let signed_s = if (k & 1) == 0 { sg } else { -sg };
                 let (v0, v1) = load8_q64ext_soa(aext_ptr.add((k << 2) + c0));
                 if signed_s > 0 {
-                    acc0 = q64_add_x8(acc0, v0);
-                    acc1 = q64_add_x8(acc1, v1);
+                    let s0 = _mm512_add_epi64(p0_lo, v0);
+                    let c0m = _mm512_cmplt_epu64_mask(s0, p0_lo);
+                    p0_lo = s0;
+                    p0_hi = _mm512_mask_add_epi64(p0_hi, c0m, p0_hi, one);
+
+                    let s1 = _mm512_add_epi64(p1_lo, v1);
+                    let c1m = _mm512_cmplt_epu64_mask(s1, p1_lo);
+                    p1_lo = s1;
+                    p1_hi = _mm512_mask_add_epi64(p1_hi, c1m, p1_hi, one);
                 } else {
-                    acc0 = q64_sub_x8(acc0, v0);
-                    acc1 = q64_sub_x8(acc1, v1);
+                    let s0 = _mm512_add_epi64(n0_lo, v0);
+                    let c0m = _mm512_cmplt_epu64_mask(s0, n0_lo);
+                    n0_lo = s0;
+                    n0_hi = _mm512_mask_add_epi64(n0_hi, c0m, n0_hi, one);
+
+                    let s1 = _mm512_add_epi64(n1_lo, v1);
+                    let c1m = _mm512_cmplt_epu64_mask(s1, n1_lo);
+                    n1_lo = s1;
+                    n1_hi = _mm512_mask_add_epi64(n1_hi, c1m, n1_hi, one);
                 }
             }
-            let s0 = q64_mul_x8(acc0, v256);
-            let s1 = q64_mul_x8(acc1, v256);
+            let acc0 = q64_sub_x8(
+                q64_reduce128_x8(p0_lo, p0_hi),
+                q64_reduce128_x8(n0_lo, n0_hi),
+            );
+            let acc1 = q64_sub_x8(
+                q64_reduce128_x8(p1_lo, p1_hi),
+                q64_reduce128_x8(n1_lo, n1_hi),
+            );
+            let s0 = mul256_q64_x8(acc0, vq, v59);
+            let s1 = mul256_q64_x8(acc1, vq, v59);
             _mm512_storeu_si512(val0.as_mut_ptr() as *mut __m512i, acc0);
             _mm512_storeu_si512(val1.as_mut_ptr() as *mut __m512i, acc1);
             _mm512_storeu_si512(sc0.as_mut_ptr() as *mut __m512i, s0);

@@ -1539,4 +1539,310 @@ mod tests {
             "peregrine_roundk_sig_eval mismatch"
         );
     }
+
+    #[test]
+    fn test_avx512_step6b_s648_ifma_vpclmul_and_abar_bit_exact() {
+        use crate::field::f2_162::F2_162;
+        use crate::field::q64::Q64ExtAcc;
+        use crate::ring::ifma_ntt::ifma_p_to_centered_i64;
+        use crate::ring::s648::{
+            Challenge162Signed, IfmaNttPlan648, S648_D, S648_N81, S648_PRIMES, S648RnsNtt,
+            has_avx512bw, mul_s648_schoolbook_i64, pack_4_f2_162_to_s648_bytes,
+            unpack_s648_bytes_to_4_f2_162,
+        };
+        use crate::transcript::Transcript;
+
+        let mut prng = FastPrng::from_seed(&[0xB6u8; 32], 606);
+
+        // 1. 50-bit AVX-512IFMA 648-pt NTT & 6-limb exact trace-adjoint vs scalar
+        if super::has_avx512_ifma() {
+            let plan = IfmaNttPlan648::new_p0();
+            let mut a16 = [0i16; S648_D];
+            let mut b64 = [0i64; S648_D];
+            let mut bu = [0u64; S648_D];
+            for i in 0..S648_D {
+                a16[i] = (((prng.next_u64() % 19_441) as i64) - 9720) as i16;
+                b64[i] = ((prng.next_u64() % 17_497) as i64) - 8748;
+                bu[i] = if b64[i] >= 0 {
+                    b64[i] as u64
+                } else {
+                    (b64[i] + plan.p as i64) as u64
+                };
+            }
+            let fa_sc = plan.forward_u64_scalar(&std::array::from_fn(|i| {
+                let v = a16[i] as i64;
+                if v >= 0 {
+                    v as u64
+                } else {
+                    (v + plan.p as i64) as u64
+                }
+            }));
+            let fb_sc = plan.forward_u64_scalar(&bu);
+            let mut fa_avx = [[0u64; 8]; S648_N81];
+            let mut fb_avx = [[0u64; 8]; S648_N81];
+            unsafe {
+                ifma_ntt648_fwd_i16_avx512(&a16, &plan, &mut fa_avx);
+                ifma_ntt648_fwd_u64_avx512(&bu, &plan, &mut fb_avx);
+            }
+            for i in 0..S648_N81 {
+                for l in 0..8 {
+                    assert_eq!(fa_avx[i][l] % plan.p, fa_sc[i][l] % plan.p);
+                    assert_eq!(fb_avx[i][l] % plan.p, fb_sc[i][l] % plan.p);
+                }
+            }
+            let mut acc_lo = [[0u64; 8]; S648_N81];
+            let mut acc_hi = [[0u64; 8]; S648_N81];
+            let mut red = [[0u64; 8]; S648_N81];
+            let mut prod_avx = [0u64; S648_D];
+            unsafe {
+                ifma_s648_mac_deferred_avx512(&mut acc_lo, &mut acc_hi, &fa_avx, &fb_avx);
+                ifma_s648_reduce_acc_avx512(&acc_lo, &acc_hi, &plan, &mut red);
+                ifma_ntt648_inv_u64_avx512(&red, &plan, &mut prod_avx);
+            }
+            let a64: [i64; S648_D] = std::array::from_fn(|i| a16[i] as i64);
+            let prod_ref = mul_s648_schoolbook_i64(&a64, &b64);
+            for i in 0..S648_D {
+                assert_eq!(
+                    ifma_p_to_centered_i64(prod_avx[i], plan.p),
+                    prod_ref[i],
+                    "ifma_ntt648 AVX-512 conv mismatch at {i}"
+                );
+            }
+
+            // 6-limb exact trace-adjoint vs scalar
+            let alphas: Vec<[Q64Ext; S648_D]> = (0..6)
+                .map(|_| {
+                    std::array::from_fn(|_| Q64Ext {
+                        c0: prng.next_u64() % Q64_P,
+                        c1: prng.next_u64() % Q64_P,
+                    })
+                })
+                .collect();
+            let a_polys: Vec<[i16; S648_D]> = (0..6)
+                .map(|ch| {
+                    let pl = S648_PRIMES[ch / 2] as i64;
+                    std::array::from_fn(|_| {
+                        (((prng.next_u64() % pl as u64) as i64) - pl / 2) as i16
+                    })
+                })
+                .collect();
+            let u_ntts: Vec<_> = alphas
+                .iter()
+                .map(|al| plan.transform_alpha_adjoint_6limbs(al))
+                .collect();
+            let a_refs: Vec<&[i16; S648_D]> = a_polys.iter().collect();
+            let mut beta_avx = [Q64Ext::ZERO; S648_D];
+            unsafe {
+                ifma_s648_adjoint_row_q64_avx512(&plan, &u_ntts, &a_refs, &mut beta_avx);
+            }
+            let mut w = [0i64; S648_D];
+            for v in &mut w {
+                *v = ((prng.next_u64() % 16_001) as i64) - 8000;
+            }
+            let mut lhs = Q64Ext::ZERO;
+            for i in 0..S648_D {
+                lhs = lhs.add(beta_avx[i].scale_i64(w[i]));
+            }
+            let mut rhs = Q64Ext::ZERO;
+            for ch in 0..6 {
+                let a64c: [i64; S648_D] = std::array::from_fn(|i| a_polys[ch][i] as i64);
+                let pr = mul_s648_schoolbook_i64(&a64c, &w);
+                for i in 0..S648_D {
+                    rhs = rhs.add(alphas[ch][i].scale_i64(pr[i]));
+                }
+            }
+            assert_eq!(lhs, rhs, "ifma_s648_adjoint_row_q64_avx512 mismatch");
+
+            // avx512_ifma_s648_a_bar_chunk over 300 rows (> RHO_TILE=256!)
+            let r_s = 300usize;
+            let a_rows: Vec<[i16; S648_D]> = (0..r_s * 2)
+                .map(|_| {
+                    std::array::from_fn(|_| (((prng.next_u64() % 19_441) as i64) - 9720) as i16)
+                })
+                .collect();
+            let eq_r: Vec<Q64Ext> = (0..r_s)
+                .map(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+                .collect();
+            let mut ab_avx = [Q64Ext::ZERO; S648_D];
+            unsafe {
+                avx512_ifma_s648_a_bar_chunk(&a_rows, &eq_r, 17, r_s, 2, 1, &mut ab_avx);
+            }
+            let mut ab_ref = [Q64ExtAcc::ZERO; S648_D];
+            for rho in 17..r_s {
+                for c in 0..S648_D {
+                    ab_ref[c].add_scaled_i64(eq_r[rho], a_rows[rho * 2 + 1][c] as i64);
+                }
+            }
+            for c in 0..S648_D {
+                assert_eq!(ab_avx[c], ab_ref[c].finalize(), "a_bar mismatch at {c}");
+            }
+        }
+
+        // 2. Deferred-carry + Crandall x256 adj_t_8cols_avx512 vs scalar (including Q64_P-1 edge!)
+        if has_avx512_q64() {
+            let mut aext: Vec<Q64Ext> = (0..2 * S648_D)
+                .map(|i| {
+                    if i < 16 {
+                        Q64Ext {
+                            c0: Q64_P - 1,
+                            c1: Q64_P - 2,
+                        }
+                    } else {
+                        Q64Ext {
+                            c0: prng.next_u64() % Q64_P,
+                            c1: prng.next_u64() % Q64_P,
+                        }
+                    }
+                })
+                .collect();
+            aext[0] = Q64Ext {
+                c0: Q64_P - 1,
+                c1: 0,
+            };
+            let mut tr = Transcript::new(b"adj_t_test");
+            let ms = 16usize;
+            let cs = Challenge162Signed::sample_vec(&mut tr, b"c", ms);
+            let pos: Vec<[u8; 40]> = cs.iter().map(|c| c.pos).collect();
+            let sgn: Vec<[i8; 40]> = cs.iter().map(|c| c.sgn).collect();
+            let mut got = vec![Q64Ext::ZERO; 8 * 2 * ms];
+            unsafe { adj_t_8cols_avx512(&aext, 8, &pos, &sgn, &mut got, ms) };
+            for dc in 0..8 {
+                let c = 8 + dc;
+                for j in 0..ms {
+                    let mut acc = Q64ExtAcc::ZERO;
+                    for t in 0..40 {
+                        let k = pos[j][t] as usize;
+                        let sg = if (k & 1) == 0 { sgn[j][t] } else { -sgn[j][t] };
+                        let v = aext[(k << 2) + c];
+                        if sg > 0 {
+                            acc.add_assign(v);
+                        } else {
+                            acc.add_assign(v.neg());
+                        }
+                    }
+                    let exp = acc.finalize();
+                    let exp256 = exp.mul(Q64Ext::from_base(256));
+                    assert_eq!(got[dc * 2 * ms + j], exp, "adj_t mismatch dc={dc} j={j}");
+                    assert_eq!(
+                        got[dc * 2 * ms + ms + j],
+                        exp256,
+                        "adj_t x256 mismatch dc={dc} j={j}"
+                    );
+                }
+            }
+        }
+
+        // 3. 4-way vpclmulqdq s648_z1_col_packed_avx512 + 16-col RHO_TILE=8 commit + row-partitioned fold
+        if has_avx512bw() {
+            let r_s = 16usize;
+            let m_s = 16usize;
+            let mut pk = vec![[0u8; S648_N81]; m_s * r_s];
+            for b in &mut pk {
+                let q = std::array::from_fn(|_| {
+                    F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64())
+                });
+                *b = pack_4_f2_162_to_s648_bytes(&q);
+            }
+            let eq: Vec<F2_162> = (0..r_s * 4)
+                .map(|_| F2_162::from_limbs(prng.next_u64(), prng.next_u64(), prng.next_u64()))
+                .collect();
+            let got_z1 =
+                unsafe { crate::ring::s648::avx512::s648_z1_col_packed_avx512(&pk[..r_s], &eq) };
+            let mut exp_z1 = F2_162::ZERO;
+            for (rho, bytes) in pk[..r_s].iter().enumerate() {
+                let q = unpack_s648_bytes_to_4_f2_162(bytes);
+                for u in 0..4 {
+                    exp_z1 = exp_z1.add(q[u].mul(eq[rho * 4 + u]));
+                }
+            }
+            assert_eq!(got_z1, exp_z1, "vpclmulqdq z1_col mismatch");
+
+            let rns = S648RnsNtt::new();
+            let ntt1 = &rns.primes[1];
+            let mut tr = Transcript::new(b"fold_rows_test");
+            let cs = Challenge162Signed::sample_vec(&mut tr, b"c", m_s);
+            let c_ntt1: Vec<_> = cs
+                .iter()
+                .map(|c| ntt1.forward_i16_mont_scaled(&c.to_s648_i16()))
+                .collect();
+            let mut got_fold = vec![[0i64; S648_D]; r_s];
+            unsafe {
+                crate::ring::s648::avx512::s648_fold_1prime_rows_packed_avx512(
+                    ntt1,
+                    &pk,
+                    &c_ntt1,
+                    r_s,
+                    m_s,
+                    0,
+                    r_s,
+                    &mut got_fold,
+                );
+            }
+            let ref_ntt = unsafe {
+                crate::ring::s648::avx512::s648_fold_1prime_worker_packed_avx512(
+                    ntt1, &pk, &c_ntt1, r_s, 0, m_s,
+                )
+            };
+            for rho in 0..r_s {
+                let p_ref = ntt1.inverse_i16(&ref_ntt[rho]);
+                for c in 0..S648_D {
+                    assert_eq!(
+                        got_fold[rho][c], p_ref[c] as i64,
+                        "fold_rows mismatch {rho} {c}"
+                    );
+                }
+            }
+
+            // 16-col RHO_TILE=8 + 5-insn 16-bit Mont + 3-prime Barrett commit vs scalar
+            let p_idx = [0usize, 1, 2];
+            let ntt_mont: [Vec<[crate::ring::s648::I16x8; S648_N81]>; 3] =
+                std::array::from_fn(|ps| {
+                    let ntt_p = &rns.primes[p_idx[ps]];
+                    let pl = ntt_p.p as i64;
+                    (0..r_s * 2)
+                        .map(|_| {
+                            let coeffs: [i16; S648_D] = std::array::from_fn(|_| {
+                                (((prng.next_u64() % pl as u64) as i64) - pl / 2) as i16
+                            });
+                            ntt_p.forward_i16_mont_scaled(&coeffs)
+                        })
+                        .collect()
+                });
+            let got_cm = unsafe {
+                crate::ring::s648::avx512::s648_commit_col_block_packed_avx512::<2, 3>(
+                    &rns, p_idx, &ntt_mont, &pk, r_s, 0, m_s,
+                )
+            };
+            for j in 0..m_s {
+                for ps in 0..3 {
+                    let ntt_p = &rns.primes[p_idx[ps]];
+                    let p_i = ntt_p.p as i64;
+                    for k in 0..2 {
+                        let mut acc = [crate::ring::s648::I32x8::zero(); S648_N81];
+                        for rho in 0..r_s {
+                            let wn = ntt_p.forward_bin_bytes(&pk[j * r_s + rho]);
+                            for i in 0..S648_N81 {
+                                acc[i].mac_s16(ntt_mont[ps][rho * 2 + k][i], wn[i]);
+                            }
+                        }
+                        let mut ntt_red = [crate::ring::s648::I16x8::default(); S648_N81];
+                        for i in 0..S648_N81 {
+                            ntt_red[i] = acc[i].mont_reduce_to_i16(ntt_p.p_vec, ntt_p.pinv_vec);
+                        }
+                        let exp_poly = ntt_p.inverse_i16(&ntt_red);
+                        for c in 0..S648_D {
+                            assert_eq!(
+                                (got_cm[j][ps][k][c] as i64 - exp_poly[c] as i64).rem_euclid(p_i),
+                                0,
+                                "commit16 mismatch j={j} ps={ps} k={k} c={c}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
