@@ -362,31 +362,27 @@ impl Avx512Q64Token {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn peregrine_round0_sig_eval_i16_k_split(
+    pub fn peregrine_round0_sig_eval_i16(
         self,
         s1_0: &[i16],
         s1_1: &[i16],
         s2_0: &[i16],
         s2_1: &[i16],
-        klo_0: &[i16],
-        klo_1: &[i16],
-        khi_0: &[i16],
-        khi_1: &[i16],
+        k_0: &[i16],
+        k_1: &[i16],
         ht_0: &[Q64Ext],
         ht_1: &[Q64Ext],
         eq_rcoef: &[Q64Ext],
     ) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            x86::peregrine_round0_sig_eval_i16_k_split_avx512(
-                s1_0, s1_1, s2_0, s2_1, klo_0, klo_1, khi_0, khi_1, ht_0, ht_1, eq_rcoef,
+            x86::peregrine_round0_sig_eval_i16_avx512(
+                s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef,
             )
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (
-                s1_0, s1_1, s2_0, s2_1, klo_0, klo_1, khi_0, khi_1, ht_0, ht_1, eq_rcoef,
-            );
+            let _ = (s1_0, s1_1, s2_0, s2_1, k_0, k_1, ht_0, ht_1, eq_rcoef);
             match self._never {}
         }
     }
@@ -400,28 +396,6 @@ impl Avx512Q64Token {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (lo, hi, dst, r);
-            match self._never {}
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn q64ext_msb_fold_k_split_i16(
-        self,
-        klo_0: &[i16],
-        klo_1: &[i16],
-        khi_0: &[i16],
-        khi_1: &[i16],
-        dst: &mut [Q64Ext],
-        r: Q64Ext,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            x86::q64ext_msb_fold_k_split_i16_avx512(klo_0, klo_1, khi_0, khi_1, dst, r);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (klo_0, klo_1, khi_0, khi_1, dst, r);
             match self._never {}
         }
     }

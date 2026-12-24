@@ -1613,60 +1613,50 @@ mod tests {
             let s2_1_16: Vec<i16> = (0..512)
                 .map(|_| ((prng.next_u64() % 11669) as i16) - 5834)
                 .collect();
-            let klo_0: Vec<i16> = (0..512)
-                .map(|_| ((prng.next_u64() % 128) as i16) - 64)
-                .collect();
-            let klo_1: Vec<i16> = (0..512)
-                .map(|_| ((prng.next_u64() % 128) as i16) - 64)
-                .collect();
-            let khi_0: Vec<i16> = (0..512)
-                .map(|_| ((prng.next_u64() % 601) as i16) - 300)
-                .collect();
-            let khi_1: Vec<i16> = (0..512)
-                .map(|_| ((prng.next_u64() % 601) as i16) - 300)
-                .collect();
-            let got_ks = unsafe {
-                peregrine_round0_sig_eval_i16_k_split_avx512(
-                    &s1_0_16, &s1_1_16, &s2_0_16, &s2_1_16, &klo_0, &klo_1, &khi_0, &khi_1, &ht0,
-                    &ht1, &eqc,
-                )
-            };
             let s1_0_w: Vec<i64> = s1_0_16.iter().map(|&v| v as i64).collect();
             let s1_1_w: Vec<i64> = s1_1_16.iter().map(|&v| v as i64).collect();
             let s2_0_w: Vec<i64> = s2_0_16.iter().map(|&v| v as i64).collect();
             let s2_1_w: Vec<i64> = s2_1_16.iter().map(|&v| v as i64).collect();
-            let k_0_w: Vec<i64> = (0..512)
-                .map(|j| (klo_0[j] as i64) + ((khi_0[j] as i64) << 7))
+
+            // Test direct i16 Round-0 kernel including extreme i16::MIN/MAX edges!
+            let mut k0_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 65535) as i64 - 32767) as i16)
                 .collect();
-            let k_1_w: Vec<i64> = (0..512)
-                .map(|j| (klo_1[j] as i64) + ((khi_1[j] as i64) << 7))
+            let mut k1_16: Vec<i16> = (0..512)
+                .map(|_| ((prng.next_u64() % 65535) as i64 - 32767) as i16)
                 .collect();
-            let exp_ks = unsafe {
+            k0_16[0] = i16::MIN;
+            k1_16[0] = i16::MAX;
+            k0_16[1] = i16::MAX;
+            k1_16[1] = i16::MIN;
+            k0_16[2] = 0;
+            k1_16[2] = 0;
+            let got_i16_r0 = unsafe {
+                peregrine_round0_sig_eval_i16_avx512(
+                    &s1_0_16, &s1_1_16, &s2_0_16, &s2_1_16, &k0_16, &k1_16, &ht0, &ht1, &eqc,
+                )
+            };
+            let k0_16w: Vec<i64> = k0_16.iter().map(|&v| v as i64).collect();
+            let k1_16w: Vec<i64> = k1_16.iter().map(|&v| v as i64).collect();
+            let exp_i16_r0 = unsafe {
                 peregrine_round0_sig_eval_avx512(
-                    &s1_0_w, &s1_1_w, &s2_0_w, &s2_1_w, &k_0_w, &k_1_w, &ht0, &ht1, &eqc, 12289,
+                    &s1_0_w, &s1_1_w, &s2_0_w, &s2_1_w, &k0_16w, &k1_16w, &ht0, &ht1, &eqc, 12289,
                 )
             };
             assert_eq!(
-                got_ks, exp_ks,
-                "peregrine_round0_sig_eval_i16_k_split mismatch"
+                got_i16_r0, exp_i16_r0,
+                "peregrine_round0_sig_eval_i16 mismatch"
             );
 
             let mut f_i16 = vec![Q64Ext::ZERO; 512];
-            let mut f_ks = vec![Q64Ext::ZERO; 512];
             unsafe {
                 q64ext_msb_fold_i16_avx512(&s1_0_16, &s1_1_16, &mut f_i16, r_f);
-                q64ext_msb_fold_k_split_i16_avx512(&klo_0, &klo_1, &khi_0, &khi_1, &mut f_ks, r_f);
             }
             for j in 0..512 {
                 assert_eq!(
                     f_i16[j],
                     Q64Ext::from_i64(s1_0_w[j]).add(r_f.scale_i64(s1_1_w[j] - s1_0_w[j])),
                     "q64ext_msb_fold_i16 mismatch at {j}"
-                );
-                assert_eq!(
-                    f_ks[j],
-                    Q64Ext::from_i64(k_0_w[j]).add(r_f.scale_i64(k_1_w[j] - k_0_w[j])),
-                    "q64ext_msb_fold_k_split_i16 mismatch at {j}"
                 );
             }
         }

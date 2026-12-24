@@ -2962,12 +2962,28 @@ pub unsafe fn q64ext_msb_fold_i64_avx512(lo: &[i64], hi: &[i64], dst: &mut [Q64E
     }
 }
 
+/// 8-wide Crandall `Q64` multiply by a signed 32-bit integer `x` (`|x| <= 2^32 - 59`, passed as
+/// `(abs_x, neg_mask)` from `_mm512_abs_epi64` / `_mm512_cmplt_epi64_mask`): 13 insns vs 28!
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn q64_mul_signed_i32_x8(a: __m512i, abs_x: __m512i, neg_mask: __mmask8) -> __m512i {
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let vq = _mm512_set1_epi64(Q64_P as i64);
+        let p = q64_mul_small_x8(a, abs_x);
+        let nz = _mm512_cmpgt_epu64_mask(p, zero);
+        _mm512_mask_sub_epi64(p, neg_mask & nz, vq, p)
+    }
+}
+
 /// 8-wide AVX-512 Round-0 MSB fold from compact `i16`: `dst[i] = lo[i] + r * (hi[i] - lo[i])`!
+/// Uses 13-insn `q64_mul_signed_i32_x8` since `|hi - lo| <= 65535 < 2^32 - 59`.
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn q64ext_msb_fold_i16_avx512(lo: &[i16], hi: &[i16], dst: &mut [Q64Ext], r: Q64Ext) {
     debug_assert_eq!(lo.len(), hi.len());
     debug_assert_eq!(lo.len(), dst.len());
     unsafe {
+        let zero = _mm512_setzero_si512();
         let r0 = _mm512_set1_epi64(r.c0 as i64);
         let r1 = _mm512_set1_epi64(r.c1 as i64);
         let lp = lo.as_ptr();
@@ -2978,10 +2994,12 @@ pub unsafe fn q64ext_msb_fold_i16_avx512(lo: &[i16], hi: &[i16], dst: &mut [Q64E
         while i < n8 {
             let va_i = _mm512_cvtepi16_epi64(_mm_loadu_si128(lp.add(i) as *const __m128i));
             let vb_i = _mm512_cvtepi16_epi64(_mm_loadu_si128(hp.add(i) as *const __m128i));
-            let vd_q = q64_from_i64_x8(_mm512_sub_epi64(vb_i, va_i));
+            let vd_i = _mm512_sub_epi64(vb_i, va_i);
+            let neg_d = _mm512_cmplt_epi64_mask(vd_i, zero);
+            let abs_d = _mm512_abs_epi64(vd_i);
             let va_q = q64_from_i64_x8(va_i);
-            let p0 = q64_mul_x8(r0, vd_q);
-            let p1 = q64_mul_x8(r1, vd_q);
+            let p0 = q64_mul_signed_i32_x8(r0, abs_d, neg_d);
+            let p1 = q64_mul_signed_i32_x8(r1, abs_d, neg_d);
             store8_q64ext_soa(dp.add(i), q64_add_x8(va_q, p0), p1);
             i += 8;
         }
@@ -2998,88 +3016,36 @@ pub unsafe fn q64ext_msb_fold_i16_avx512(lo: &[i16], hi: &[i16], dst: &mut [Q64E
     }
 }
 
-/// 8-wide AVX-512 Round-0 MSB fold for split Falcon quotients `K = K_lo + 128 * K_hi`:
-/// `dst[i] = K_0[i] + r * (K_1[i] - K_0[i])` directly from compact `i16` halves!
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn q64ext_msb_fold_k_split_i16_avx512(
-    klo_0: &[i16],
-    klo_1: &[i16],
-    khi_0: &[i16],
-    khi_1: &[i16],
-    dst: &mut [Q64Ext],
-    r: Q64Ext,
-) {
-    debug_assert_eq!(klo_0.len(), klo_1.len());
-    debug_assert_eq!(klo_0.len(), khi_0.len());
-    debug_assert_eq!(klo_0.len(), khi_1.len());
-    debug_assert_eq!(klo_0.len(), dst.len());
-    unsafe {
-        let r0 = _mm512_set1_epi64(r.c0 as i64);
-        let r1 = _mm512_set1_epi64(r.c1 as i64);
-        let dp = dst.as_mut_ptr();
-        let n8 = klo_0.len() & !7;
-        let mut i = 0usize;
-        while i < n8 {
-            let l0 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_0.as_ptr().add(i) as *const __m128i));
-            let l1 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_1.as_ptr().add(i) as *const __m128i));
-            let h0 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_0.as_ptr().add(i) as *const __m128i));
-            let h1 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_1.as_ptr().add(i) as *const __m128i));
-            let va_i = _mm512_add_epi64(l0, _mm512_slli_epi64(h0, 7));
-            let vb_i = _mm512_add_epi64(l1, _mm512_slli_epi64(h1, 7));
-            let vd_q = q64_from_i64_x8(_mm512_sub_epi64(vb_i, va_i));
-            let va_q = q64_from_i64_x8(va_i);
-            let p0 = q64_mul_x8(r0, vd_q);
-            let p1 = q64_mul_x8(r1, vd_q);
-            store8_q64ext_soa(dp.add(i), q64_add_x8(va_q, p0), p1);
-            i += 8;
-        }
-        while i < klo_0.len() {
-            let a = (klo_0[i] as i64) + ((khi_0[i] as i64) << 7);
-            let b = (klo_1[i] as i64) + ((khi_1[i] as i64) << 7);
-            let rd = r.scale_i64(b - a);
-            dst[i] = Q64Ext {
-                c0: crate::field::q64::q_add(crate::field::q64::q_from_i64(a), rd.c0),
-                c1: rd.c1,
-            };
-            i += 1;
-        }
-    }
-}
-
 /// 8-wide AVX-512 Peregrine PIOP Round-0 signature-pair inner loop over 512 coefficients directly
-/// from compact `i16` witnesses with split Falcon quotients `K = K_lo + 128 * K_hi`:
-/// uses 1-uop `vpmuldq` for `s1^2 + s2^2` and shift-add `(k << 13) + (k << 12) + k` for `12289 * k`.
+/// from compact `i16` witnesses `[S1 | S2 | K]`:
+/// - 1-uop `vpmuldq` for `s1^2 + s2^2` (`|s| <= 163_840`),
+/// - shift-add `(k << 13) + (k << 12) + k` for `12289 * k`,
+/// - 13-insn `q64_mul_signed_i32_x8` for all 12 field products (`|lin| <= 2.02e9 < 2^31`)!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn peregrine_round0_sig_eval_i16_k_split_avx512(
+pub unsafe fn peregrine_round0_sig_eval_i16_avx512(
     s1_0: &[i16],
     s1_1: &[i16],
     s2_0: &[i16],
     s2_1: &[i16],
-    klo_0: &[i16],
-    klo_1: &[i16],
-    khi_0: &[i16],
-    khi_1: &[i16],
+    k_0: &[i16],
+    k_1: &[i16],
     ht_0: &[Q64Ext],
     ht_1: &[Q64Ext],
     eq_rcoef: &[Q64Ext],
 ) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
     debug_assert_eq!(s1_0.len(), 512);
     unsafe {
-        let mut vn0 = _mm512_setzero_si512();
-        let mut vn2 = _mm512_setzero_si512();
-        let mut vn3 = _mm512_setzero_si512();
-        let mut r0_c0 = _mm512_setzero_si512();
-        let mut r0_c1 = _mm512_setzero_si512();
-        let mut r2_c0 = _mm512_setzero_si512();
-        let mut r2_c1 = _mm512_setzero_si512();
-        let mut r3_c0 = _mm512_setzero_si512();
-        let mut r3_c1 = _mm512_setzero_si512();
+        let zero = _mm512_setzero_si512();
+        let mut vn0 = zero;
+        let mut vn2 = zero;
+        let mut vn3 = zero;
+        let mut r0_c0 = zero;
+        let mut r0_c1 = zero;
+        let mut r2_c0 = zero;
+        let mut r2_c1 = zero;
+        let mut r3_c0 = zero;
+        let mut r3_c1 = zero;
 
         macro_rules! mul_12289_i64 {
             ($k:expr) => {{
@@ -3103,7 +3069,6 @@ pub unsafe fn peregrine_round0_sig_eval_i16_k_split_avx512(
             let v2 = _mm512_add_epi64(v1, dv);
             let v3 = _mm512_add_epi64(v2, dv);
 
-            // `u_t, v_t` fit in signed `i32` (`<= 163_840`), so 1-uop `vpmuldq` gives exact `i64` squares!
             vn0 = _mm512_add_epi64(
                 vn0,
                 _mm512_add_epi64(_mm512_mul_epi32(u0, u0), _mm512_mul_epi32(v0, v0)),
@@ -3117,28 +3082,30 @@ pub unsafe fn peregrine_round0_sig_eval_i16_k_split_avx512(
                 _mm512_add_epi64(_mm512_mul_epi32(u3, u3), _mm512_mul_epi32(v3, v3)),
             );
 
-            let kl0 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_0.as_ptr().add(j) as *const __m128i));
-            let kl1 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(klo_1.as_ptr().add(j) as *const __m128i));
-            let kh0 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_0.as_ptr().add(j) as *const __m128i));
-            let kh1 =
-                _mm512_cvtepi16_epi64(_mm_loadu_si128(khi_1.as_ptr().add(j) as *const __m128i));
-            let kv0 = _mm512_add_epi64(kl0, _mm512_slli_epi64(kh0, 7));
-            let kv1 = _mm512_add_epi64(kl1, _mm512_slli_epi64(kh1, 7));
+            let kv0 = _mm512_cvtepi16_epi64(_mm_loadu_si128(k_0.as_ptr().add(j) as *const __m128i));
+            let kv1 = _mm512_cvtepi16_epi64(_mm_loadu_si128(k_1.as_ptr().add(j) as *const __m128i));
             let dkv = _mm512_sub_epi64(kv1, kv0);
             let kv2 = _mm512_add_epi64(kv1, dkv);
             let kv3 = _mm512_add_epi64(kv2, dkv);
 
-            let lin0 = q64_from_i64_x8(_mm512_sub_epi64(u0, mul_12289_i64!(kv0)));
-            let lin2 = q64_from_i64_x8(_mm512_sub_epi64(u2, mul_12289_i64!(kv2)));
-            let lin3 = q64_from_i64_x8(_mm512_sub_epi64(u3, mul_12289_i64!(kv3)));
-            let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
+            let lin0_i = _mm512_sub_epi64(u0, mul_12289_i64!(kv0));
+            let lin2_i = _mm512_sub_epi64(u2, mul_12289_i64!(kv2));
+            let lin3_i = _mm512_sub_epi64(u3, mul_12289_i64!(kv3));
+            let neg_l0 = _mm512_cmplt_epi64_mask(lin0_i, zero);
+            let abs_l0 = _mm512_abs_epi64(lin0_i);
+            let neg_l2 = _mm512_cmplt_epi64_mask(lin2_i, zero);
+            let abs_l2 = _mm512_abs_epi64(lin2_i);
+            let neg_l3 = _mm512_cmplt_epi64_mask(lin3_i, zero);
+            let abs_l3 = _mm512_abs_epi64(lin3_i);
 
-            let v0q = q64_from_i64_x8(v0);
-            let v2q = q64_from_i64_x8(v2);
-            let v3q = q64_from_i64_x8(v3);
+            let neg_v0 = _mm512_cmplt_epi64_mask(v0, zero);
+            let abs_v0 = _mm512_abs_epi64(v0);
+            let neg_v2 = _mm512_cmplt_epi64_mask(v2, zero);
+            let abs_v2 = _mm512_abs_epi64(v2);
+            let neg_v3 = _mm512_cmplt_epi64_mask(v3, zero);
+            let abs_v3 = _mm512_abs_epi64(v3);
+
+            let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
             let (h0_0, h0_1) = load8_q64ext_soa(ht_0.as_ptr().add(j));
             let (h1_0, h1_1) = load8_q64ext_soa(ht_1.as_ptr().add(j));
             let dh0 = q64_sub_x8(h1_0, h0_0);
@@ -3150,27 +3117,45 @@ pub unsafe fn peregrine_round0_sig_eval_i16_k_split_avx512(
 
             r0_c0 = q64_add_x8(
                 r0_c0,
-                q64_add_x8(q64_mul_x8(ec0, lin0), q64_mul_x8(h0_0, v0q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec0, abs_l0, neg_l0),
+                    q64_mul_signed_i32_x8(h0_0, abs_v0, neg_v0),
+                ),
             );
             r0_c1 = q64_add_x8(
                 r0_c1,
-                q64_add_x8(q64_mul_x8(ec1, lin0), q64_mul_x8(h0_1, v0q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec1, abs_l0, neg_l0),
+                    q64_mul_signed_i32_x8(h0_1, abs_v0, neg_v0),
+                ),
             );
             r2_c0 = q64_add_x8(
                 r2_c0,
-                q64_add_x8(q64_mul_x8(ec0, lin2), q64_mul_x8(h2_0, v2q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec0, abs_l2, neg_l2),
+                    q64_mul_signed_i32_x8(h2_0, abs_v2, neg_v2),
+                ),
             );
             r2_c1 = q64_add_x8(
                 r2_c1,
-                q64_add_x8(q64_mul_x8(ec1, lin2), q64_mul_x8(h2_1, v2q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec1, abs_l2, neg_l2),
+                    q64_mul_signed_i32_x8(h2_1, abs_v2, neg_v2),
+                ),
             );
             r3_c0 = q64_add_x8(
                 r3_c0,
-                q64_add_x8(q64_mul_x8(ec0, lin3), q64_mul_x8(h3_0, v3q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec0, abs_l3, neg_l3),
+                    q64_mul_signed_i32_x8(h3_0, abs_v3, neg_v3),
+                ),
             );
             r3_c1 = q64_add_x8(
                 r3_c1,
-                q64_add_x8(q64_mul_x8(ec1, lin3), q64_mul_x8(h3_1, v3q)),
+                q64_add_x8(
+                    q64_mul_signed_i32_x8(ec1, abs_l3, neg_l3),
+                    q64_mul_signed_i32_x8(h3_1, abs_v3, neg_v3),
+                ),
             );
             j += 8;
         }
