@@ -17,8 +17,9 @@ use kestrel_bin::{
     open_with_profile as bin_open_prof, verify as bin_verify,
 };
 use kestrel_pcs::{
-    KestrelParams, KestrelProfile, TailMode, commit as pcs_commit, decompose_i32_poly_b16,
-    gadget_b16_point_i32, open as pcs_open, verify as pcs_verify,
+    KestrelParams, KestrelProfile, TailMode, commit as pcs_commit, commit_i8 as pcs_commit_i8,
+    commit_i32_b16 as pcs_commit_i32_b16, gadget_b16_point_i32, open as pcs_open,
+    open_i8 as pcs_open_i8, open_i32_b16 as pcs_open_i32_b16, verify as pcs_verify,
 };
 use peregrine::{
     EpochProof, FALCON_N, FALCON_Q, FalconSignature, Peregrine, StreamingProof, StreamingTargets,
@@ -26,7 +27,9 @@ use peregrine::{
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
 use talon_math::field::f2_162::{F2_162, eval_mle_f2_162_lsb};
-use talon_math::field::q64::{Q64_P, Q64Ext, build_eq_table_q64_lsb};
+use talon_math::field::q64::{
+    Q64_P, Q64Ext, eval_mle_i8_q64_lsb, eval_mle_i32_q64_lsb, eval_mle_i64_q64_lsb,
+};
 use talon_math::ring::s648::{has_avx512bw, pack_witness_f2_to_s648};
 use talon_math::transcript::FastPrng;
 
@@ -129,11 +132,7 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
                 c1: prng.next_u64() % Q64_P,
             })
             .collect();
-        let eq = build_eq_table_q64_lsb(&r);
-        let mut claim = Q64Ext::ZERO;
-        for i in 0..m_len {
-            claim = claim.add(eq[i].scale_i64(w_i32[i] as i64));
-        }
+        let claim = eval_mle_i32_q64_lsb(&w_i32, &r);
         let mut r_full = r.clone();
         r_full.push(r_gad);
         let claim_scaled = claim.mul(c_16);
@@ -166,12 +165,11 @@ fn bench_rokoko(cfg: &ProverConfig, max_mu: usize) {
             let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let w = decompose_i32_poly_b16(&w_i32);
-            let st = pcs_commit(&params, &w, cfg);
+            let st = pcs_commit_i32_b16(&params, &w_i32, cfg);
             let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let t1 = Instant::now();
-            let proof = pcs_open(&params, &st, &w, &r_full, claim_scaled, cfg);
+            let proof = pcs_open_i32_b16(&params, &st, &w_i32, &r_full, claim_scaled, cfg);
             let op_ms = t1.elapsed().as_secs_f64() * 1e3;
 
             let bytes = proof.to_bytes();
@@ -221,14 +219,21 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
         }
         let m_len = 1usize << mu;
         let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
-        let w: Vec<i64> = if label.contains("F32K") {
-            (0..m_len)
-                .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
-                .collect()
+        let is_f32k = label.contains("F32K");
+        let (w_i64, w_i8): (Vec<i64>, Vec<i8>) = if is_f32k {
+            (
+                (0..m_len)
+                    .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+                    .collect(),
+                Vec::new(),
+            )
         } else {
-            (0..m_len)
-                .map(|_| ((prng.next_u64() % 256) as i64) - 128)
-                .collect()
+            (
+                Vec::new(),
+                (0..m_len)
+                    .map(|_| (((prng.next_u64() % 256) as i64) - 128) as i8)
+                    .collect(),
+            )
         };
         let r: Vec<Q64Ext> = (0..mu)
             .map(|_| Q64Ext {
@@ -236,11 +241,11 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
                 c1: prng.next_u64() % Q64_P,
             })
             .collect();
-        let eq = build_eq_table_q64_lsb(&r);
-        let mut claim = Q64Ext::ZERO;
-        for i in 0..m_len {
-            claim = claim.add(eq[i].scale_i64(w[i]));
-        }
+        let claim = if is_f32k {
+            eval_mle_i64_q64_lsb(&w_i64, &r)
+        } else {
+            eval_mle_i8_q64_lsb(&w_i8, &r)
+        };
 
         for mode in [
             TailMode::Fanned,
@@ -260,11 +265,19 @@ fn bench_pcs_ab(cfg: &ProverConfig, max_mu: usize) {
             let su_ms = t_su.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let st = pcs_commit(&params, &w, cfg);
+            let st = if is_f32k {
+                pcs_commit(&params, &w_i64, cfg)
+            } else {
+                pcs_commit_i8(&params, &w_i8, cfg)
+            };
             let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let t1 = Instant::now();
-            let proof = pcs_open(&params, &st, &w, &r, claim, cfg);
+            let proof = if is_f32k {
+                pcs_open(&params, &st, &w_i64, &r, claim, cfg)
+            } else {
+                pcs_open_i8(&params, &st, &w_i8, &r, claim, cfg)
+            };
             let op_ms = t1.elapsed().as_secs_f64() * 1e3;
 
             let bytes = proof.to_bytes();
@@ -322,14 +335,21 @@ fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
         let m_len = 1usize << mu;
         let params = KestrelParams::setup(&seed, m_len, profile, ell_w, None);
         let mut prng = FastPrng::from_seed(&seed, 100 + mu as u64);
-        let w: Vec<i64> = if label.contains("F32K") {
-            (0..m_len)
-                .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
-                .collect()
+        let is_f32k = label.contains("F32K");
+        let (w_i64, w_i8): (Vec<i64>, Vec<i8>) = if is_f32k {
+            (
+                (0..m_len)
+                    .map(|_| ((prng.next_u64() % 12289) as i64) - 6144)
+                    .collect(),
+                Vec::new(),
+            )
         } else {
-            (0..m_len)
-                .map(|_| ((prng.next_u64() % 256) as i64) - 128)
-                .collect()
+            (
+                Vec::new(),
+                (0..m_len)
+                    .map(|_| (((prng.next_u64() % 256) as i64) - 128) as i8)
+                    .collect(),
+            )
         };
         let r: Vec<Q64Ext> = (0..mu)
             .map(|_| Q64Ext {
@@ -337,18 +357,26 @@ fn bench_pcs(cfg: &ProverConfig, max_mu: usize) {
                 c1: prng.next_u64() % Q64_P,
             })
             .collect();
-        let eq = build_eq_table_q64_lsb(&r);
-        let mut claim = Q64Ext::ZERO;
-        for i in 0..m_len {
-            claim = claim.add(eq[i].scale_i64(w[i]));
-        }
+        let claim = if is_f32k {
+            eval_mle_i64_q64_lsb(&w_i64, &r)
+        } else {
+            eval_mle_i8_q64_lsb(&w_i8, &r)
+        };
 
         let t0 = Instant::now();
-        let st = pcs_commit(&params, &w, cfg);
+        let st = if is_f32k {
+            pcs_commit(&params, &w_i64, cfg)
+        } else {
+            pcs_commit_i8(&params, &w_i8, cfg)
+        };
         let cm_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = Instant::now();
-        let proof = pcs_open(&params, &st, &w, &r, claim, cfg);
+        let proof = if is_f32k {
+            pcs_open(&params, &st, &w_i64, &r, claim, cfg)
+        } else {
+            pcs_open_i8(&params, &st, &w_i8, &r, claim, cfg)
+        };
         let op_ms = t1.elapsed().as_secs_f64() * 1e3;
 
         let bytes = proof.to_bytes();
