@@ -1,7 +1,7 @@
 //! Core helpers for 2-tier Kestrel stage commits, folding, bridge sumchecks, and sparse one-hot witnesses.
 
 use talon_math::arch::avx512::{Avx512IfmaToken, Avx512Q64Token};
-use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range};
+use talon_math::config::{num_threads, par_for_chunks_mut, par_join, par_map_range, par_scope};
 use talon_math::field::goldilocks::{GOLDILOCKS_P, gl_add_nc, gl_canon, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{
     Challenge128, DualNegacyclicNtt128, Q64Ext, Q64ExtAcc, R128_D, R128_LOG_D,
@@ -119,16 +119,164 @@ impl SparseOneHotWitness {
     }
 }
 
+/// Decompose stage column commitments `col_nodes` directly into balanced base-$2^8$ `i16`
+/// slices `dst_a` (`t_block`) and optional `dst_b` (`tb_block`) in parallel.
+pub(crate) fn write_col_nodes_t_hat_into_i16(
+    lay: &KestrelStageLayout,
+    col_nodes: &[Q64SisNode],
+    dst_a: &mut [i16],
+    dst_b: Option<&mut [i16]>,
+) {
+    let n_cols = col_nodes.len();
+    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
+    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
+    debug_assert_eq!(dst_a.len(), n_cols * col_ta_scalars);
+    let fill_a = |j: usize, da: &mut [i16]| {
+        let node = &col_nodes[j];
+        if node.is_zero() {
+            return;
+        }
+        for k in 0..lay.kappa_a {
+            for coeff in 0..R128_D {
+                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                for l in 0..KR_ELL_G {
+                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l] as i16;
+                }
+            }
+        }
+    };
+    if let Some(db_all) = dst_b
+        && col_tb_scalars > 0
+    {
+        debug_assert_eq!(db_all.len(), n_cols * col_tb_scalars);
+        let fill_b = |j: usize, db: &mut [i16]| {
+            let node = &col_nodes[j];
+            if node.is_zero() {
+                return;
+            }
+            for kb in 0..lay.kappa_b {
+                let k = lay.kappa_a + kb;
+                for coeff in 0..R128_D {
+                    let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                    for l in 0..KR_ELL_G {
+                        db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l] as i16;
+                    }
+                }
+            }
+        };
+        par_join(
+            || par_for_chunks_mut(dst_a, col_ta_scalars, fill_a),
+            || par_for_chunks_mut(db_all, col_tb_scalars, fill_b),
+        );
+    } else {
+        par_for_chunks_mut(dst_a, col_ta_scalars, fill_a);
+    }
+}
+
+/// Decompose stage column commitments `col_nodes` directly into balanced base-$2^8$ `i64`
+/// slices `dst_a` (`t_block`) and optional `dst_b` (`tb_block`) in parallel.
+pub(crate) fn write_col_nodes_t_hat_into_i64(
+    lay: &KestrelStageLayout,
+    col_nodes: &[Q64SisNode],
+    dst_a: &mut [i64],
+    dst_b: Option<&mut [i64]>,
+) {
+    let n_cols = col_nodes.len();
+    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
+    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
+    debug_assert_eq!(dst_a.len(), n_cols * col_ta_scalars);
+    let fill_a = |j: usize, da: &mut [i64]| {
+        let node = &col_nodes[j];
+        if node.is_zero() {
+            return;
+        }
+        for k in 0..lay.kappa_a {
+            for coeff in 0..R128_D {
+                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                for l in 0..KR_ELL_G {
+                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
+                }
+            }
+        }
+    };
+    if let Some(db_all) = dst_b
+        && col_tb_scalars > 0
+    {
+        debug_assert_eq!(db_all.len(), n_cols * col_tb_scalars);
+        let fill_b = |j: usize, db: &mut [i64]| {
+            let node = &col_nodes[j];
+            if node.is_zero() {
+                return;
+            }
+            for kb in 0..lay.kappa_b {
+                let k = lay.kappa_a + kb;
+                for coeff in 0..R128_D {
+                    let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
+                    for l in 0..KR_ELL_G {
+                        db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
+                    }
+                }
+            }
+        };
+        par_join(
+            || par_for_chunks_mut(dst_a, col_ta_scalars, fill_a),
+            || par_for_chunks_mut(db_all, col_tb_scalars, fill_b),
+        );
+    } else {
+        par_for_chunks_mut(dst_a, col_ta_scalars, fill_a);
+    }
+}
+
+/// Commit a prefix of `col_nodes` (`n_cols <= lay.active_m`) through `B_a` and optional `B_b`
+/// in parallel using compact `i16` digit scratch (`4x` smaller heap than `i64`!).
+pub(crate) fn commit_t_hat_prefix_from_col_nodes(
+    st: &KestrelStageParams,
+    col_nodes: &[Q64SisNode],
+) -> Q64SisNode {
+    let lay = &st.layout;
+    let n_cols = col_nodes.len();
+    let ta_polys = n_cols * lay.kappa_a * KR_ELL_G;
+    let tb_polys = n_cols * lay.kappa_b_pad * KR_ELL_G;
+    let mut t_hat_a = vec![0i16; ta_polys * R128_D];
+    let mut t_hat_b = vec![0i16; tb_polys * R128_D];
+    write_col_nodes_t_hat_into_i16(
+        lay,
+        col_nodes,
+        &mut t_hat_a,
+        if tb_polys > 0 {
+            Some(&mut t_hat_b)
+        } else {
+            None
+        },
+    );
+    if let Some(bb) = &st.b_tree_b {
+        let (ua, ub) = par_join(
+            || st.b_tree.commit_prefix_i16(&t_hat_a, ta_polys),
+            || bb.commit_prefix_i16(&t_hat_b, tb_polys),
+        );
+        ua.add(&ub)
+    } else {
+        st.b_tree.commit_prefix_i16(&t_hat_a, ta_polys)
+    }
+}
+
+/// Commit all `lay.active_m` stage column commitments through `B_a` and optional `B_b`.
+pub(crate) fn commit_t_hat_from_col_nodes(
+    st: &KestrelStageParams,
+    col_nodes: &[Q64SisNode],
+) -> Q64SisNode {
+    debug_assert_eq!(col_nodes.len(), st.layout.active_m);
+    commit_t_hat_prefix_from_col_nodes(st, col_nodes)
+}
+
 /// Commit a 2-tier Stage-0 `SparseOneHotWitness` directly in zero-NTT coefficient domain,
-/// bit-exact with `commit_2tier_stage(st, &witness.to_dense_i64(m_len))`.
+/// returning `(u_0, col_nodes)` bit-exact with `commit_2tier_stage(st, &witness.to_dense_i64(m_len))`.
 pub(crate) fn commit_2tier_stage_one_hot(
     st: &KestrelStageParams,
     witness: &SparseOneHotWitness,
-) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+) -> (Q64SisNode, Vec<Q64SisNode>) {
     let lay = &st.layout;
     let col_scalars = lay.r_i * R128_D;
-    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
-    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     witness.validate(lay.in_polys * R128_D);
     let poly_scalars = witness.t_len * witness.k_len;
     let log_t = witness.t_len.trailing_zeros() as usize;
@@ -257,73 +405,21 @@ pub(crate) fn commit_2tier_stage_one_hot(
         vec![run_chunk(0)]
     };
 
-    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
-    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
     let partials_ref = &partials;
-    let fill_col_a = |j: usize, da: &mut [i64]| {
-        for k in 0..lay.kappa_a {
-            let mut poly = partials_ref[0][j].polys[k];
-            for p in &partials_ref[1..] {
+    let mut col_nodes: Vec<Q64SisNode> = par_map_range(active_m, |j| {
+        let mut node = partials_ref[0][j].clone();
+        for p in &partials_ref[1..] {
+            for k in 0..kappa {
                 for i in 0..R128_D {
-                    poly[i] = q_add(poly[i], p[j].polys[k][i]);
-                }
-            }
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(poly[coeff]);
-                for l in 0..KR_ELL_G {
-                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
+                    node.polys[k][i] = q_add(node.polys[k][i], p[j].polys[k][i]);
                 }
             }
         }
-    };
-    let fill_col_b = |j: usize, db: &mut [i64]| {
-        for kb in 0..lay.kappa_b {
-            let k = lay.kappa_a + kb;
-            let mut poly = partials_ref[0][j].polys[k];
-            for p in &partials_ref[1..] {
-                for i in 0..R128_D {
-                    poly[i] = q_add(poly[i], p[j].polys[k][i]);
-                }
-            }
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(poly[coeff]);
-                for l in 0..KR_ELL_G {
-                    db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
-                }
-            }
-        }
-    };
-    if col_tb_scalars > 0 {
-        par_join(
-            || {
-                par_for_chunks_mut(
-                    &mut t_hat_a[..active_m * col_ta_scalars],
-                    col_ta_scalars,
-                    fill_col_a,
-                )
-            },
-            || {
-                par_for_chunks_mut(
-                    &mut t_hat_b[..active_m * col_tb_scalars],
-                    col_tb_scalars,
-                    fill_col_b,
-                )
-            },
-        );
-    } else {
-        par_for_chunks_mut(
-            &mut t_hat_a[..active_m * col_ta_scalars],
-            col_ta_scalars,
-            fill_col_a,
-        );
-    }
-    debug_assert_eq!(t_hat_a.len(), lay.t_block.size * R128_D);
-
-    let mut u = st.b_tree.commit_i64(&t_hat_a);
-    if let Some(bb) = &st.b_tree_b {
-        u = u.add(&bb.commit_i64(&t_hat_b));
-    }
-    (u, t_hat_a, t_hat_b)
+        node
+    });
+    col_nodes.resize_with(lay.active_m, || Q64SisNode::zero(kappa));
+    let u = commit_t_hat_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
 }
 
 /// Sparse one-hot Stage-0 evaluation `Z_{0,j}(Y)`, bit-exact with `compute_stage_zs`.
@@ -383,16 +479,12 @@ pub(crate) fn compute_stage_zs_one_hot(
     out
 }
 
-/// Sparse one-hot Stage-0 folding `w_0 = sum_j c_j * W_{0,:,j}` and base-2^8 decomposition,
-/// using row-tiled sequential reads and AVX-512 `i32` register-resident folding,
-/// bit-exact with `fold_and_decompose_w`.
-pub(crate) fn fold_and_decompose_w_one_hot(
+/// Sparse one-hot Stage-0 folding `w_0 = sum_j c_j * W_{0,:,j}` returning flat `r_i * 128` rows.
+pub(crate) fn fold_w_one_hot_to_rows(
     witness: &SparseOneHotWitness,
     r_i: usize,
     m_i: usize,
     cs: &[Challenge128],
-    ell_w: usize,
-    ell_w_pad: usize,
 ) -> Vec<i64> {
     witness.validate_shape(r_i * m_i * R128_D);
     let col_scalars = r_i * R128_D;
@@ -405,12 +497,12 @@ pub(crate) fn fold_and_decompose_w_one_hot(
         .min(m_i);
     assert!(
         active_m <= cs.len(),
-        "fold_and_decompose_w_one_hot: witness active_m ({active_m}) exceeds cs.len() ({})",
+        "fold_w_one_hot_to_rows: witness active_m ({active_m}) exceeds cs.len() ({})",
         cs.len()
     );
     assert!(
         active_m <= (u16::MAX as usize),
-        "fold_and_decompose_w_one_hot: active_m exceeds u16 column index capacity"
+        "fold_w_one_hot_to_rows: active_m exceeds u16 column index capacity"
     );
 
     // Prebuild doubled `[-c_j || +c_j]` `i32` tables (`active_m * 1 KiB`, L2-resident!)
@@ -427,8 +519,8 @@ pub(crate) fn fold_and_decompose_w_one_hot(
 
     const TILE: usize = 64;
     let tile_rows = TILE.min(r_i);
-    let n_tiles = r_i / tile_rows;
-    let tile_results: Vec<Vec<[i64; R128_D]>> = par_map_range(n_tiles, |ti| {
+    let mut w_folded = vec![0i64; r_i * R128_D];
+    par_for_chunks_mut(&mut w_folded, tile_rows * R128_D, |ti, dst_tile| {
         let rho_base = ti * tile_rows;
         let tile_off = rho_base * R128_D;
         let tile_scalars = tile_rows * R128_D;
@@ -460,68 +552,62 @@ pub(crate) fn fold_and_decompose_w_one_hot(
             }
         }
 
-        let mut rows = vec![[0i64; R128_D]; tile_rows];
+        let avx = Avx512Q64Token::try_new();
         for r in 0..tile_rows {
             let ops = &ops_per_row[r];
             if ops.is_empty() {
                 continue;
             }
-            if let Some(avx) = Avx512Q64Token::try_new() {
-                avx.fold_one_hot_i32(&cs_ext, ops, &mut rows[r]);
+            let row: &mut [i64; R128_D] = (&mut dst_tile[r * R128_D..(r + 1) * R128_D])
+                .try_into()
+                .unwrap();
+            if let Some(avx_tok) = avx {
+                avx_tok.fold_one_hot_i32(&cs_ext, ops, row);
                 continue;
             }
             for &(col_j, off) in ops {
                 let src = &cs_ext[col_j as usize][off as usize..off as usize + R128_D];
                 for i in 0..R128_D {
-                    rows[r][i] += src[i] as i64;
+                    row[i] += src[i] as i64;
                 }
             }
         }
-        rows
     });
+    w_folded
+}
 
+/// Sparse one-hot Stage-0 folding `w_0 = sum_j c_j * W_{0,:,j}` and base-2^8 decomposition,
+/// bit-exact with `fold_and_decompose_w`.
+pub(crate) fn fold_and_decompose_w_one_hot(
+    witness: &SparseOneHotWitness,
+    r_i: usize,
+    m_i: usize,
+    cs: &[Challenge128],
+    ell_w: usize,
+    ell_w_pad: usize,
+) -> Vec<i64> {
+    let w_folded = fold_w_one_hot_to_rows(witness, r_i, m_i, cs);
     let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
-    if ell_w == 1 {
-        par_for_chunks_mut(&mut w_hat[..r_i * R128_D], tile_rows * R128_D, |ti, dst| {
-            for (r, row) in tile_results[ti].iter().enumerate() {
-                dst[r * R128_D..(r + 1) * R128_D].copy_from_slice(row);
-            }
-        });
-    } else {
-        let mut digits = [0i64; 8];
-        for (ti, tile) in tile_results.iter().enumerate() {
-            for (r, row) in tile.iter().enumerate() {
-                let rho = ti * tile_rows + r;
-                for coeff in 0..R128_D {
-                    decompose_i64_b8(row[coeff], ell_w, &mut digits[..ell_w]);
-                    for l in 0..ell_w {
-                        w_hat[(l * r_i + rho) * R128_D + coeff] = digits[l];
-                    }
-                }
-            }
-        }
-    }
+    write_folded_w_into_i64(&w_folded, r_i, ell_w, &mut w_hat[..ell_w * r_i * R128_D]);
     w_hat
 }
 
 /// Commit a 2-tier stage matrix `W_i` (`m_i` contiguous columns of `r_i * 128` scalars)
-/// returning `(u_i, T_hat_a, T_hat_b)` where `u_i = B_a(T_hat_a) + B_b(T_hat_b) (mod q)`.
+/// returning `(u_i, col_nodes)` where `u_i = B_a(T_hat_a) + B_b(T_hat_b) (mod q)`.
 pub(crate) fn commit_2tier_stage(
     st: &KestrelStageParams,
     w: &[i64],
-) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+) -> (Q64SisNode, Vec<Q64SisNode>) {
     commit_2tier_stage_view(st, FlatWitness::I64(w))
 }
 
-/// Zero-copy 2-tier stage commit from a [`FlatWitness`] view (`I64`, `I8`, or streaming `I32B16`).
+/// Zero-copy 2-tier stage commit from a [`FlatWitness`] view (`I64`, `I16`, `I8`, or streaming `I32B16`).
 pub(crate) fn commit_2tier_stage_view(
     st: &KestrelStageParams,
     w: FlatWitness<'_>,
-) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+) -> (Q64SisNode, Vec<Q64SisNode>) {
     let lay = &st.layout;
     let col_scalars = lay.r_i * R128_D;
-    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
-    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     debug_assert_eq!(w.logical_len(), lay.in_polys * R128_D);
 
     let active_w = if lay.active_m < lay.m_i {
@@ -534,6 +620,14 @@ pub(crate) fn commit_2tier_stage_view(
                     lay.active_m
                 );
                 FlatWitness::I64(&ws[..act_sc])
+            }
+            FlatWitness::I16(ws) => {
+                assert!(
+                    ws[act_sc..].iter().all(|&x| x == 0),
+                    "commit_2tier_stage: non-zero i16 entry beyond Stage-0 active_m ({})",
+                    lay.active_m
+                );
+                FlatWitness::I16(&ws[..act_sc])
             }
             FlatWitness::I8(ws) => {
                 assert!(
@@ -552,61 +646,82 @@ pub(crate) fn commit_2tier_stage_view(
     };
 
     let col_nodes = st.a_tree.commit_many_cols_view(active_w, lay.active_m);
-    let mut t_hat_a = vec![0i64; lay.t_block.size * R128_D];
-    let mut t_hat_b = vec![0i64; lay.tb_block.map(|b| b.size * R128_D).unwrap_or(0)];
-    let nodes_ref = &col_nodes;
-    let fill_a = |j: usize, da: &mut [i64]| {
-        let node = &nodes_ref[j];
-        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
-            return;
-        }
-        for k in 0..lay.kappa_a {
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
-                for l in 0..KR_ELL_G {
-                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
-                }
-            }
-        }
-    };
-    let fill_b = |j: usize, db: &mut [i64]| {
-        let node = &nodes_ref[j];
-        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
-            return;
-        }
-        for kb in 0..lay.kappa_b {
-            let k = lay.kappa_a + kb;
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
-                for l in 0..KR_ELL_G {
-                    db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
-                }
-            }
-        }
-    };
-    if col_tb_scalars > 0 {
-        par_join(
-            || par_for_chunks_mut(&mut t_hat_a, col_ta_scalars, fill_a),
-            || par_for_chunks_mut(&mut t_hat_b, col_tb_scalars, fill_b),
-        );
-    } else {
-        par_for_chunks_mut(&mut t_hat_a, col_ta_scalars, fill_a);
-    }
-    debug_assert_eq!(t_hat_a.len(), lay.t_block.size * R128_D);
+    let u = commit_t_hat_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
+}
 
-    let mut u = st.b_tree.commit_i64(&t_hat_a);
-    if let Some(bb) = &st.b_tree_b {
-        u = u.add(&bb.commit_i64(&t_hat_b));
+/// Zero-copy 2-tier stage commit for an active-prefix compact `i16` witness `w_act`
+/// (`w_act.len() <= lay.active_m * r_i * 128`, trailing columns implicitly zero).
+pub(crate) fn commit_2tier_stage_active_i16(
+    st: &KestrelStageParams,
+    w_act: &[i16],
+) -> (Q64SisNode, Vec<Q64SisNode>) {
+    let lay = &st.layout;
+    let col_scalars = lay.r_i * R128_D;
+    let max_sc = lay.active_m * col_scalars;
+    assert!(
+        w_act.len() <= max_sc || w_act[max_sc..].iter().all(|&x| x == 0),
+        "commit_2tier_stage_active_i16: non-zero entry beyond active_m ({})",
+        lay.active_m
+    );
+    let eff_len = w_act.len().min(max_sc);
+    let n_full = eff_len / col_scalars;
+    let rem = eff_len - n_full * col_scalars;
+    let mut col_nodes = if n_full > 0 {
+        st.a_tree
+            .commit_many_cols_view(FlatWitness::I16(&w_act[..n_full * col_scalars]), n_full)
+    } else {
+        Vec::with_capacity(lay.active_m)
+    };
+    if rem > 0 {
+        let mut partial_col = vec![0i16; col_scalars];
+        partial_col[..rem].copy_from_slice(&w_act[n_full * col_scalars..eff_len]);
+        col_nodes.push(st.a_tree.commit_i16(&partial_col));
     }
-    (u, t_hat_a, t_hat_b)
+    col_nodes.resize_with(lay.active_m, || Q64SisNode::zero(st.a_tree.kappa));
+    let u = commit_t_hat_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
+}
+
+/// Zero-copy 2-tier stage commit for an active-prefix `i64` witness `w_act`
+/// (`w_act.len() <= lay.active_m * r_i * 128`, trailing columns implicitly zero).
+pub(crate) fn commit_2tier_stage_active_i64(
+    st: &KestrelStageParams,
+    w_act: &[i64],
+) -> (Q64SisNode, Vec<Q64SisNode>) {
+    let lay = &st.layout;
+    let col_scalars = lay.r_i * R128_D;
+    let max_sc = lay.active_m * col_scalars;
+    assert!(
+        w_act.len() <= max_sc || w_act[max_sc..].iter().all(|&x| x == 0),
+        "commit_2tier_stage_active_i64: non-zero entry beyond active_m ({})",
+        lay.active_m
+    );
+    let eff_len = w_act.len().min(max_sc);
+    let n_full = eff_len / col_scalars;
+    let rem = eff_len - n_full * col_scalars;
+    let mut col_nodes = if n_full > 0 {
+        st.a_tree
+            .commit_many_cols_view(FlatWitness::I64(&w_act[..n_full * col_scalars]), n_full)
+    } else {
+        Vec::with_capacity(lay.active_m)
+    };
+    if rem > 0 {
+        let mut partial_col = vec![0i64; col_scalars];
+        partial_col[..rem].copy_from_slice(&w_act[n_full * col_scalars..eff_len]);
+        col_nodes.push(st.a_tree.commit_i64(&partial_col));
+    }
+    col_nodes.resize_with(lay.active_m, || Q64SisNode::zero(st.a_tree.kappa));
+    let u = commit_t_hat_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
 }
 
 /// Commit half (`m_i / 2` columns) of a 2-tier stage matrix `W_i` (skipping all-zero columns!),
-/// returning `(u_half, t_hat_a_half, t_hat_b_half)` for Split-Root binding!
+/// returning `(u_half, col_nodes_half)` for Split-Root binding!
 pub(crate) fn commit_2tier_stage_half(
     st: &KestrelStageParams,
     w_half: &[i64],
-) -> (Q64SisNode, Vec<i64>, Vec<i64>) {
+) -> (Q64SisNode, Vec<Q64SisNode>) {
     let lay = &st.layout;
     let half_m = lay.m_i / 2;
     assert!(
@@ -615,51 +730,11 @@ pub(crate) fn commit_2tier_stage_half(
         lay.active_m
     );
     let col_scalars = lay.r_i * R128_D;
-    let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
-    let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
     debug_assert_eq!(w_half.len(), half_m * col_scalars);
 
     let col_nodes = st.a_tree.commit_many_cols_i64(w_half, half_m);
-    let col_pairs: Vec<(Vec<i64>, Vec<i64>)> = par_map_range(half_m, |j| {
-        let node = &col_nodes[j];
-        if node.polys.iter().all(|p| p.iter().all(|&c| c == 0)) {
-            return (vec![0i64; col_ta_scalars], vec![0i64; col_tb_scalars]);
-        }
-        let mut da = vec![0i64; col_ta_scalars];
-        for k in 0..lay.kappa_a {
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
-                for l in 0..KR_ELL_G {
-                    da[(k * KR_ELL_G + l) * R128_D + coeff] = ds[l];
-                }
-            }
-        }
-        let mut db = vec![0i64; col_tb_scalars];
-        for kb in 0..lay.kappa_b {
-            let k = lay.kappa_a + kb;
-            for coeff in 0..R128_D {
-                let ds = gadget_decompose_q64_b8(node.polys[k][coeff]);
-                for l in 0..KR_ELL_G {
-                    db[(kb * KR_ELL_G + l) * R128_D + coeff] = ds[l];
-                }
-            }
-        }
-        (da, db)
-    });
-    let mut t_hat_a = Vec::with_capacity(half_m * col_ta_scalars);
-    let mut t_hat_b = Vec::with_capacity(half_m * col_tb_scalars);
-    for (mut da, mut db) in col_pairs {
-        t_hat_a.append(&mut da);
-        t_hat_b.append(&mut db);
-    }
-
-    let half_ta_polys = half_m * lay.kappa_a * KR_ELL_G;
-    let mut u = st.b_tree.commit_prefix_i64(&t_hat_a, half_ta_polys);
-    if let Some(bb) = &st.b_tree_b {
-        let half_tb_polys = half_m * lay.kappa_b_pad * KR_ELL_G;
-        u = u.add(&bb.commit_prefix_i64(&t_hat_b, half_tb_polys));
-    }
-    (u, t_hat_a, t_hat_b)
+    let u = commit_t_hat_prefix_from_col_nodes(st, &col_nodes);
+    (u, col_nodes)
 }
 
 /// Compute per-column evaluation polynomials `Z_{i,j}(Y) = sum_rho eq(r_poly, rho) * W_{i,rho,j}(Y)`
@@ -673,7 +748,7 @@ pub(crate) fn compute_stage_zs(
     compute_stage_zs_view(FlatWitness::I64(w), r_i, m_i, r_poly)
 }
 
-/// Zero-copy per-column evaluation `Z_{i,j}(Y)` from a [`FlatWitness`] view (`I64`/`I8`/`I32B16`),
+/// Zero-copy per-column evaluation `Z_{i,j}(Y)` from a [`FlatWitness`] view (`I64`/`I16`/`I8`/`I32B16`),
 /// streaming `I32B16` limb pairs `(j, j + m_i/2)` from a single DRAM pass and hitting AVX-512IFMA!
 pub(crate) fn compute_stage_zs_view(
     w: FlatWitness<'_>,
@@ -687,21 +762,92 @@ pub(crate) fn compute_stage_zs_view(
 
     match w {
         FlatWitness::I64(ws) => par_map_range(m_i, |j| {
-            let col = &ws[j * col_scalars..(j + 1) * col_scalars];
+            let col_lo = j * col_scalars;
+            if col_lo >= ws.len() {
+                return [Q64Ext::ZERO; R128_D];
+            }
+            let col_hi = (col_lo + col_scalars).min(ws.len());
+            let col = &ws[col_lo..col_hi];
+            let eff_r = col.len() / R128_D;
             if let Some(ifma) = Avx512IfmaToken::try_new()
-                && r_i >= 4
+                && eff_r >= 4
+                && col.len() == eff_r * R128_D
             {
                 let mut out = [Q64Ext::ZERO; R128_D];
-                if ifma.ifma_stage_zs_col_32b(col, &eq_poly, r_i, &mut out) {
+                if ifma.ifma_stage_zs_col_32b(col, &eq_poly[..eff_r], eff_r, &mut out) {
                     return out;
                 }
             }
             let mut acc = [Q64ExtAcc::ZERO; R128_D];
-            for rho in 0..r_i {
+            for rho in 0..eff_r {
                 let sl = &col[rho * R128_D..(rho + 1) * R128_D];
                 let e = eq_poly[rho];
                 for k in 0..R128_D {
                     let v = sl[k];
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            if eff_r * R128_D < col.len() {
+                let e = eq_poly[eff_r];
+                for (k, &v) in col[eff_r * R128_D..].iter().enumerate() {
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            std::array::from_fn(|k| acc[k].finalize())
+        }),
+        FlatWitness::I16(ws) => par_map_range(m_i, |j| {
+            let col_lo = j * col_scalars;
+            if col_lo >= ws.len() {
+                return [Q64Ext::ZERO; R128_D];
+            }
+            let col_hi = (col_lo + col_scalars).min(ws.len());
+            let col = &ws[col_lo..col_hi];
+            let eff_r = col.len() / R128_D;
+            if let Some(ifma) = Avx512IfmaToken::try_new()
+                && eff_r >= 4
+                && col.len() == eff_r * R128_D
+            {
+                const BLK: usize = 128;
+                let mut buf = vec![0i64; BLK.min(eff_r) * R128_D];
+                let mut out = [Q64Ext::ZERO; R128_D];
+                let mut part = [Q64Ext::ZERO; R128_D];
+                let mut r0 = 0usize;
+                while r0 < eff_r {
+                    let cnt = BLK.min(eff_r - r0);
+                    let src = &col[r0 * R128_D..(r0 + cnt) * R128_D];
+                    let dst = &mut buf[..cnt * R128_D];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s as i64;
+                    }
+                    let ok =
+                        ifma.ifma_stage_zs_col_32b(dst, &eq_poly[r0..r0 + cnt], cnt, &mut part);
+                    debug_assert!(ok);
+                    for k in 0..R128_D {
+                        out[k] = out[k].add(part[k]);
+                    }
+                    r0 += cnt;
+                }
+                return out;
+            }
+            let mut acc = [Q64ExtAcc::ZERO; R128_D];
+            for rho in 0..eff_r {
+                let sl = &col[rho * R128_D..(rho + 1) * R128_D];
+                let e = eq_poly[rho];
+                for k in 0..R128_D {
+                    let v = sl[k] as i64;
+                    if v != 0 {
+                        acc[k].add_scaled_i64(e, v);
+                    }
+                }
+            }
+            if eff_r * R128_D < col.len() {
+                let e = eq_poly[eff_r];
+                for (k, &s) in col[eff_r * R128_D..].iter().enumerate() {
+                    let v = s as i64;
                     if v != 0 {
                         acc[k].add_scaled_i64(e, v);
                     }
@@ -714,7 +860,7 @@ pub(crate) fn compute_stage_zs_view(
             if let Some(ifma) = Avx512IfmaToken::try_new()
                 && r_i >= 4
             {
-                const BLK: usize = 2048;
+                const BLK: usize = 128;
                 let mut buf = vec![0i64; BLK.min(r_i) * R128_D];
                 let mut out = [Q64Ext::ZERO; R128_D];
                 let mut part = [Q64Ext::ZERO; R128_D];
@@ -757,7 +903,7 @@ pub(crate) fn compute_stage_zs_view(
                 if let Some(ifma) = Avx512IfmaToken::try_new()
                     && r_i >= 4
                 {
-                    const BLK: usize = 2048;
+                    const BLK: usize = 128;
                     let len = BLK.min(r_i) * R128_D;
                     let mut b0 = vec![0i64; len];
                     let mut b1 = vec![0i64; len];
@@ -829,41 +975,169 @@ pub(crate) fn compute_stage_zs_view(
     }
 }
 
-/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` in L2-hot `rho` bands with `j`-outer streaming
-/// and 1-prime negacyclic NTT (50-bit AVX-512IFMA on Zen 4/5, 64-bit Goldilocks otherwise),
-/// then base-$2^8$ decompose into `ell_w_pad` contiguous blocks of `r_i` polynomials!
-/// Automatically falls back to exact integer `mac_i64` if any witness entry exceeds the 1-prime bound.
-pub(crate) fn fold_and_decompose_w(
-    w: &[i64],
-    r_i: usize,
-    m_i: usize,
-    cs: &[Challenge128],
-    ell_w: usize,
-    ell_w_pad: usize,
-    ntt: &DualNegacyclicNtt128,
-) -> Vec<i64> {
-    fold_and_decompose_w_view(FlatWitness::I64(w), r_i, m_i, cs, ell_w, ell_w_pad, ntt)
+/// Check whether all base-$2^8$ digits of `w_folded` (under `ell_w` limbs) fit cleanly in `i16`.
+pub(crate) fn folded_w_fits_i16(w_folded: &[i64], ell_w: usize) -> bool {
+    if ell_w == 1 {
+        return w_folded
+            .iter()
+            .all(|&v| v >= i16::MIN as i64 && v <= i16::MAX as i64);
+    }
+    let shift = (8 * (ell_w - 1)).min(56);
+    let safe_cap: u64 = 32_766u64 << shift;
+    w_folded.iter().all(|&v| v.unsigned_abs() <= safe_cap)
 }
 
-/// Zero-copy Stage-0 folding from a [`FlatWitness`] view (`I64`/`I8`/`I32B16`), pairing `I32B16`
-/// limb columns `(j, j + m_i/2)` so each `i32` block is read once from DRAM!
-pub(crate) fn fold_and_decompose_w_view(
+/// Decompose flat folded rows `w_folded` (`r_i * 128` scalars) directly into limb-major `dst`
+/// (`ell_w * r_i * 128` `i16` elements) in parallel!
+pub(crate) fn write_folded_w_into_i16(w_folded: &[i64], r_i: usize, ell_w: usize, dst: &mut [i16]) {
+    let r_scalars = r_i * R128_D;
+    debug_assert_eq!(w_folded.len(), r_scalars);
+    debug_assert_eq!(dst.len(), ell_w * r_scalars);
+    if ell_w == 1 {
+        par_for_chunks_mut(dst, R128_D, |rho, row| {
+            let src = &w_folded[rho * R128_D..(rho + 1) * R128_D];
+            for i in 0..R128_D {
+                row[i] = src[i] as i16;
+            }
+        });
+        return;
+    }
+    let nt = num_threads().max(1);
+    let ch = if r_scalars >= 8192 && nt > 1 {
+        r_scalars.div_ceil(nt)
+    } else {
+        r_scalars
+    };
+    let mut it = dst.chunks_mut(r_scalars);
+    let mut limb_iters: Vec<std::slice::ChunksMut<'_, i16>> = (0..ell_w)
+        .map(|_| it.next().unwrap().chunks_mut(ch))
+        .collect();
+    par_scope(|s| {
+        for v_ch in w_folded.chunks(ch) {
+            let mut dsts: Vec<&mut [i16]> =
+                limb_iters.iter_mut().map(|li| li.next().unwrap()).collect();
+            s.spawn(move || {
+                let mut digits = [0i64; 8];
+                for (i, &v) in v_ch.iter().enumerate() {
+                    decompose_i64_b8(v, ell_w, &mut digits[..ell_w]);
+                    for l in 0..ell_w {
+                        debug_assert!(
+                            (i16::MIN as i64..=i16::MAX as i64).contains(&digits[l]),
+                            "write_folded_w_into_i16: digit out of i16 range"
+                        );
+                        dsts[l][i] = digits[l] as i16;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Decompose flat folded rows `w_folded` (`r_i * 128` scalars) directly into limb-major `dst`
+/// (`ell_w * r_i * 128` `i64` elements) in parallel!
+pub(crate) fn write_folded_w_into_i64(w_folded: &[i64], r_i: usize, ell_w: usize, dst: &mut [i64]) {
+    let r_scalars = r_i * R128_D;
+    debug_assert_eq!(w_folded.len(), r_scalars);
+    debug_assert_eq!(dst.len(), ell_w * r_scalars);
+    if ell_w == 1 {
+        dst.copy_from_slice(w_folded);
+        return;
+    }
+    let nt = num_threads().max(1);
+    let ch = if r_scalars >= 8192 && nt > 1 {
+        r_scalars.div_ceil(nt)
+    } else {
+        r_scalars
+    };
+    let mut it = dst.chunks_mut(r_scalars);
+    let mut limb_iters: Vec<std::slice::ChunksMut<'_, i64>> = (0..ell_w)
+        .map(|_| it.next().unwrap().chunks_mut(ch))
+        .collect();
+    par_scope(|s| {
+        for v_ch in w_folded.chunks(ch) {
+            let mut dsts: Vec<&mut [i64]> =
+                limb_iters.iter_mut().map(|li| li.next().unwrap()).collect();
+            s.spawn(move || {
+                let mut digits = [0i64; 8];
+                for (i, &v) in v_ch.iter().enumerate() {
+                    decompose_i64_b8(v, ell_w, &mut digits[..ell_w]);
+                    for l in 0..ell_w {
+                        dsts[l][i] = digits[l];
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[inline]
+fn poly_slice_clamped<'a>(
+    w: &'a FlatWitness<'_>,
+    col_j: usize,
+    col_scalars: usize,
+    m_i: usize,
+    rho_off: usize,
+    scratch: &'a mut [i64; R128_D],
+) -> Option<&'a [i64]> {
+    match *w {
+        FlatWitness::I64(ws) => {
+            let lo = col_j * col_scalars + rho_off;
+            if lo >= ws.len() {
+                return None;
+            }
+            if lo + R128_D <= ws.len() {
+                Some(&ws[lo..lo + R128_D])
+            } else {
+                let avail = ws.len() - lo;
+                scratch[..avail].copy_from_slice(&ws[lo..]);
+                scratch[avail..].fill(0);
+                Some(&scratch[..])
+            }
+        }
+        FlatWitness::I16(ws) => {
+            let lo = col_j * col_scalars + rho_off;
+            if lo >= ws.len() {
+                return None;
+            }
+            let avail = (ws.len() - lo).min(R128_D);
+            for i in 0..avail {
+                scratch[i] = ws[lo + i] as i64;
+            }
+            if avail < R128_D {
+                scratch[avail..].fill(0);
+            }
+            Some(&scratch[..])
+        }
+        _ => Some(w.poly_slice(col_j, col_scalars, m_i, rho_off, scratch)),
+    }
+}
+
+/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` into flat row-major `Vec<i64>` (`r_i * 128`
+/// scalars) from a [`FlatWitness`] view (supports truncated active-prefix `I64`/`I16` slices where
+/// trailing columns/entries beyond `w.logical_len()` are implicitly zero!).
+pub(crate) fn fold_w_view_to_rows(
     w: FlatWitness<'_>,
     r_i: usize,
     m_i: usize,
     cs: &[Challenge128],
-    ell_w: usize,
-    ell_w_pad: usize,
     ntt: &DualNegacyclicNtt128,
 ) -> Vec<i64> {
     let col_scalars = r_i * R128_D;
+    let logical_len = w.logical_len();
+    let eff_m = match w {
+        FlatWitness::I32B16(_) => m_i,
+        _ => logical_len.div_ceil(col_scalars).min(m_i),
+    };
+    if eff_m == 0 {
+        return vec![0i64; r_i * R128_D];
+    }
+
     let nt = num_threads().max(1);
     let band_rows = (r_i / nt)
         .clamp(16, 256)
         .min(r_i)
         .next_power_of_two()
         .min(r_i);
-    let n_bands = r_i.div_ceil(band_rows);
     let col_order: Vec<usize> = match w {
         FlatWitness::I32B16(_) => {
             let half_m = m_i >> 1;
@@ -874,34 +1148,40 @@ pub(crate) fn fold_and_decompose_w_view(
             }
             v
         }
-        _ => (0..m_i).collect(),
+        _ => (0..eff_m).collect(),
     };
     let col_order_ref = &col_order;
 
-    let fold_band_scalar = |rho_start: usize, b_len: usize| -> Vec<[i64; R128_D]> {
-        let mut accs = vec![[0i64; R128_D]; b_len];
+    let fold_band_scalar = |rho_start: usize, b_len: usize, dst: &mut [i64]| {
+        dst.fill(0);
         let mut w_scratch = [0i64; R128_D];
         for &j in col_order_ref {
             let cj = &cs[j];
             for lr in 0..b_len {
                 let rho_off = (rho_start + lr) * R128_D;
-                let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
-                cj.mac_i64(&mut accs[lr], src);
+                let Some(src) =
+                    poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
+                else {
+                    continue;
+                };
+                let row: &mut [i64; R128_D] = (&mut dst[lr * R128_D..(lr + 1) * R128_D])
+                    .try_into()
+                    .unwrap();
+                cj.mac_i64(row, src);
             }
         }
-        accs
     };
 
-    // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `m_i <= 2048`)
+    let mut w_folded = vec![0i64; r_i * R128_D];
+
+    // Fast Path 1: 50-bit AVX-512IFMA 1-prime NTT fold (exact for `|w| < 2^32`, `eff_m <= 2048`)
     #[cfg(target_arch = "x86_64")]
-    let bands: Vec<Vec<[i64; R128_D]>> = if let Some(ifma_tok) =
-        Avx512IfmaToken::try_new().filter(|_| (4..=2048).contains(&m_i))
-    {
+    if let Some(ifma_tok) = Avx512IfmaToken::try_new().filter(|_| (4..=2048).contains(&eff_m)) {
         let ifma = shared_ifma_ntt();
         let plan0 = &ifma.plans[0];
         let p0 = plan0.p;
         let c0 = plan0.c;
-        let c_hat: Vec<[u64; R128_D]> = (0..m_i)
+        let c_hat: Vec<[u64; R128_D]> = (0..eff_m)
             .map(|j| {
                 let mut cp = [0u64; R128_D];
                 for t in 0..32 {
@@ -913,9 +1193,9 @@ pub(crate) fn fold_and_decompose_w_view(
             })
             .collect();
 
-        par_map_range(n_bands, |bi| {
+        par_for_chunks_mut(&mut w_folded, band_rows * R128_D, |bi, dst_band| {
             let rho_start = bi * band_rows;
-            let b_len = (r_i - rho_start).min(band_rows);
+            let b_len = dst_band.len() / R128_D;
             let mut acc_lo = vec![[0u64; R128_D]; b_len];
             let mut acc_hi = vec![[0u64; R128_D]; b_len];
             let mut acc_mod = vec![[0u64; R128_D]; b_len];
@@ -923,10 +1203,9 @@ pub(crate) fn fold_and_decompose_w_view(
             let mut w_scratch = [0i64; R128_D];
             let mut ov = false;
 
-            // Process `j` in chunks of at most 512 so deferred IFMA `acc_lo < 512 * 2^52 < 2^64` never overflows
             let mut j_start = 0usize;
-            while j_start < m_i && !ov {
-                let j_end = (j_start + 512).min(m_i);
+            while j_start < eff_m && !ov {
+                let j_end = (j_start + 512).min(eff_m);
                 for lr in 0..b_len {
                     acc_lo[lr] = [0u64; R128_D];
                     acc_hi[lr] = [0u64; R128_D];
@@ -935,7 +1214,11 @@ pub(crate) fn fold_and_decompose_w_view(
                     let ch = &c_hat[j];
                     for lr in 0..b_len {
                         let rho_off = (rho_start + lr) * R128_D;
-                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
+                        let Some(src) =
+                            poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
+                        else {
+                            continue;
+                        };
                         let or_mag = ifma_tok.ifma_i64_small_to_p_128(src, &mut x, p0);
                         if or_mag == 0 {
                             continue;
@@ -964,213 +1247,156 @@ pub(crate) fn fold_and_decompose_w_view(
             }
 
             if ov {
-                return fold_band_scalar(rho_start, b_len);
+                fold_band_scalar(rho_start, b_len, dst_band);
+                return;
             }
-            let mut out = vec![[0i64; R128_D]; b_len];
             for lr in 0..b_len {
                 let mut poly = acc_mod[lr];
                 ifma_tok.ifma_ntt128_inv(&mut poly, plan0);
+                let out = &mut dst_band[lr * R128_D..(lr + 1) * R128_D];
                 for k in 0..R128_D {
-                    out[lr][k] = ifma_p_to_centered_i64(poly[k], p0);
+                    out[k] = ifma_p_to_centered_i64(poly[k], p0);
                 }
             }
-            out
-        })
-    } else {
-        // Portable Fast Path: 64-bit Goldilocks 1-prime NTT fold (exact for `|w| < 2^44`, `m_i <= 4096`)
-        let use_gl = (8..=4096).contains(&m_i);
-        if use_gl {
-            let c_hat: Vec<[u64; R128_D]> = (0..m_i)
-                .map(|j| {
-                    let mut cp = [0u64; R128_D];
-                    for t in 0..32 {
-                        let idx = cs[j].nz_idx[t] as usize;
-                        cp[idx] = if cs[j].nz_sgn[t] > 0 {
-                            1
-                        } else {
-                            GOLDILOCKS_P - 1
-                        };
-                    }
-                    ntt.forward_p1(&mut cp);
-                    cp
-                })
-                .collect();
-            let half_gl = GOLDILOCKS_P >> 1;
-            par_map_range(n_bands, |bi| {
-                let rho_start = bi * band_rows;
-                let b_len = (r_i - rho_start).min(band_rows);
-                let mut accs = vec![[0u64; R128_D]; b_len];
-                let mut x = [0u64; R128_D];
-                let mut w_scratch = [0i64; R128_D];
-                let mut ov = false;
-                for &j in col_order_ref {
-                    let ch = &c_hat[j];
-                    for lr in 0..b_len {
-                        let rho_off = (rho_start + lr) * R128_D;
-                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
-                        let mut or_mag = 0u64;
-                        for &v in src {
-                            or_mag |= v.unsigned_abs();
-                        }
-                        if or_mag == 0 {
-                            continue;
-                        }
-                        if or_mag >= (1u64 << 44) {
-                            ov = true;
-                            break;
-                        }
-                        for k in 0..R128_D {
-                            x[k] = gl_from_i64(src[k]);
-                        }
-                        ntt.forward_p1(&mut x);
-                        for k in 0..R128_D {
-                            accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
-                        }
-                    }
-                    if ov {
-                        break;
-                    }
-                }
-                if ov {
-                    return fold_band_scalar(rho_start, b_len);
-                }
-                let mut out = vec![[0i64; R128_D]; b_len];
-                for lr in 0..b_len {
-                    ntt.inverse_p1(&mut accs[lr]);
-                    for k in 0..R128_D {
-                        let v = gl_canon(accs[lr][k]);
-                        out[lr][k] = if v <= half_gl {
-                            v as i64
-                        } else {
-                            (v as i128 - GOLDILOCKS_P as i128) as i64
-                        };
-                    }
-                }
-                out
-            })
-        } else {
-            par_map_range(n_bands, |bi| {
-                let rho_start = bi * band_rows;
-                let b_len = (r_i - rho_start).min(band_rows);
-                fold_band_scalar(rho_start, b_len)
-            })
-        }
-    };
-
-    #[cfg(not(target_arch = "x86_64"))]
-    let bands: Vec<Vec<[i64; R128_D]>> = {
-        let use_gl = (8..=4096).contains(&m_i);
-        if use_gl {
-            let c_hat: Vec<[u64; R128_D]> = (0..m_i)
-                .map(|j| {
-                    let mut cp = [0u64; R128_D];
-                    for t in 0..32 {
-                        let idx = cs[j].nz_idx[t] as usize;
-                        cp[idx] = if cs[j].nz_sgn[t] > 0 {
-                            1
-                        } else {
-                            GOLDILOCKS_P - 1
-                        };
-                    }
-                    ntt.forward_p1(&mut cp);
-                    cp
-                })
-                .collect();
-            let half_gl = GOLDILOCKS_P >> 1;
-            par_map_range(n_bands, |bi| {
-                let rho_start = bi * band_rows;
-                let b_len = (r_i - rho_start).min(band_rows);
-                let mut accs = vec![[0u64; R128_D]; b_len];
-                let mut x = [0u64; R128_D];
-                let mut w_scratch = [0i64; R128_D];
-                let mut ov = false;
-                for &j in col_order_ref {
-                    let ch = &c_hat[j];
-                    for lr in 0..b_len {
-                        let rho_off = (rho_start + lr) * R128_D;
-                        let src = w.poly_slice(j, col_scalars, m_i, rho_off, &mut w_scratch);
-                        let mut or_mag = 0u64;
-                        for &v in src {
-                            or_mag |= v.unsigned_abs();
-                        }
-                        if or_mag == 0 {
-                            continue;
-                        }
-                        if or_mag >= (1u64 << 44) {
-                            ov = true;
-                            break;
-                        }
-                        for k in 0..R128_D {
-                            x[k] = gl_from_i64(src[k]);
-                        }
-                        ntt.forward_p1(&mut x);
-                        for k in 0..R128_D {
-                            accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
-                        }
-                    }
-                    if ov {
-                        break;
-                    }
-                }
-                if ov {
-                    return fold_band_scalar(rho_start, b_len);
-                }
-                let mut out = vec![[0i64; R128_D]; b_len];
-                for lr in 0..b_len {
-                    ntt.inverse_p1(&mut accs[lr]);
-                    for k in 0..R128_D {
-                        let v = gl_canon(accs[lr][k]);
-                        out[lr][k] = if v <= half_gl {
-                            v as i64
-                        } else {
-                            (v as i128 - GOLDILOCKS_P as i128) as i64
-                        };
-                    }
-                }
-                out
-            })
-        } else {
-            par_map_range(n_bands, |bi| {
-                let rho_start = bi * band_rows;
-                let b_len = (r_i - rho_start).min(band_rows);
-                fold_band_scalar(rho_start, b_len)
-            })
-        }
-    };
-
-    // Layout: limb `l` at `[l * r_i .. (l + 1) * r_i)`!
-    let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
-    let mut digits = [0i64; 8];
-    let mut rho = 0usize;
-    for band in &bands {
-        for row in band {
-            for coeff in 0..R128_D {
-                decompose_i64_b8(row[coeff], ell_w, &mut digits[..ell_w]);
-                for l in 0..ell_w {
-                    w_hat[(l * r_i + rho) * R128_D + coeff] = digits[l];
-                }
-            }
-            rho += 1;
-        }
+        });
+        return w_folded;
     }
+
+    // Portable Fast Path: 64-bit Goldilocks 1-prime NTT fold (exact for `|w| < 2^44`, `eff_m <= 4096`)
+    if (8..=4096).contains(&eff_m) {
+        let c_hat: Vec<[u64; R128_D]> = (0..eff_m)
+            .map(|j| {
+                let mut cp = [0u64; R128_D];
+                for t in 0..32 {
+                    let idx = cs[j].nz_idx[t] as usize;
+                    cp[idx] = if cs[j].nz_sgn[t] > 0 {
+                        1
+                    } else {
+                        GOLDILOCKS_P - 1
+                    };
+                }
+                ntt.forward_p1(&mut cp);
+                cp
+            })
+            .collect();
+        let half_gl = GOLDILOCKS_P >> 1;
+        par_for_chunks_mut(&mut w_folded, band_rows * R128_D, |bi, dst_band| {
+            let rho_start = bi * band_rows;
+            let b_len = dst_band.len() / R128_D;
+            let mut accs = vec![[0u64; R128_D]; b_len];
+            let mut x = [0u64; R128_D];
+            let mut w_scratch = [0i64; R128_D];
+            let mut ov = false;
+            for &j in col_order_ref {
+                let ch = &c_hat[j];
+                for lr in 0..b_len {
+                    let rho_off = (rho_start + lr) * R128_D;
+                    let Some(src) =
+                        poly_slice_clamped(&w, j, col_scalars, m_i, rho_off, &mut w_scratch)
+                    else {
+                        continue;
+                    };
+                    let mut or_mag = 0u64;
+                    for &v in src {
+                        or_mag |= v.unsigned_abs();
+                    }
+                    if or_mag == 0 {
+                        continue;
+                    }
+                    if or_mag >= (1u64 << 44) {
+                        ov = true;
+                        break;
+                    }
+                    for k in 0..R128_D {
+                        x[k] = gl_from_i64(src[k]);
+                    }
+                    ntt.forward_p1(&mut x);
+                    for k in 0..R128_D {
+                        accs[lr][k] = gl_add_nc(accs[lr][k], gl_mul_nc(ch[k], x[k]));
+                    }
+                }
+                if ov {
+                    break;
+                }
+            }
+            if ov {
+                fold_band_scalar(rho_start, b_len, dst_band);
+                return;
+            }
+            for lr in 0..b_len {
+                ntt.inverse_p1(&mut accs[lr]);
+                let out = &mut dst_band[lr * R128_D..(lr + 1) * R128_D];
+                for k in 0..R128_D {
+                    let v = gl_canon(accs[lr][k]);
+                    out[k] = if v <= half_gl {
+                        v as i64
+                    } else {
+                        (v as i128 - GOLDILOCKS_P as i128) as i64
+                    };
+                }
+            }
+        });
+    } else {
+        par_for_chunks_mut(&mut w_folded, band_rows * R128_D, |bi, dst_band| {
+            let rho_start = bi * band_rows;
+            let b_len = dst_band.len() / R128_D;
+            fold_band_scalar(rho_start, b_len, dst_band);
+        });
+    }
+    w_folded
+}
+
+/// Fold `w_i = sum_{j=0}^{m_i-1} c_{i,j} * W_{i,:,j}` and base-$2^8$ decompose into `ell_w_pad` blocks.
+pub(crate) fn fold_and_decompose_w(
+    w: &[i64],
+    r_i: usize,
+    m_i: usize,
+    cs: &[Challenge128],
+    ell_w: usize,
+    ell_w_pad: usize,
+    ntt: &DualNegacyclicNtt128,
+) -> Vec<i64> {
+    let w_folded = fold_w_view_to_rows(FlatWitness::I64(w), r_i, m_i, cs, ntt);
+    let mut w_hat = vec![0i64; ell_w_pad * r_i * R128_D];
+    write_folded_w_into_i64(&w_folded, r_i, ell_w, &mut w_hat[..ell_w * r_i * R128_D]);
     w_hat
 }
 
-/// Decompose `Z_{i,j} in F_{q^2}[Y]/(Y^128 + 1)` into `m_i * 2 * 8` balanced base-$2^8$ digit polynomials.
-pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
+/// Decompose `Z_{i,j} in F_{q^2}[Y]/(Y^128 + 1)` into `m_i * 2 * 8` balanced base-$2^8$ `i16`
+/// digit polynomials in parallel (`4x` smaller heap than `i64`!).
+pub(crate) fn decompose_zs_i16(zs: &[[Q64Ext; R128_D]]) -> Vec<i16> {
     let m_i = zs.len();
-    let mut z_hat = vec![0i64; m_i * 2 * KR_ELL_G * R128_D];
-    for j in 0..m_i {
-        let base_poly = j * 2 * KR_ELL_G;
+    let col_sc = 2 * KR_ELL_G * R128_D;
+    let mut z_hat = vec![0i16; m_i * col_sc];
+    par_for_chunks_mut(&mut z_hat, col_sc, |j, col_dst| {
         for coeff in 0..R128_D {
             let d0 = gadget_decompose_q64_b8(zs[j][coeff].c0);
             let d1 = gadget_decompose_q64_b8(zs[j][coeff].c1);
             for l in 0..KR_ELL_G {
-                z_hat[(base_poly + l) * R128_D + coeff] = d0[l];
-                z_hat[(base_poly + KR_ELL_G + l) * R128_D + coeff] = d1[l];
+                col_dst[l * R128_D + coeff] = d0[l] as i16;
+                col_dst[(KR_ELL_G + l) * R128_D + coeff] = d1[l] as i16;
             }
         }
-    }
+    });
+    z_hat
+}
+
+/// Decompose `Z_{i,j} in F_{q^2}[Y]/(Y^128 + 1)` into `m_i * 2 * 8` balanced base-$2^8$ `i64`
+/// digit polynomials in parallel.
+pub(crate) fn decompose_zs(zs: &[[Q64Ext; R128_D]]) -> Vec<i64> {
+    let m_i = zs.len();
+    let col_sc = 2 * KR_ELL_G * R128_D;
+    let mut z_hat = vec![0i64; m_i * col_sc];
+    par_for_chunks_mut(&mut z_hat, col_sc, |j, col_dst| {
+        for coeff in 0..R128_D {
+            let d0 = gadget_decompose_q64_b8(zs[j][coeff].c0);
+            let d1 = gadget_decompose_q64_b8(zs[j][coeff].c1);
+            for l in 0..KR_ELL_G {
+                col_dst[l * R128_D + coeff] = d0[l];
+                col_dst[(KR_ELL_G + l) * R128_D + coeff] = d1[l];
+            }
+        }
+    });
     z_hat
 }
 
@@ -1205,18 +1431,19 @@ impl Bin1WState {
     }
 }
 
-/// Prover helper: sample & apply `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
-pub(crate) fn prove_stage_y_w(
+/// Prover helper: sample & apply `y_w = Pi_w * w_folded` directly from folded rows (`ell_w > 1`),
+/// eliminating `reconstruct_w_folded_b8`!
+pub(crate) fn prove_stage_y_w_folded(
     lay: &KestrelStageLayout,
-    w_hat: &[i64],
+    w_folded: &[i64],
     tr: &mut Transcript,
     is_aux: bool,
 ) -> (Option<Bin1WState>, Vec<i64>, u16) {
     if lay.ell_w <= 1 {
         return (None, Vec::new(), 0u16);
     }
-    let w_folded = reconstruct_w_folded_b8(w_hat, lay.r_i, lay.ell_w);
     let len = lay.r_i * R128_D;
+    debug_assert_eq!(w_folded.len(), len);
     let (lbl_y, lbl_eta) = if is_aux {
         (b"aux_bin1_w_y".as_slice(), b"aux_bin1_w_eta".as_slice())
     } else {
@@ -1232,7 +1459,7 @@ pub(crate) fn prove_stage_y_w(
             (b"bin1_w_2l_pi".as_slice(), b"bin1_w_2l_nonce".as_slice())
         };
         let (b2, yw) =
-            Bin1Proj2Level::sample_and_apply_resampled(tr, lbl_pi, &w_folded, len, len, lay.beta_w);
+            Bin1Proj2Level::sample_and_apply_resampled(tr, lbl_pi, w_folded, len, len, lay.beta_w);
         let nonce = b2.nonce;
         tr.absorb_bytes(lbl_nonce, &nonce.to_le_bytes());
         absorb_kn_y(lbl_y, &yw, tr);
@@ -1245,13 +1472,27 @@ pub(crate) fn prove_stage_y_w(
             (b"bin1_w_pi".as_slice(), b"bin1_w_nonce".as_slice())
         };
         let (bw, yw) =
-            Bin1Proj256::sample_and_apply_resampled(tr, lbl_pi, &w_folded, len, lay.beta_w);
+            Bin1Proj256::sample_and_apply_resampled(tr, lbl_pi, w_folded, len, lay.beta_w);
         let nonce = bw.nonce;
         tr.absorb_bytes(lbl_nonce, &nonce.to_le_bytes());
         absorb_kn_y(lbl_y, &yw, tr);
         let eta_w = challenge_q64_ext_vec(tr, lbl_eta, BIN1_OUT);
         (Some(Bin1WState::Single(bw, eta_w)), yw, nonce)
     }
+}
+
+/// Prover helper: sample & apply `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
+pub(crate) fn prove_stage_y_w(
+    lay: &KestrelStageLayout,
+    w_hat: &[i64],
+    tr: &mut Transcript,
+    is_aux: bool,
+) -> (Option<Bin1WState>, Vec<i64>, u16) {
+    if lay.ell_w <= 1 {
+        return (None, Vec::new(), 0u16);
+    }
+    let w_folded = reconstruct_w_folded_b8(w_hat, lay.r_i, lay.ell_w);
+    prove_stage_y_w_folded(lay, &w_folded, tr, is_aux)
 }
 
 /// Verifier helper: validate & reconstruct `Pi_w` for `y_w = Pi_w * G_w(w_hat)` when `lay.ell_w > 1`.
@@ -1328,10 +1569,11 @@ pub(crate) fn verify_stage_y_w(
     }
 }
 
-/// Build the Stage `i` Bridge linear vector (Terms 0–5: `B`, `A`, `Z`, `claim`, `B_z` at `g4`,
-/// and optional direct `Bin1_w * G_w(w_hat)` at `g5`, excluding `W_{i+1}` Term 6 at `g6`)
-/// over `F_{q^2}^{out_polys * 128}`.
-pub(crate) fn build_bridge_linear_vec_core(
+/// Populate the Stage `i` Bridge linear vector Terms 0–5 directly in-place into a zero-initialized
+/// `l_vec` (`l_vec.len() >= lay.active_polys * 128`), eliminating all temporary `A^T`/`B^T`/`B_z^T`
+/// expansion allocations!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_linear_vec_core_into(
     st: &KestrelStageParams,
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
@@ -1342,10 +1584,10 @@ pub(crate) fn build_bridge_linear_vec_core(
     alpha_z: &[Q64Ext],
     bin1_w: Option<Bin1WProj<'_>>,
     gamma: Q64Ext,
-) -> Vec<Q64Ext> {
+    l_vec: &mut [Q64Ext],
+) {
     let lay = &st.layout;
-    let total_scalars = lay.out_polys * R128_D;
-    let mut l_vec = vec![Q64Ext::ZERO; total_scalars];
+    debug_assert!(l_vec.len() >= lay.active_polys * R128_D);
 
     let g1 = gamma;
     let g2 = g1.mul(gamma);
@@ -1362,35 +1604,62 @@ pub(crate) fn build_bridge_linear_vec_core(
     let eq_col = build_eq_table_q64_lsb(r_col);
 
     // ---- 1. `w_block`: Term 1 (`g1 * A_i^T alpha_a`) + Term 2 (`g2 * eq(r_poly) (x) alpha_z`) + Term 5 (`g5 * Pi_w^T eta_w`) ----
-    let a_t_alpha = st.a_tree.expand_transpose_q64(alpha_a);
+    // Write `A_i^T alpha_a` directly into limb 0 of `w_block` (zero temp `a_t_alpha` allocation!).
     let r_scalars = lay.r_i * R128_D;
-    let pi_w_t: Option<Vec<Q64Ext>> = bin1_w.map(|proj| {
-        let mut buf = vec![Q64Ext::ZERO; r_scalars];
-        match proj {
-            Bin1WProj::Single(bw, eta_w) => bw.add_scaled_transpose_into_q64(&mut buf, eta_w, g5),
-            Bin1WProj::TwoLevel(b2, eta_w) => {
-                b2.add_scaled_transpose_into_q64(&mut buf, eta_w, g5);
-            }
-        }
-        buf
-    });
     let w_off = lay.w_block.offset * R128_D;
-    for l in 0..lay.ell_w {
-        let pow_l = B8_POWS_U64[l];
-        let g1_pow = g1.scale_base(pow_l);
-        let g2_pow = g2.scale_base(pow_l);
-        let dst = &mut l_vec[w_off + l * r_scalars..w_off + (l + 1) * r_scalars];
+    let w_slice = &mut l_vec[w_off..w_off + lay.ell_w * r_scalars];
+    if lay.ell_w == 1 {
+        let alpha_a_g1: Vec<Q64Ext> = alpha_a.iter().map(|&x| g1.mul(x)).collect();
+        st.a_tree.expand_transpose_into_q64(&alpha_a_g1, w_slice);
+        par_for_chunks_mut(w_slice, R128_D, |rho, row| {
+            let e_rho = eq_poly[rho].mul(g2);
+            for coeff in 0..R128_D {
+                row[coeff] = row[coeff].add(e_rho.mul(alpha_z[coeff]));
+            }
+        });
+    } else {
+        let (limb0, rest_limbs) = w_slice.split_at_mut(r_scalars);
+        st.a_tree.expand_transpose_into_q64(alpha_a, limb0);
+        let pi_w_t: Option<Vec<Q64Ext>> = bin1_w.map(|proj| {
+            let mut buf = vec![Q64Ext::ZERO; r_scalars];
+            match proj {
+                Bin1WProj::Single(bw, eta_w) => {
+                    bw.add_scaled_transpose_into_q64(&mut buf, eta_w, g5)
+                }
+                Bin1WProj::TwoLevel(b2, eta_w) => {
+                    b2.add_scaled_transpose_into_q64(&mut buf, eta_w, g5);
+                }
+            }
+            buf
+        });
         let pi_ref = pi_w_t.as_deref();
-        par_for_chunks_mut(dst, R128_D, |rho, row| {
-            let e_rho = eq_poly[rho].mul(g2_pow);
-            let a_row = &a_t_alpha[rho * R128_D..(rho + 1) * R128_D];
+        let a_ref: &[Q64Ext] = limb0;
+        for (l_off, dst) in rest_limbs.chunks_mut(r_scalars).enumerate() {
+            let l = l_off + 1;
+            let pow_l = B8_POWS_U64[l];
+            let g1_pow = g1.scale_base(pow_l);
+            let g2_pow = g2.scale_base(pow_l);
+            par_for_chunks_mut(dst, R128_D, |rho, row| {
+                let e_rho = eq_poly[rho].mul(g2_pow);
+                let a_row = &a_ref[rho * R128_D..(rho + 1) * R128_D];
+                let pw_row = pi_ref.map(|v| &v[rho * R128_D..(rho + 1) * R128_D]);
+                for coeff in 0..R128_D {
+                    let mut acc = a_row[coeff].mul(g1_pow).add(e_rho.mul(alpha_z[coeff]));
+                    if let Some(pr) = pw_row {
+                        acc = acc.add(pr[coeff].scale_base(pow_l));
+                    }
+                    row[coeff] = acc;
+                }
+            });
+        }
+        // Finally scale & finalize limb 0 in-place (`pow_0 = 1`).
+        par_for_chunks_mut(limb0, R128_D, |rho, row| {
+            let e_rho = eq_poly[rho].mul(g2);
             let pw_row = pi_ref.map(|v| &v[rho * R128_D..(rho + 1) * R128_D]);
             for coeff in 0..R128_D {
-                let mut acc = row[coeff]
-                    .add(a_row[coeff].mul(g1_pow))
-                    .add(e_rho.mul(alpha_z[coeff]));
+                let mut acc = row[coeff].mul(g1).add(e_rho.mul(alpha_z[coeff]));
                 if let Some(pr) = pw_row {
-                    acc = acc.add(pr[coeff].scale_base(pow_l));
+                    acc = acc.add(pr[coeff]);
                 }
                 row[coeff] = acc;
             }
@@ -1398,125 +1667,184 @@ pub(crate) fn build_bridge_linear_vec_core(
     }
 
     // ---- 2a. `t_block` (`k = 0..kappa_a`): Term 0 (`B_a^T alpha_b`) + Term 1 (`-g1 * G * c_i^adj alpha_a`) ----
-    let b_t_alpha = match alpha_b_right {
+    let t_off = lay.t_block.offset * R128_D;
+    let t_scalars = lay.t_block.size * R128_D;
+    let t_dst = &mut l_vec[t_off..t_off + t_scalars];
+    match alpha_b_right {
         Some(abr) if lay.active_m < lay.m_i => {
             let unit_a = lay.kappa_a * KR_ELL_G;
             let left_polys = (lay.m_i / 2) * unit_a;
             let right_polys = (lay.active_m - lay.m_i / 2) * unit_a;
-            st.b_tree
-                .expand_transpose_split_prefix_q64(alpha_b, abr, left_polys, right_polys)
+            st.b_tree.expand_transpose_split_prefix_into_q64(
+                alpha_b,
+                abr,
+                left_polys,
+                right_polys,
+                t_dst,
+            );
         }
-        Some(abr) => st.b_tree.expand_transpose_split_q64(alpha_b, abr),
-        None => st.b_tree.expand_transpose_q64(alpha_b),
-    };
-    let t_off = lay.t_block.offset * R128_D;
-    let t_scalars = lay.t_block.size * R128_D;
-    l_vec[t_off..t_off + t_scalars].copy_from_slice(&b_t_alpha);
+        Some(abr) => st
+            .b_tree
+            .expand_transpose_split_into_q64(alpha_b, abr, t_dst),
+        None => st.b_tree.expand_transpose_into_q64(alpha_b, t_dst),
+    }
 
     let col_ta_scalars = lay.kappa_a * KR_ELL_G * R128_D;
     let neg_g1 = g1.neg();
-    par_for_chunks_mut(
-        &mut l_vec[t_off..t_off + t_scalars],
-        col_ta_scalars,
-        |j, col_dst| {
-            let cj = &cs[j];
-            for k in 0..lay.kappa_a {
-                let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
-                for l in 0..KR_ELL_G {
-                    let sc = neg_g1.scale_base(B8_POWS_U64[l]);
-                    let p_off = (k * KR_ELL_G + l) * R128_D;
-                    for coeff in 0..R128_D {
-                        col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
-                    }
+    par_for_chunks_mut(t_dst, col_ta_scalars, |j, col_dst| {
+        let cj = &cs[j];
+        for k in 0..lay.kappa_a {
+            let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
+            for l in 0..KR_ELL_G {
+                let sc = neg_g1.scale_base(B8_POWS_U64[l]);
+                let p_off = (k * KR_ELL_G + l) * R128_D;
+                for coeff in 0..R128_D {
+                    col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
                 }
             }
-        },
-    );
+        }
+    });
 
     // ---- 2b. Optional `tb_block` (`k = kappa_a..kappa`, skipping zero-padded `kb >= kappa_b` rows!) ----
     if let (Some(tb), Some(bb)) = (lay.tb_block, &st.b_tree_b) {
         let act_b = lay.kappa_b * KR_ELL_G;
         let stride_b = lay.kappa_b_pad * KR_ELL_G;
-        let bb_t_alpha = match alpha_b_right {
+        let tb_off = tb.offset * R128_D;
+        let tb_scalars = tb.size * R128_D;
+        let tb_dst = &mut l_vec[tb_off..tb_off + tb_scalars];
+        match alpha_b_right {
             Some(abr) if lay.active_m < lay.m_i => {
                 let left_polys = (lay.m_i / 2) * stride_b;
                 let right_polys = (lay.active_m - lay.m_i / 2) * stride_b;
-                bb.expand_transpose_split_prefix_masked_q64(
+                bb.expand_transpose_split_prefix_masked_into_q64(
                     alpha_b,
                     abr,
                     left_polys,
                     right_polys,
                     act_b,
                     stride_b,
-                )
+                    tb_dst,
+                );
             }
-            Some(abr) => bb.expand_transpose_split_masked_q64(alpha_b, abr, act_b, stride_b),
-            None => bb.expand_transpose_masked_q64(alpha_b, act_b, stride_b),
-        };
-        let tb_off = tb.offset * R128_D;
-        let tb_scalars = tb.size * R128_D;
-        l_vec[tb_off..tb_off + tb_scalars].copy_from_slice(&bb_t_alpha);
+            Some(abr) => {
+                bb.expand_transpose_split_masked_into_q64(alpha_b, abr, act_b, stride_b, tb_dst);
+            }
+            None => bb.expand_transpose_masked_into_q64(alpha_b, act_b, stride_b, tb_dst),
+        }
 
         let col_tb_scalars = lay.kappa_b_pad * KR_ELL_G * R128_D;
-        par_for_chunks_mut(
-            &mut l_vec[tb_off..tb_off + tb_scalars],
-            col_tb_scalars,
-            |j, col_dst| {
-                let cj = &cs[j];
-                for kb in 0..lay.kappa_b {
-                    let k = lay.kappa_a + kb;
-                    let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
-                    for l in 0..KR_ELL_G {
-                        let sc = neg_g1.scale_base(B8_POWS_U64[l]);
-                        let p_off = (kb * KR_ELL_G + l) * R128_D;
-                        for coeff in 0..R128_D {
-                            col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
-                        }
+        par_for_chunks_mut(tb_dst, col_tb_scalars, |j, col_dst| {
+            let cj = &cs[j];
+            for kb in 0..lay.kappa_b {
+                let k = lay.kappa_a + kb;
+                let adj = cj.mul_adjoint_q64_ext(&alpha_a[k * R128_D..(k + 1) * R128_D]);
+                for l in 0..KR_ELL_G {
+                    let sc = neg_g1.scale_base(B8_POWS_U64[l]);
+                    let p_off = (kb * KR_ELL_G + l) * R128_D;
+                    for coeff in 0..R128_D {
+                        col_dst[p_off + coeff] = col_dst[p_off + coeff].add(adj[coeff].mul(sc));
                     }
                 }
-            },
-        );
+            }
+        });
     }
 
-    // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + optional Term 4 (`g4 * B_z^T alpha_bz`) ----
+    // ---- 3. `z_block`: Term 2 (`-g2 * c_i^adj alpha_z`) + Term 3 (`g3 * eq(r_col) (x) eq(r_coeff)`) + optional Term 4 (`B_z^T (g4 * alpha_bz)`) ----
     let z_off = lay.z_block.offset * R128_D;
     let z_scalars = lay.z_block.size * R128_D;
+    let z_dst = &mut l_vec[z_off..z_off + z_scalars];
     if !alpha_bz.is_empty() {
-        let bz_t_alpha = st.b_z_tree.expand_transpose_q64(alpha_bz);
-        for i in 0..z_scalars {
-            l_vec[z_off + i] = l_vec[z_off + i].add(g4.mul(bz_t_alpha[i]));
-        }
+        let alpha_bz_g4: Vec<Q64Ext> = alpha_bz.iter().map(|&x| g4.mul(x)).collect();
+        st.b_z_tree.expand_transpose_into_q64(&alpha_bz_g4, z_dst);
     }
     let col_z_scalars = 2 * KR_ELL_G * R128_D;
     let neg_g2 = g2.neg();
     let u_ext = Q64Ext { c0: 0, c1: 1 };
-    par_for_chunks_mut(
-        &mut l_vec[z_off..z_off + z_scalars],
-        col_z_scalars,
-        |j, col_dst| {
-            let adj_z = cs[j].mul_adjoint_q64_ext(alpha_z);
-            let e_col = eq_col[j].mul(g3);
-            for s in 0..2 {
-                let basis = if s == 0 { Q64Ext::ONE } else { u_ext };
-                for l in 0..KR_ELL_G {
-                    let w_s_l = basis.scale_base(B8_POWS_U64[l]);
-                    let sc3 = neg_g2.mul(w_s_l);
-                    let sc4 = e_col.mul(w_s_l);
-                    let p_off = (s * KR_ELL_G + l) * R128_D;
-                    for coeff in 0..R128_D {
-                        col_dst[p_off + coeff] = col_dst[p_off + coeff]
-                            .add(adj_z[coeff].mul(sc3))
-                            .add(eq_coeff[coeff].mul(sc4));
-                    }
+    par_for_chunks_mut(z_dst, col_z_scalars, |j, col_dst| {
+        let adj_z = cs[j].mul_adjoint_q64_ext(alpha_z);
+        let e_col = eq_col[j].mul(g3);
+        for s in 0..2 {
+            let basis = if s == 0 { Q64Ext::ONE } else { u_ext };
+            for l in 0..KR_ELL_G {
+                let w_s_l = basis.scale_base(B8_POWS_U64[l]);
+                let sc3 = neg_g2.mul(w_s_l);
+                let sc4 = e_col.mul(w_s_l);
+                let p_off = (s * KR_ELL_G + l) * R128_D;
+                for coeff in 0..R128_D {
+                    col_dst[p_off + coeff] = col_dst[p_off + coeff]
+                        .add(adj_z[coeff].mul(sc3))
+                        .add(eq_coeff[coeff].mul(sc4));
                 }
             }
-        },
-    );
+        }
+    });
+}
 
+/// Build the Stage `i` Bridge linear vector (Terms 0–5) over full `out_polys * 128` elements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_linear_vec_core(
+    st: &KestrelStageParams,
+    cs: &[Challenge128],
+    r_cur: &[Q64Ext],
+    alpha_b: &[Q64Ext],
+    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
+    alpha_a: &[Q64Ext],
+    alpha_z: &[Q64Ext],
+    bin1_w: Option<Bin1WProj<'_>>,
+    gamma: Q64Ext,
+) -> Vec<Q64Ext> {
+    let mut l_vec = vec![Q64Ext::ZERO; st.layout.out_polys * R128_D];
+    build_bridge_linear_vec_core_into(
+        st,
+        cs,
+        r_cur,
+        alpha_b,
+        alpha_b_right,
+        alpha_bz,
+        alpha_a,
+        alpha_z,
+        bin1_w,
+        gamma,
+        &mut l_vec,
+    );
+    l_vec
+}
+
+/// Build an active-prefix Stage `i` Bridge linear vector (Terms 0–5, `active_polys * 128` elements).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_linear_vec_active_core(
+    st: &KestrelStageParams,
+    cs: &[Challenge128],
+    r_cur: &[Q64Ext],
+    alpha_b: &[Q64Ext],
+    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
+    alpha_a: &[Q64Ext],
+    alpha_z: &[Q64Ext],
+    bin1_w: Option<Bin1WProj<'_>>,
+    gamma: Q64Ext,
+) -> Vec<Q64Ext> {
+    let mut l_vec = vec![Q64Ext::ZERO; st.layout.active_polys * R128_D];
+    build_bridge_linear_vec_core_into(
+        st,
+        cs,
+        r_cur,
+        alpha_b,
+        alpha_b_right,
+        alpha_bz,
+        alpha_a,
+        alpha_z,
+        bin1_w,
+        gamma,
+        &mut l_vec,
+    );
     l_vec
 }
 
 /// Build the full Bridge `i` linear vector `L_i in F_{q^2}^{out_polys * 128}` on the prover side!
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn build_bridge_linear_vec(
     st: &KestrelStageParams,
     cs: &[Challenge128],
@@ -1546,12 +1874,51 @@ pub(crate) fn build_bridge_linear_vec(
     let g2 = gamma.mul(gamma);
     let g3 = g2.mul(gamma);
     let g6 = g3.mul(g3);
-    // ---- 4. Term 6: `g6 * Pi_{i+1}^T eta_{i+1}` across active prefix ----
     kn.add_scaled_transpose_into(&mut l_vec, eta_next, g6);
     l_vec
 }
 
-pub(crate) fn build_bridge_linear_vec_bin1_2l(
+/// Build an active-prefix Bridge `i` linear vector with Term 6 `KnProjection`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_linear_vec_active_kn(
+    st: &KestrelStageParams,
+    cs: &[Challenge128],
+    r_cur: &[Q64Ext],
+    alpha_b: &[Q64Ext],
+    alpha_b_right: Option<&[Q64Ext]>,
+    alpha_bz: &[Q64Ext],
+    alpha_a: &[Q64Ext],
+    alpha_z: &[Q64Ext],
+    bin1_w: Option<Bin1WProj<'_>>,
+    kn: &KnProjection,
+    eta_next: &[Q64Ext],
+    gamma: Q64Ext,
+) -> Vec<Q64Ext> {
+    let len = (st.layout.active_polys * R128_D).max(kn.domain_len());
+    let mut l_vec = vec![Q64Ext::ZERO; len];
+    build_bridge_linear_vec_core_into(
+        st,
+        cs,
+        r_cur,
+        alpha_b,
+        alpha_b_right,
+        alpha_bz,
+        alpha_a,
+        alpha_z,
+        bin1_w,
+        gamma,
+        &mut l_vec,
+    );
+    let g2 = gamma.mul(gamma);
+    let g3 = g2.mul(gamma);
+    let g6 = g3.mul(g3);
+    kn.add_scaled_transpose_into(&mut l_vec, eta_next, g6);
+    l_vec
+}
+
+/// Build an active-prefix Bridge `i` linear vector with Term 6 `Bin1Proj2Level`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_linear_vec_active_bin1_2l(
     st: &KestrelStageParams,
     cs: &[Challenge128],
     r_cur: &[Q64Ext],
@@ -1565,7 +1932,9 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
     eta_next: &[Q64Ext],
     gamma: Q64Ext,
 ) -> Vec<Q64Ext> {
-    let mut l_vec = build_bridge_linear_vec_core(
+    let len = (st.layout.active_polys * R128_D).max(bin1.m_blks * bin1.n_in);
+    let mut l_vec = vec![Q64Ext::ZERO; len];
+    build_bridge_linear_vec_core_into(
         st,
         cs,
         r_cur,
@@ -1576,6 +1945,7 @@ pub(crate) fn build_bridge_linear_vec_bin1_2l(
         alpha_z,
         bin1_w,
         gamma,
+        &mut l_vec,
     );
     let g2 = gamma.mul(gamma);
     let g3 = g2.mul(gamma);

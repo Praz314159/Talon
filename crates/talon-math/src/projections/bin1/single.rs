@@ -612,6 +612,47 @@ impl Bin1Proj256 {
         }
     }
 
+    /// Serial helper: compute `y = J * w in Z^{256}` on a compact `i16` slice.
+    pub fn apply_i16_serial(&self, w: &[i16]) -> [i64; BIN1_OUT] {
+        let n = self.active_len.min(w.len());
+        let (k0, k1) = self.keys();
+        let mut loc = [0i64; BIN1_OUT];
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            let mut out_arr = [loc];
+            unsafe {
+                crate::arch::avx512::x86::avx512_bin1_apply_blocks_i16(
+                    k0,
+                    k1,
+                    0,
+                    &[&w[..n]],
+                    &mut out_arr,
+                );
+            }
+            return out_arr[0];
+        }
+        let step = k1 | 1;
+        for x in 0..n {
+            let v = w[x] as i64;
+            if v == 0 {
+                continue;
+            }
+            let lut4 = [0i64, v, -v, 0i64];
+            let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
+            for wi in 0..8 {
+                let mut wd = Self::mix64(cur);
+                cur = cur.wrapping_add(step);
+                let base = wi * 32;
+                let dst = &mut loc[base..base + 32];
+                for slot in dst.iter_mut() {
+                    *slot += lut4[(wd & 3) as usize];
+                    wd >>= 2;
+                }
+            }
+        }
+        loc
+    }
+
     /// Serial helper: compute `y = J * w in Z^{256}` on a single thread (used inside `Bin1Proj2Level`).
     pub fn apply_i64_serial(&self, w: &[i64]) -> [i64; BIN1_OUT] {
         let n = self.active_len.min(w.len());

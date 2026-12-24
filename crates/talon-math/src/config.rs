@@ -173,3 +173,32 @@ pub fn par_for_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
         .enumerate()
         .for_each(|(idx, chunk)| f_ref(idx, chunk));
 }
+
+/// Execute `f(chunk_idx, chunk_a, chunk_b)` in parallel across paired fixed-size chunks of
+/// `a` and `b` using the persistent rayon thread pool, respecting [`with_threads`].
+pub fn par_for_2chunks_mut<T: Send, F: Fn(usize, &mut [T], &mut [T]) + Sync>(
+    a: &mut [T],
+    b: &mut [T],
+    chunk_size: usize,
+    f: F,
+) {
+    assert!(chunk_size > 0);
+    assert_eq!(a.len(), b.len());
+    let n_chunks = a.len().div_ceil(chunk_size);
+    let nt = num_threads().min(n_chunks);
+    if nt <= 1 || n_chunks <= 1 {
+        for (idx, (ca, cb)) in a
+            .chunks_mut(chunk_size)
+            .zip(b.chunks_mut(chunk_size))
+            .enumerate()
+        {
+            f(idx, ca, cb);
+        }
+        return;
+    }
+    let f_ref = &f;
+    a.par_chunks_mut(chunk_size)
+        .zip(b.par_chunks_mut(chunk_size))
+        .enumerate()
+        .for_each(|(idx, (ca, cb))| f_ref(idx, ca, cb));
+}

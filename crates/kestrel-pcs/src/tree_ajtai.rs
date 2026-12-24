@@ -3,15 +3,15 @@
 
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-use crate::flat_ajtai::flat_eval_transpose_masked_parts;
 use crate::flat_ajtai::{
     FlatStreamKey, FlatWitness, flat_commit_many_cols_i64, flat_commit_many_cols_view,
-    flat_commit_single_i64, flat_contract_rows_masked_q64, flat_contract_rows_q64,
-    flat_eval_transpose_parts, flat_eval_transpose_split_parts, flat_expand_transpose_masked_q64,
-    flat_expand_transpose_q64, flat_expand_transpose_split_masked_q64,
-    flat_expand_transpose_split_prefix_masked_q64, flat_expand_transpose_split_q64,
+    flat_commit_single_i16, flat_commit_single_i64, flat_contract_rows_masked_q64,
+    flat_contract_rows_q64, flat_eval_transpose_parts, flat_eval_transpose_split_parts,
+    flat_expand_transpose_masked_into_q64, flat_expand_transpose_q64,
+    flat_expand_transpose_split_prefix_masked_into_q64, flat_expand_transpose_split_q64,
 };
+#[cfg(test)]
+use crate::flat_ajtai::{flat_eval_transpose_masked_parts, flat_expand_transpose_masked_q64};
 #[cfg(target_arch = "x86_64")]
 use talon_math::arch::avx512::Avx512IfmaToken;
 use talon_math::field::goldilocks::{gl_add_nc, gl_mul_nc};
@@ -44,6 +44,12 @@ impl Q64SisNode {
 
     pub fn kappa(&self) -> usize {
         self.polys.len()
+    }
+
+    /// Return `true` iff every coefficient of every polynomial is zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.polys.iter().all(|p| p.iter().all(|&c| c == 0))
     }
 
     /// Return `true` iff every coefficient is strictly canonical (`< Q64_P`).
@@ -220,6 +226,34 @@ impl Q64TreeAjtai {
         )
     }
 
+    /// Commit a full vector of `n_polys * 128` compact `i16` scalars (parallelized across tiles).
+    pub(crate) fn commit_i16(&self, w: &[i16]) -> Q64SisNode {
+        debug_assert_eq!(w.len(), self.n_polys * R128_D);
+        flat_commit_single_i16(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys,
+            w,
+            true,
+        )
+    }
+
+    /// Commit a prefix of `prefix_polys` compact `i16` polynomials under columns `0 .. prefix_polys`.
+    pub(crate) fn commit_prefix_i16(&self, w_prefix: &[i16], prefix_polys: usize) -> Q64SisNode {
+        debug_assert_eq!(w_prefix.len(), prefix_polys * R128_D);
+        flat_commit_single_i16(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            prefix_polys,
+            w_prefix,
+            true,
+        )
+    }
+
     /// Pre-NTT a `[Q64Ext; 128]` polynomial into its 8 dual-prime 32-bit limb NTT arrays.
     #[inline]
     fn ntt_ext_poly(&self, x: &[Q64Ext; R128_D]) -> [[u64; R128_D]; 8] {
@@ -283,6 +317,7 @@ impl Q64TreeAjtai {
     }
 
     /// Masked transpose expansion skipping periodic zero-padding columns `j % stride >= active`.
+    #[cfg(test)]
     pub(crate) fn expand_transpose_masked_q64(
         &self,
         alpha_flat: &[Q64Ext],
@@ -300,36 +335,98 @@ impl Q64TreeAjtai {
         )
     }
 
-    /// Masked split-root transpose expansion skipping periodic zero-padding columns `j % stride >= active`.
-    pub(crate) fn expand_transpose_split_masked_q64(
+    /// Direct in-place `A^T alpha` expansion into `dst` (`n_polys * 128` elements, zero temp Vec).
+    pub(crate) fn expand_transpose_into_q64(&self, alpha_flat: &[Q64Ext], dst: &mut [Q64Ext]) {
+        flat_expand_transpose_masked_into_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys,
+            alpha_flat,
+            None,
+            dst,
+        );
+    }
+
+    /// Direct in-place masked `A^T alpha` expansion into `dst` (`n_polys * 128` elements).
+    pub(crate) fn expand_transpose_masked_into_q64(
+        &self,
+        alpha_flat: &[Q64Ext],
+        active_in_stride: usize,
+        stride: usize,
+        dst: &mut [Q64Ext],
+    ) {
+        flat_expand_transpose_masked_into_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            self.n_polys,
+            alpha_flat,
+            Some((active_in_stride, stride)),
+            dst,
+        );
+    }
+
+    /// Direct in-place split-root transpose expansion into `dst` (`n_polys * 128` elements).
+    pub(crate) fn expand_transpose_split_into_q64(
+        &self,
+        alpha_left: &[Q64Ext],
+        alpha_right: &[Q64Ext],
+        dst: &mut [Q64Ext],
+    ) {
+        assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
+        let half = self.n_polys / 2;
+        flat_expand_transpose_split_prefix_masked_into_q64(
+            self.flat_stream,
+            &self.ntt,
+            &self.ifma_ntt,
+            self.kappa,
+            half,
+            half,
+            alpha_left,
+            alpha_right,
+            None,
+            dst,
+        );
+    }
+
+    /// Direct in-place masked split-root transpose expansion into `dst`.
+    pub(crate) fn expand_transpose_split_masked_into_q64(
         &self,
         alpha_left: &[Q64Ext],
         alpha_right: &[Q64Ext],
         active_in_stride: usize,
         stride: usize,
-    ) -> Vec<Q64Ext> {
+        dst: &mut [Q64Ext],
+    ) {
         assert!(self.n_polys >= 2, "split-root requires n_polys >= 2");
-        flat_expand_transpose_split_masked_q64(
+        let half = self.n_polys / 2;
+        flat_expand_transpose_split_prefix_masked_into_q64(
             self.flat_stream,
             &self.ntt,
             &self.ifma_ntt,
             self.kappa,
-            self.n_polys / 2,
+            half,
+            half,
             alpha_left,
             alpha_right,
             Some((active_in_stride, stride)),
-        )
+            dst,
+        );
     }
 
-    /// Split-root transpose expansion with arbitrary active right prefix `right_polys <= left_polys`.
-    pub(crate) fn expand_transpose_split_prefix_q64(
+    /// Direct in-place split-root prefix transpose expansion into `dst` (`(left+right) * 128`).
+    pub(crate) fn expand_transpose_split_prefix_into_q64(
         &self,
         alpha_left: &[Q64Ext],
         alpha_right: &[Q64Ext],
         left_polys: usize,
         right_polys: usize,
-    ) -> Vec<Q64Ext> {
-        flat_expand_transpose_split_prefix_masked_q64(
+        dst: &mut [Q64Ext],
+    ) {
+        flat_expand_transpose_split_prefix_masked_into_q64(
             self.flat_stream,
             &self.ntt,
             &self.ifma_ntt,
@@ -339,12 +436,13 @@ impl Q64TreeAjtai {
             alpha_left,
             alpha_right,
             None,
-        )
+            dst,
+        );
     }
 
-    /// Masked split-root transpose expansion with arbitrary active right prefix `right_polys <= left_polys`.
+    /// Direct in-place masked split-root prefix transpose expansion into `dst`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn expand_transpose_split_prefix_masked_q64(
+    pub(crate) fn expand_transpose_split_prefix_masked_into_q64(
         &self,
         alpha_left: &[Q64Ext],
         alpha_right: &[Q64Ext],
@@ -352,8 +450,9 @@ impl Q64TreeAjtai {
         right_polys: usize,
         active_in_stride: usize,
         stride: usize,
-    ) -> Vec<Q64Ext> {
-        flat_expand_transpose_split_prefix_masked_q64(
+        dst: &mut [Q64Ext],
+    ) {
+        flat_expand_transpose_split_prefix_masked_into_q64(
             self.flat_stream,
             &self.ntt,
             &self.ifma_ntt,
@@ -363,7 +462,8 @@ impl Q64TreeAjtai {
             alpha_left,
             alpha_right,
             Some((active_in_stride, stride)),
-        )
+            dst,
+        );
     }
 
     /// Fused Dual-NTT leaf contraction across all `kappa` rows:

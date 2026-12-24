@@ -19,7 +19,7 @@ pub use fused::{
     plan_fused_aux_slots, plan_fused_stage0, verify_fused_with_seed_ext_inner,
     verify_fused_with_seed_inner,
 };
-pub(crate) use open::open_remaining_stages_and_tail;
+pub(crate) use open::{CompactWitness, open_remaining_stages_and_tail};
 pub use open::{
     open_i8_inner, open_i8_with_seed_inner, open_i32_b16_inner, open_i32_b16_with_seed_inner,
     open_inner, open_one_hot_with_seed_inner, open_split_inner, open_split_with_seed_inner,
@@ -480,8 +480,7 @@ mod tests {
             st_oh.commitment, st_dn.commitment,
             "one-hot root must match dense bit-exactly"
         );
-        assert_eq!(st_oh.stage0_t_hat_a, st_dn.stage0_t_hat_a);
-        assert_eq!(st_oh.stage0_t_hat_b, st_dn.stage0_t_hat_b);
+        assert_eq!(st_oh.stage0_col_nodes, st_dn.stage0_col_nodes);
 
         let mut tr = Transcript::new(b"test_oh_q");
         let r_q = challenge_q64_ext_vec(&mut tr, b"rq", params.mu);
@@ -974,8 +973,7 @@ mod tests {
             let forged_proof = open_remaining_stages_and_tail(
                 &params,
                 1,
-                w_next,
-                Vec::new(),
+                CompactWitness::I64(w_next),
                 Vec::new(),
                 r_next,
                 cur_claim,
@@ -1380,8 +1378,7 @@ mod tests {
                 let st_stream = commit_i32_b16_inner(&params, &w_i32);
                 let st_dense = commit_inner(&params, &w_dense);
                 assert_eq!(st_stream.commitment, st_dense.commitment);
-                assert_eq!(st_stream.stage0_t_hat_a, st_dense.stage0_t_hat_a);
-                assert_eq!(st_stream.stage0_t_hat_b, st_dense.stage0_t_hat_b);
+                assert_eq!(st_stream.stage0_col_nodes, st_dense.stage0_col_nodes);
 
                 let pf_stream =
                     open_i32_b16_inner(&params, &st_stream, &w_i32, &r_full, claim_scaled);
@@ -1428,8 +1425,7 @@ mod tests {
                 let st_stream = commit_i8_inner(&params, &w_i8);
                 let st_dense = commit_inner(&params, &w_dense);
                 assert_eq!(st_stream.commitment, st_dense.commitment);
-                assert_eq!(st_stream.stage0_t_hat_a, st_dense.stage0_t_hat_a);
-                assert_eq!(st_stream.stage0_t_hat_b, st_dense.stage0_t_hat_b);
+                assert_eq!(st_stream.stage0_col_nodes, st_dense.stage0_col_nodes);
 
                 let pf_stream = open_i8_inner(&params, &st_stream, &w_i8, &r, claim_fast);
                 let pf_dense = open_inner(&params, &st_dense, &w_dense, &r, claim_fast);

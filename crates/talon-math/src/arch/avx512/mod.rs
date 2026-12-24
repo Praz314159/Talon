@@ -344,6 +344,42 @@ mod tests {
             assert_eq!(vkg0, skg0, "roundk g0 mismatch");
             assert_eq!(vkg2, skg2, "roundk g2 mismatch");
 
+            // 3b. Compact i16 IFMA Round-0 eval + fold + single-slice wavefront fold bit-exactness!
+            let a16: Vec<i16> = (0..n)
+                .map(|i| match i {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => -128,
+                    3 => 128,
+                    4 => 0,
+                    _ => ((prng.next_u64() % 65536) as u16) as i16,
+                })
+                .collect();
+            if super::has_avx512_ifma() {
+                let (ig0, ig2) = sumcheck_round0_eval_i16_ifma_avx512(&a16, &b_e, 0, n / 2);
+                let (mut eg0, mut eg2) = (Q64Ext::ZERO, Q64Ext::ZERO);
+                for i in 0..(n / 2) {
+                    let x0 = a16[2 * i] as i64;
+                    let x1 = a16[2 * i + 1] as i64;
+                    eg0 = eg0.add(b_e[2 * i].scale_i64(x0));
+                    let x2 = 2 * x1 - x0;
+                    let b2 = b_e[2 * i + 1].add(b_e[2 * i + 1]).sub(b_e[2 * i]);
+                    eg2 = eg2.add(b2.scale_i64(x2));
+                }
+                assert_eq!((ig0, ig2), (eg0, eg2), "round0 i16 IFMA eval mismatch");
+            }
+            let mut a16_folded = vec![Q64Ext::ZERO; n / 2];
+            sumcheck_round0_fold_a_i16_avx512(&a16, &mut a16_folded, 0, r0);
+            for i in 0..(n / 2) {
+                let x0 = a16[2 * i] as i64;
+                let x1 = a16[2 * i + 1] as i64;
+                let exp = Q64Ext::from_i64(x0).add(r0.scale_i64(x1 - x0));
+                assert_eq!(a16_folded[i], exp, "round0_fold_a_i16 mismatch at {i}");
+            }
+            let mut b_folded_s = vec![Q64Ext::ZERO; n / 2];
+            sumcheck_fold_q64_slice_avx512(&b_e, &mut b_folded_s, r0);
+            assert_eq!(b_folded_s, vb_next, "sumcheck_fold_q64_slice mismatch");
+
             // 4. Zero-NTT sparse one-hot leaf accumulator bit-exactness vs scalar u128!
             let lp = 32usize;
             let mut table = vec![[0u64; 2 * R128_D]; lp];

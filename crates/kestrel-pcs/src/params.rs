@@ -1275,14 +1275,13 @@ pub struct KestrelCommitment {
     pub root: Q64SisNode,
 }
 
-/// Prover commitment state (caches Stage-1 `T_hat_1` so `open` never re-commits `W_1`!).
+/// Prover commitment state (caches compact Stage-0 column nodes `T_0 = A_0 * W_0`, `~5 MiB` at
+/// $M = 2^{28}$ instead of `48 MiB` expanded `Vec<i64>` digits, so `open` never re-commits `W_0`!).
 #[derive(Clone)]
 pub struct KestrelCommitState {
     pub commitment: KestrelCommitment,
-    /// Stage-1 decomposed column commitments `T_hat_1a` (`k = 0..4`).
-    pub stage0_t_hat_a: Vec<i64>,
-    /// Stage-1 decomposed column commitments `T_hat_1b` (`k = 4..kappa`, empty if `kappa <= 4`).
-    pub stage0_t_hat_b: Vec<i64>,
+    /// Stage-0 column commitments `col_nodes[j] = A_0 * W_{0,:,j}` (`active_m` nodes of rank `kappa_a_mat`).
+    pub stage0_col_nodes: Vec<Q64SisNode>,
 }
 
 /// Proof data for one 2-tier Kestrel folding + projection-reset stage.

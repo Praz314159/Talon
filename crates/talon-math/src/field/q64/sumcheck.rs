@@ -168,40 +168,180 @@ fn q64_num_threads() -> usize {
     crate::config::num_threads()
 }
 
-/// Prove `sum_{x in {0,1}^mu} a(x) * b(x) = claim` in LSB-first order over `F_{q^2}`,
-/// where `a` starts as small `i64` values (round 0 uses pure integer-scaled additions;
-/// rounds with `half >= 16384` run in parallel across threads!).
-pub fn prove_deg2_q64_small(
-    a_small: &[i64],
+/// Borrowed small-integer witness slice for degree-2 sumcheck Round 0 (supports compact `i16`
+/// base-256 witnesses alongside general `i64` witnesses without widening!).
+#[derive(Clone, Copy)]
+pub enum SmallSumcheckSlice<'a> {
+    I16(&'a [i16]),
+    I64(&'a [i64]),
+}
+
+impl<'a> SmallSumcheckSlice<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::I16(s) => s.len(),
+            Self::I64(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    fn get_i64(&self, idx: usize) -> i64 {
+        match *self {
+            Self::I16(s) => s.get(idx).copied().unwrap_or(0) as i64,
+            Self::I64(s) => s.get(idx).copied().unwrap_or(0),
+        }
+    }
+}
+
+/// Zero-extra-RAM parallel in-place fold of `v[0..len]` (`half = len.div_ceil(2)`):
+/// `v[i] = v[2*i] + r * (v[2*i+1] - v[2*i])` (with implicit trailing zero when `len` is odd),
+/// using a safe reverse-doubling wavefront via `split_at_mut` (zero heap allocation, >99.9% parallel!).
+fn fold_q64_vec_in_place(v: &mut Vec<Q64Ext>, r: Q64Ext, nt: usize, use_avx: bool) {
+    let len = v.len();
+    if len == 0 {
+        return;
+    }
+    let half = len.div_ceil(2);
+    let fold_chunk = |src: &[Q64Ext], dst: &mut [Q64Ext]| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx && dst.len() >= 8 {
+            unsafe {
+                crate::arch::avx512::x86::sumcheck_fold_q64_slice_avx512(src, dst, r);
+            }
+            return;
+        }
+        let _ = use_avx;
+        let full = (src.len() / 2).min(dst.len());
+        for off in 0..full {
+            let x0 = src[2 * off];
+            let x1 = src[2 * off + 1];
+            dst[off] = x0.add(r.mul(x1.sub(x0)));
+        }
+        for (off, slot) in dst.iter_mut().enumerate().skip(full) {
+            let x0 = if 2 * off < src.len() {
+                src[2 * off]
+            } else {
+                Q64Ext::ZERO
+            };
+            let x1 = if 2 * off + 1 < src.len() {
+                src[2 * off + 1]
+            } else {
+                Q64Ext::ZERO
+            };
+            *slot = x0.add(r.mul(x1.sub(x0)));
+        }
+    };
+
+    if nt <= 1 || half < 8192 {
+        for i in 0..half {
+            let x0 = v[2 * i];
+            let x1 = if 2 * i + 1 < len {
+                v[2 * i + 1]
+            } else {
+                Q64Ext::ZERO
+            };
+            v[i] = x0.add(r.mul(x1.sub(x0)));
+        }
+        v.truncate(half);
+        return;
+    }
+
+    // Wavefront seed: fold [0..s0) serially so [s0..2*s0) is consumed and free.
+    let s0 = 2048usize.min(half);
+    for i in 0..s0 {
+        let x0 = v[2 * i];
+        let x1 = if 2 * i + 1 < len {
+            v[2 * i + 1]
+        } else {
+            Q64Ext::ZERO
+        };
+        v[i] = x0.add(r.mul(x1.sub(x0)));
+    }
+    let mut lo = s0;
+    while lo < half {
+        let hi = (lo * 2).min(half);
+        let band_len = hi - lo;
+        let split_at = 2 * lo;
+        let (left, right) = v.split_at_mut(split_at);
+        let dst_band = &mut left[lo..hi];
+        if band_len >= 4096 {
+            let n_chunks = (nt * 2).min(band_len / 1024).max(1);
+            let chunk = band_len.div_ceil(n_chunks);
+            crate::config::par_for_chunks_mut(dst_band, chunk, |cid, d_ch| {
+                let s_lo = cid * chunk * 2;
+                let s_hi = (s_lo + d_ch.len() * 2).min(right.len());
+                fold_chunk(&right[s_lo..s_hi], d_ch);
+            });
+        } else {
+            fold_chunk(right, dst_band);
+        }
+        lo = hi;
+    }
+    v.truncate(half);
+}
+
+/// Active-prefix, zero-extra-RAM degree-2 sumcheck prover over `F_{q^2}` (`2^mu` hypercube):
+/// - `a_small` has length `<= 2^mu` (entries `>= a_small.len()` are structurally zero);
+/// - `b` has length `<= 2^mu` with `b.len() >= a_small.len()` (entries `>= b.len()` are zero);
+/// - Skips all zero-tail pairs in every round, folds `b` in-place via reverse-doubling wavefront
+///   before allocating `a`, and folds both `a` and `b` in-place on all subsequent rounds!
+/// - Output `(proof, challenges)` is 100% bit-for-bit identical to running over full `2^mu` vectors!
+pub fn prove_deg2_q64_small_active(
+    a_small: SmallSumcheckSlice<'_>,
     mut b: Vec<Q64Ext>,
+    mu: usize,
     tr: &mut Transcript,
     label: &[u8],
 ) -> (SumcheckProofDeg2Q64, Vec<Q64Ext>) {
-    let n = a_small.len();
-    assert!(n.is_power_of_two() && b.len() == n);
-    let mu = n.trailing_zeros() as usize;
+    let full_n = 1usize << mu;
+    assert!(mu >= 1 && a_small.len() <= full_n && b.len() <= full_n);
     let nt = q64_num_threads();
+    let use_avx = crate::arch::avx512::has_avx512_q64();
+    #[cfg(target_arch = "x86_64")]
+    let use_ifma = crate::arch::avx512::has_avx512_ifma();
     let mut rounds = Vec::with_capacity(mu);
     let mut chs = Vec::with_capacity(mu);
 
-    // Round 0: integer-scaled `a_small` (AVX-512 8-wide on Zen 4/5, scalar fallback otherwise!)
-    let half0 = n / 2;
-    let use_avx = crate::arch::avx512::has_avx512_q64();
+    // Round 0: only active pairs `0 .. a_pairs` where `a[2*i]` or `a[2*i+1]` can be non-zero!
+    let a_pairs0 = a_small.len().div_ceil(2);
     let eval_r0 = |start: usize, end: usize, b_ref: &[Q64Ext]| -> (Q64Ext, Q64Ext) {
         #[cfg(target_arch = "x86_64")]
-        if use_avx {
-            return unsafe {
-                crate::arch::avx512::x86::sumcheck_round0_eval_avx512(a_small, b_ref, start, end)
-            };
+        match a_small {
+            SmallSumcheckSlice::I16(s16) if use_ifma => {
+                return unsafe {
+                    crate::arch::avx512::x86::sumcheck_round0_eval_i16_ifma_avx512(
+                        s16, b_ref, start, end,
+                    )
+                };
+            }
+            SmallSumcheckSlice::I64(s64) if use_avx && 2 * end <= s64.len().min(b_ref.len()) => {
+                return unsafe {
+                    crate::arch::avx512::x86::sumcheck_round0_eval_avx512(s64, b_ref, start, end)
+                };
+            }
+            _ => {}
         }
-        let _ = use_avx;
         let mut g0_acc = Q64ExtAcc::ZERO;
         let mut g2_acc = Q64ExtAcc::ZERO;
         for i in start..end {
-            let a0 = a_small[2 * i];
-            let a1 = a_small[2 * i + 1];
-            let b0 = b_ref[2 * i];
-            let b1 = b_ref[2 * i + 1];
+            let a0 = a_small.get_i64(2 * i);
+            let a1 = a_small.get_i64(2 * i + 1);
+            let b0 = if 2 * i < b_ref.len() {
+                b_ref[2 * i]
+            } else {
+                Q64Ext::ZERO
+            };
+            let b1 = if 2 * i + 1 < b_ref.len() {
+                b_ref[2 * i + 1]
+            } else {
+                Q64Ext::ZERO
+            };
             if a0 != 0 {
                 g0_acc.add_scaled_i64(b0, a0);
             }
@@ -213,16 +353,16 @@ pub fn prove_deg2_q64_small(
         }
         (g0_acc.finalize(), g2_acc.finalize())
     };
-    let (g0, g2) = if nt > 1 && half0 >= 4096 {
-        let n_chunks = (nt * 2).min(half0 / 1024).max(1);
-        let chunk = half0.div_ceil(n_chunks);
+    let (g0, g2) = if nt > 1 && a_pairs0 >= 4096 {
+        let n_chunks = (nt * 2).min(a_pairs0 / 1024).max(1);
+        let chunk = a_pairs0.div_ceil(n_chunks);
         let b_ref = &b;
         let partials = crate::config::par_map_range(n_chunks, |t| {
             let start = t * chunk;
-            if start >= half0 {
+            if start >= a_pairs0 {
                 return (Q64Ext::ZERO, Q64Ext::ZERO);
             }
-            let end = (start + chunk).min(half0);
+            let end = (start + chunk).min(a_pairs0);
             eval_r0(start, end, b_ref)
         });
         let mut s0 = Q64Ext::ZERO;
@@ -233,7 +373,7 @@ pub fn prove_deg2_q64_small(
         }
         (s0, s2)
     } else {
-        eval_r0(0, half0, &b)
+        eval_r0(0, a_pairs0, &b)
     };
     g0.absorb_into(label, tr);
     g2.absorb_into(label, tr);
@@ -241,50 +381,57 @@ pub fn prove_deg2_q64_small(
     rounds.push(SumcheckRoundDeg2Q64 { g0, g2 });
     chs.push(r0);
 
-    let fold_r0 = |base: usize, a_ch: &mut [Q64Ext], b_ch: &mut [Q64Ext], b_ref: &[Q64Ext]| {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx {
-            unsafe {
-                crate::arch::avx512::x86::sumcheck_round0_fold_avx512(
-                    a_small, b_ref, a_ch, b_ch, base, r0,
-                );
-            }
-            return;
-        }
-        for off in 0..a_ch.len() {
-            let i = base + off;
-            let a0 = a_small[2 * i];
-            let a1 = a_small[2 * i + 1];
-            a_ch[off] = Q64Ext::from_i64(a0).add(r0.scale_i64(a1 - a0));
-            let b0 = b_ref[2 * i];
-            let b1 = b_ref[2 * i + 1];
-            b_ch[off] = b0.add(r0.mul(b1.sub(b0)));
-        }
-    };
-    let mut a = vec![Q64Ext::ZERO; half0];
-    let mut next_b = vec![Q64Ext::ZERO; half0];
-    if nt > 1 && half0 >= 4096 {
-        use rayon::prelude::*;
-        let n_chunks = (nt * 2).min(half0 / 1024).max(1);
-        let chunk = half0.div_ceil(n_chunks);
-        let b_ref = &b;
-        a.par_chunks_mut(chunk)
-            .zip(next_b.par_chunks_mut(chunk))
-            .enumerate()
-            .for_each(|(t, (a_ch, b_ch))| fold_r0(t * chunk, a_ch, b_ch, b_ref));
-    } else {
-        fold_r0(0, &mut a, &mut next_b, &b);
+    // Fold `b` IN-PLACE and release the freed upper half back to the allocator BEFORE allocating `a`!
+    fold_q64_vec_in_place(&mut b, r0, nt, use_avx);
+    if b.capacity() > b.len() + 65_536 {
+        b.shrink_to_fit();
     }
-    b = next_b;
 
-    let mut na_buf: Vec<Q64Ext> = Vec::new();
-    let mut nb_buf: Vec<Q64Ext> = Vec::new();
+    // Allocate compact `a` (`a_pairs0` active elements only!) and fold `a_small` in parallel!
+    let mut a = vec![Q64Ext::ZERO; a_pairs0.max(1)];
+    if a_pairs0 > 0 {
+        let fold_a0 = |base: usize, a_ch: &mut [Q64Ext]| {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx {
+                match a_small {
+                    SmallSumcheckSlice::I16(s16) => unsafe {
+                        crate::arch::avx512::x86::sumcheck_round0_fold_a_i16_avx512(
+                            s16, a_ch, base, r0,
+                        );
+                        return;
+                    },
+                    SmallSumcheckSlice::I64(s64) => unsafe {
+                        crate::arch::avx512::x86::sumcheck_round0_fold_a_i64_avx512(
+                            s64, a_ch, base, r0,
+                        );
+                        return;
+                    },
+                }
+            }
+            for (off, slot) in a_ch.iter_mut().enumerate() {
+                let i = base + off;
+                let a0 = a_small.get_i64(2 * i);
+                let a1 = a_small.get_i64(2 * i + 1);
+                *slot = Q64Ext::from_i64(a0).add(r0.scale_i64(a1 - a0));
+            }
+        };
+        if nt > 1 && a_pairs0 >= 4096 {
+            let n_chunks = (nt * 2).min(a_pairs0 / 1024).max(1);
+            let chunk = a_pairs0.div_ceil(n_chunks);
+            crate::config::par_for_chunks_mut(&mut a[..a_pairs0], chunk, |t, a_ch| {
+                fold_a0(t * chunk, a_ch);
+            });
+        } else {
+            fold_a0(0, &mut a[..a_pairs0]);
+        }
+    }
+
     for _rd in 1..mu {
-        let half = a.len() / 2;
+        let a_pairs = a.len().div_ceil(2);
         let eval_rk =
             |start: usize, end: usize, a_ref: &[Q64Ext], b_ref: &[Q64Ext]| -> (Q64Ext, Q64Ext) {
                 #[cfg(target_arch = "x86_64")]
-                if use_avx {
+                if use_avx && 2 * end <= a_ref.len().min(b_ref.len()) {
                     return unsafe {
                         crate::arch::avx512::x86::sumcheck_roundk_eval_avx512(
                             a_ref, b_ref, start, end,
@@ -293,7 +440,8 @@ pub fn prove_deg2_q64_small(
                 }
                 let mut g0_acc = Q64ExtAcc::ZERO;
                 let mut g2_acc = Q64ExtAcc::ZERO;
-                for i in start..end {
+                let full_end = (a_ref.len().min(b_ref.len()) / 2).min(end);
+                for i in start..full_end {
                     let a0 = a_ref[2 * i];
                     let a1 = a_ref[2 * i + 1];
                     let b0 = b_ref[2 * i];
@@ -303,19 +451,45 @@ pub fn prove_deg2_q64_small(
                     let b2 = b1.add(b1).sub(b0);
                     g2_acc.add_mul(a2, b2);
                 }
+                for i in full_end..end {
+                    let a0 = if 2 * i < a_ref.len() {
+                        a_ref[2 * i]
+                    } else {
+                        Q64Ext::ZERO
+                    };
+                    let a1 = if 2 * i + 1 < a_ref.len() {
+                        a_ref[2 * i + 1]
+                    } else {
+                        Q64Ext::ZERO
+                    };
+                    let b0 = if 2 * i < b_ref.len() {
+                        b_ref[2 * i]
+                    } else {
+                        Q64Ext::ZERO
+                    };
+                    let b1 = if 2 * i + 1 < b_ref.len() {
+                        b_ref[2 * i + 1]
+                    } else {
+                        Q64Ext::ZERO
+                    };
+                    g0_acc.add_mul(a0, b0);
+                    let a2 = a1.add(a1).sub(a0);
+                    let b2 = b1.add(b1).sub(b0);
+                    g2_acc.add_mul(a2, b2);
+                }
                 (g0_acc.finalize(), g2_acc.finalize())
             };
-        let (g0, g2) = if nt > 1 && half >= 4096 {
-            let n_chunks = (nt * 2).min(half / 1024).max(1);
-            let chunk = half.div_ceil(n_chunks);
+        let (g0, g2) = if nt > 1 && a_pairs >= 4096 {
+            let n_chunks = (nt * 2).min(a_pairs / 1024).max(1);
+            let chunk = a_pairs.div_ceil(n_chunks);
             let a_ref = &a;
             let b_ref = &b;
             let partials = crate::config::par_map_range(n_chunks, |t| {
                 let start = t * chunk;
-                if start >= half {
+                if start >= a_pairs {
                     return (Q64Ext::ZERO, Q64Ext::ZERO);
                 }
-                let end = (start + chunk).min(half);
+                let end = (start + chunk).min(a_pairs);
                 eval_rk(start, end, a_ref, b_ref)
             });
             let mut s0 = Q64Ext::ZERO;
@@ -326,7 +500,7 @@ pub fn prove_deg2_q64_small(
             }
             (s0, s2)
         } else {
-            eval_rk(0, half, &a, &b)
+            eval_rk(0, a_pairs, &a, &b)
         };
         g0.absorb_into(label, tr);
         g2.absorb_into(label, tr);
@@ -334,74 +508,36 @@ pub fn prove_deg2_q64_small(
         rounds.push(SumcheckRoundDeg2Q64 { g0, g2 });
         chs.push(r);
 
-        let fold_rk = |base: usize,
-                       a_ch: &mut [Q64Ext],
-                       b_ch: &mut [Q64Ext],
-                       a_ref: &[Q64Ext],
-                       b_ref: &[Q64Ext]| {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx {
-                unsafe {
-                    crate::arch::avx512::x86::sumcheck_roundk_fold_avx512(
-                        a_ref, b_ref, a_ch, b_ch, base, r,
-                    );
-                }
-                return;
-            }
-            for off in 0..a_ch.len() {
-                let i = base + off;
-                let a0 = a_ref[2 * i];
-                let a1 = a_ref[2 * i + 1];
-                a_ch[off] = a0.add(r.mul(a1.sub(a0)));
-                let b0 = b_ref[2 * i];
-                let b1 = b_ref[2 * i + 1];
-                b_ch[off] = b0.add(r.mul(b1.sub(b0)));
-            }
-        };
-        if nt > 1 && half >= 4096 {
-            use rayon::prelude::*;
-            let n_chunks = (nt * 2).min(half / 1024).max(1);
-            let chunk = half.div_ceil(n_chunks);
-            na_buf.resize(half, Q64Ext::ZERO);
-            nb_buf.resize(half, Q64Ext::ZERO);
-            let a_ref = &a;
-            let b_ref = &b;
-            na_buf
-                .par_chunks_mut(chunk)
-                .zip(nb_buf.par_chunks_mut(chunk))
-                .enumerate()
-                .for_each(|(t, (a_ch, b_ch))| fold_rk(t * chunk, a_ch, b_ch, a_ref, b_ref));
-            std::mem::swap(&mut a, &mut na_buf);
-            std::mem::swap(&mut b, &mut nb_buf);
-        } else if use_avx && half >= 16 {
-            na_buf.resize(half, Q64Ext::ZERO);
-            nb_buf.resize(half, Q64Ext::ZERO);
-            fold_rk(0, &mut na_buf, &mut nb_buf, &a, &b);
-            std::mem::swap(&mut a, &mut na_buf);
-            std::mem::swap(&mut b, &mut nb_buf);
-        } else {
-            for i in 0..half {
-                let a0 = a[2 * i];
-                let a1 = a[2 * i + 1];
-                a[i] = a0.add(r.mul(a1.sub(a0)));
-                let b0 = b[2 * i];
-                let b1 = b[2 * i + 1];
-                b[i] = b0.add(r.mul(b1.sub(b0)));
-            }
-            a.truncate(half);
-            b.truncate(half);
-        }
+        // Zero-RAM in-place wavefront fold of BOTH `a` and `b`!
+        fold_q64_vec_in_place(&mut a, r, nt, use_avx);
+        fold_q64_vec_in_place(&mut b, r, nt, use_avx);
     }
 
-    a[0].absorb_into(label, tr);
+    let final_a = a.first().copied().unwrap_or(Q64Ext::ZERO);
+    let final_b = b.first().copied().unwrap_or(Q64Ext::ZERO);
+    final_a.absorb_into(label, tr);
     (
         SumcheckProofDeg2Q64 {
             rounds,
-            final_a: a[0],
-            final_b: b[0],
+            final_a,
+            final_b,
         },
         chs,
     )
+}
+
+/// Prove `sum_{x in {0,1}^mu} a(x) * b(x) = claim` in LSB-first order over `F_{q^2}`,
+/// where `a` starts as small `i64` values (delegates to the zero-RAM active-prefix engine).
+pub fn prove_deg2_q64_small(
+    a_small: &[i64],
+    b: Vec<Q64Ext>,
+    tr: &mut Transcript,
+    label: &[u8],
+) -> (SumcheckProofDeg2Q64, Vec<Q64Ext>) {
+    let n = a_small.len();
+    assert!(n.is_power_of_two() && b.len() == n);
+    let mu = n.trailing_zeros() as usize;
+    prove_deg2_q64_small_active(SmallSumcheckSlice::I64(a_small), b, mu, tr, label)
 }
 
 /// Verify a degree-2 sumcheck proof over `F_{q^2}`. Returns `(challenges, final_a, final_b)`.
@@ -449,4 +585,62 @@ pub fn verify_deg2_q64(
     }
     proof.final_a.absorb_into(label, tr);
     Ok((chs, proof.final_a, proof.final_b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::FastPrng;
+
+    #[test]
+    fn test_active_inplace_sumcheck_bit_exact_odd_and_i16() {
+        let mut prng = FastPrng::from_seed(&[0x9Au8; 32], 42);
+        let mu = 15usize; // 32768 -> exercises multi-band wavefront (s0 = 2048 -> 4096 -> 8192 -> 16384)!
+        let n = 1usize << mu;
+        for &(a_len, b_len) in &[(22_528usize, 22_528usize), (21_333, 25_001), (n, n)] {
+            let a_i16: Vec<i16> = (0..a_len)
+                .map(|_| ((prng.next_u64() % 257) as i16) - 128)
+                .collect();
+            let mut a_full = vec![0i64; n];
+            for i in 0..a_len {
+                a_full[i] = a_i16[i] as i64;
+            }
+            let b_act: Vec<Q64Ext> = (0..b_len)
+                .map(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+                .collect();
+            let mut b_full = vec![Q64Ext::ZERO; n];
+            b_full[..b_len].copy_from_slice(&b_act);
+
+            let mut claim = Q64Ext::ZERO;
+            for i in 0..a_len {
+                claim = claim.add(b_full[i].scale_i64(a_full[i]));
+            }
+
+            let mut tr_ref = Transcript::new(b"sc_act_test");
+            let (p_ref, ch_ref) = prove_deg2_q64_small(&a_full, b_full.clone(), &mut tr_ref, b"sc");
+
+            let mut tr_act = Transcript::new(b"sc_act_test");
+            let (p_act, ch_act) = prove_deg2_q64_small_active(
+                SmallSumcheckSlice::I16(&a_i16),
+                b_act,
+                mu,
+                &mut tr_act,
+                b"sc",
+            );
+
+            assert_eq!(ch_act, ch_ref, "challenges mismatch ({a_len}, {b_len})");
+            assert_eq!(p_act.final_a, p_ref.final_a);
+            assert_eq!(p_act.final_b, p_ref.final_b);
+            for (r1, r2) in p_act.rounds.iter().zip(p_ref.rounds.iter()) {
+                assert_eq!((r1.g0, r1.g2), (r2.g0, r2.g2));
+            }
+            let mut tr_v = Transcript::new(b"sc_act_test");
+            let (ch_v, fa, fb) = verify_deg2_q64(claim, mu, &p_act, &mut tr_v, b"sc").unwrap();
+            assert_eq!(ch_v, ch_act);
+            assert_eq!((fa, fb), (p_act.final_a, p_act.final_b));
+        }
+    }
 }

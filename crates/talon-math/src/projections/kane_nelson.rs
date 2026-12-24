@@ -30,13 +30,66 @@ pub const KN_COMPLETENESS_FACTOR: u128 = 10;
 /// Exact soundness slack `||w*||_2 <= 5 * beta` for 1-level `KN(32, 32)`.
 pub const KN_SOUNDNESS_FACTOR: u128 = 5;
 
-/// Checked squared Euclidean norm `||v||_2^2` in `u128`, returning `None` on overflow.
+/// Checked squared Euclidean norm `||v||_2^2` in `u128`, returning `None` on overflow
+/// (automatically parallelized across chunks for large vectors `v.len() >= 65536`).
 #[inline]
 pub fn checked_l2_norm_sq_i64(v: &[i64]) -> Option<u128> {
+    if v.len() >= 65_536 && num_threads() > 1 {
+        let nt = num_threads();
+        let blk = v.len().div_ceil(nt);
+        let parts: Vec<Option<u128>> = par_map_range(nt, |tid| {
+            let lo = tid * blk;
+            let hi = (lo + blk).min(v.len());
+            if lo >= hi {
+                return Some(0u128);
+            }
+            let mut s = 0u128;
+            for &x in &v[lo..hi] {
+                let a = x.unsigned_abs() as u128;
+                s = s.checked_add(a * a)?;
+            }
+            Some(s)
+        });
+        let mut tot = 0u128;
+        for p in parts {
+            tot = tot.checked_add(p?)?;
+        }
+        return Some(tot);
+    }
     let mut s = 0u128;
     for &x in v {
         let a = x.unsigned_abs() as u128;
         s = s.checked_add(a * a)?;
+    }
+    Some(s)
+}
+
+/// Checked squared Euclidean norm `||v||_2^2` for compact `i16` witnesses (`u64` inner loop, zero overflow).
+#[inline]
+pub fn checked_l2_norm_sq_i16(v: &[i16]) -> Option<u128> {
+    if v.len() >= 65_536 && num_threads() > 1 {
+        let nt = num_threads();
+        let blk = v.len().div_ceil(nt);
+        let parts: Vec<u128> = par_map_range(nt, |tid| {
+            let lo = tid * blk;
+            let hi = (lo + blk).min(v.len());
+            let mut s = 0u64;
+            for &x in &v[lo..hi] {
+                let a = x as i64;
+                s = s.wrapping_add((a * a) as u64);
+            }
+            s as u128
+        });
+        let mut tot = 0u128;
+        for p in parts {
+            tot = tot.checked_add(p)?;
+        }
+        return Some(tot);
+    }
+    let mut s = 0u128;
+    for &x in v {
+        let a = x as i64;
+        s += (a * a) as u128;
     }
     Some(s)
 }
@@ -100,10 +153,10 @@ impl Kn32x32 {
         (k0, k1)
     }
 
-    /// Prover: compute exact `y = Pi * w in Z^{1024}` (parallelized across chunks of `w[..active_len]`).
+    /// Prover: compute exact `y = Pi * w in Z^{1024}` (parallelized across chunks of `w[..active_len]`,
+    /// treating indices beyond `w.len()` as implicit zeros).
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
-        let n = self.active_len;
-        debug_assert!(w.len() >= n);
+        let n = self.active_len.min(w.len());
         let (k0, k1) = self.keys();
         const CHUNK: usize = 8192;
         let n_chunks = n.div_ceil(CHUNK);
@@ -251,8 +304,7 @@ impl Kn32x32 {
 
     /// Branchless L1-cached serial `apply_i64` (used inside parallel outer-block loops of `Kn2Level`).
     pub fn apply_i64_serial(&self, w: &[i64]) -> Vec<i64> {
-        let n = self.active_len;
-        debug_assert!(w.len() >= n);
+        let n = self.active_len.min(w.len());
         let (k0, k1) = self.keys();
         let mut loc = [0i128; KN_OUT];
         for x in 0..n {
@@ -294,6 +346,104 @@ impl Kn32x32 {
                 i64::try_from(v).expect("Kn32x32::apply_i64_serial: accumulator overflowed i64")
             })
             .collect()
+    }
+
+    /// Branchless L1-cached serial `apply_i16` on compact `i16` witness slices.
+    pub fn apply_i16_serial(&self, w: &[i16]) -> Vec<i64> {
+        let n = self.active_len.min(w.len());
+        let (k0, k1) = self.keys();
+        let mut loc = [0i64; KN_OUT];
+        for x in 0..n {
+            let v = w[x] as i64;
+            if v == 0 {
+                continue;
+            }
+            let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
+            for b in 0..10 {
+                let idx = (b << 5) | ((w0 & 31) as usize);
+                let m = -(((w0 >> 5) & 1) as i64);
+                loc[idx] += (v ^ m).wrapping_sub(m);
+                w0 >>= 6;
+            }
+            for b in 10..20 {
+                let idx = (b << 5) | ((w1 & 31) as usize);
+                let m = -(((w1 >> 5) & 1) as i64);
+                loc[idx] += (v ^ m).wrapping_sub(m);
+                w1 >>= 6;
+            }
+            for b in 20..30 {
+                let idx = (b << 5) | ((w2 & 31) as usize);
+                let m = -(((w2 >> 5) & 1) as i64);
+                loc[idx] += (v ^ m).wrapping_sub(m);
+                w2 >>= 6;
+            }
+            let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+            let i30 = (30 << 5) | ((rem & 31) as usize);
+            let m30 = -(((rem >> 5) & 1) as i64);
+            loc[i30] += (v ^ m30).wrapping_sub(m30);
+            let rem2 = rem >> 6;
+            let i31 = (31 << 5) | ((rem2 & 31) as usize);
+            let m31 = -(((rem2 >> 5) & 1) as i64);
+            loc[i31] += (v ^ m31).wrapping_sub(m31);
+        }
+        loc.to_vec()
+    }
+
+    /// Prover: compute exact `y = Pi * w in Z^{1024}` directly on compact `i16` witness slices.
+    pub fn apply_i16(&self, w: &[i16]) -> Vec<i64> {
+        let n = self.active_len.min(w.len());
+        let (k0, k1) = self.keys();
+        const CHUNK: usize = 8192;
+        let n_chunks = n.div_ceil(CHUNK);
+        if n_chunks < 2 {
+            return self.apply_i16_serial(w);
+        }
+        let partials: Vec<[i64; KN_OUT]> = par_map_range(n_chunks, |ci| {
+            let start = ci * CHUNK;
+            let end = (start + CHUNK).min(n);
+            let mut loc = [0i64; KN_OUT];
+            for x in start..end {
+                let v = w[x] as i64;
+                if v == 0 {
+                    continue;
+                }
+                let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
+                for b in 0..10 {
+                    let idx = (b << 5) | ((w0 & 31) as usize);
+                    let m = -(((w0 >> 5) & 1) as i64);
+                    loc[idx] += (v ^ m).wrapping_sub(m);
+                    w0 >>= 6;
+                }
+                for b in 10..20 {
+                    let idx = (b << 5) | ((w1 & 31) as usize);
+                    let m = -(((w1 >> 5) & 1) as i64);
+                    loc[idx] += (v ^ m).wrapping_sub(m);
+                    w1 >>= 6;
+                }
+                for b in 20..30 {
+                    let idx = (b << 5) | ((w2 & 31) as usize);
+                    let m = -(((w2 >> 5) & 1) as i64);
+                    loc[idx] += (v ^ m).wrapping_sub(m);
+                    w2 >>= 6;
+                }
+                let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+                let i30 = (30 << 5) | ((rem & 31) as usize);
+                let m30 = -(((rem >> 5) & 1) as i64);
+                loc[i30] += (v ^ m30).wrapping_sub(m30);
+                let rem2 = rem >> 6;
+                let i31 = (31 << 5) | ((rem2 & 31) as usize);
+                let m31 = -(((rem2 >> 5) & 1) as i64);
+                loc[i31] += (v ^ m31).wrapping_sub(m31);
+            }
+            loc
+        });
+        let mut tot = vec![0i64; KN_OUT];
+        for p in partials {
+            for i in 0..KN_OUT {
+                tot[i] += p[i];
+            }
+        }
+        tot
     }
 
     /// Build L1-resident interleaved pre-signed `2048`-entry table `[[c0, c1]; 2048]`
@@ -524,13 +674,33 @@ impl Kn2Level {
         }
     }
 
-    /// Prover: compute exact `y = P_2 (I_m (x) P_1) w in Z^{1024}` (parallel across `m_blks`!).
+    /// Prover: compute exact `y = P_2 (I_m (x) P_1) w in Z^{1024}` (parallel across `m_blks`!,
+    /// treating indices beyond `w.len()` as implicit zeros).
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
-        let total = self.m_blks * self.n_in;
-        debug_assert!(w.len() >= total);
         let z_blocks: Vec<Vec<i64>> = par_map_range(self.m_blks, |j| {
-            self.p1
-                .apply_i64_serial(&w[j * self.n_in..(j + 1) * self.n_in])
+            let lo = j * self.n_in;
+            if lo >= w.len() {
+                return vec![0i64; KN_OUT];
+            }
+            let hi = (lo + self.n_in).min(w.len());
+            self.p1.apply_i64_serial(&w[lo..hi])
+        });
+        let mut z = Vec::with_capacity(self.m_blks * KN_OUT);
+        for mut zb in z_blocks {
+            z.append(&mut zb);
+        }
+        self.p2.apply_i64(&z)
+    }
+
+    /// Prover: compute exact `y = P_2 (I_m (x) P_1) w in Z^{1024}` directly on compact `i16` slices.
+    pub fn apply_i16(&self, w: &[i16]) -> Vec<i64> {
+        let z_blocks: Vec<Vec<i64>> = par_map_range(self.m_blks, |j| {
+            let lo = j * self.n_in;
+            if lo >= w.len() {
+                return vec![0i64; KN_OUT];
+            }
+            let hi = (lo + self.n_in).min(w.len());
+            self.p1.apply_i16_serial(&w[lo..hi])
         });
         let mut z = Vec::with_capacity(self.m_blks * KN_OUT);
         for mut zb in z_blocks {
@@ -697,10 +867,25 @@ impl KnProjection {
         if active_len >= threshold { 25 } else { 5 }
     }
 
+    #[inline]
+    pub fn domain_len(&self) -> usize {
+        match self {
+            Self::Flat(k) => k.active_len,
+            Self::Composed2(k) => k.m_blks * k.n_in,
+        }
+    }
+
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
         match self {
             Self::Flat(k) => k.apply_i64(w),
             Self::Composed2(k) => k.apply_i64(w),
+        }
+    }
+
+    pub fn apply_i16(&self, w: &[i16]) -> Vec<i64> {
+        match self {
+            Self::Flat(k) => k.apply_i16(w),
+            Self::Composed2(k) => k.apply_i16(w),
         }
     }
 

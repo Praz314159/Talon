@@ -21,9 +21,11 @@ use crate::bridge::{
     Bin1WState, SparseOneHotWitness, build_block_col_eq, build_bridge_linear_vec_core,
     commit_2tier_stage, compute_stage_zs, compute_stage_zs_one_hot, decompose_zs,
     eval_bridge_linear_at_core, fold_and_decompose_w, fold_and_decompose_w_one_hot, hash_q64_nodes,
-    prove_stage_y_w, verify_stage_y_w,
+    prove_stage_y_w, verify_stage_y_w, write_col_nodes_t_hat_into_i64,
 };
-use crate::engine::{open_remaining_stages_and_tail, verify_remaining_stages_and_tail};
+use crate::engine::{
+    CompactWitness, open_remaining_stages_and_tail, verify_remaining_stages_and_tail,
+};
 use crate::error::VerifyError;
 use crate::gadget::{
     KR_ELL_G, check_bin1_norm, check_l2_and_linf_bound, eval_eq_bits_q64, is_canon_q64_ext,
@@ -462,14 +464,36 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     let mut w_next = vec![0i64; plan.joint_out_polys * R128_D];
     let w_off = lay0.w_block.offset * R128_D;
     let t_off = lay0.t_block.offset * R128_D;
+    let t_len = lay0.t_block.size * R128_D;
     let z_off = lay0.z_block.offset * R128_D;
     w_next[w_off..w_off + w_hat_main.len()].copy_from_slice(&w_hat_main);
-    w_next[t_off..t_off + main_state.stage0_t_hat_a.len()]
-        .copy_from_slice(&main_state.stage0_t_hat_a);
     if let Some(tb) = lay0.tb_block {
         let tb_off = tb.offset * R128_D;
-        w_next[tb_off..tb_off + main_state.stage0_t_hat_b.len()]
-            .copy_from_slice(&main_state.stage0_t_hat_b);
+        let tb_len = tb.size * R128_D;
+        if t_off < tb_off {
+            let (left, right) = w_next.split_at_mut(tb_off);
+            write_col_nodes_t_hat_into_i64(
+                lay0,
+                &main_state.stage0_col_nodes,
+                &mut left[t_off..t_off + t_len],
+                Some(&mut right[..tb_len]),
+            );
+        } else {
+            let (left, right) = w_next.split_at_mut(t_off);
+            write_col_nodes_t_hat_into_i64(
+                lay0,
+                &main_state.stage0_col_nodes,
+                &mut right[..t_len],
+                Some(&mut left[tb_off..tb_off + tb_len]),
+            );
+        }
+    } else {
+        write_col_nodes_t_hat_into_i64(
+            lay0,
+            &main_state.stage0_col_nodes,
+            &mut w_next[t_off..t_off + t_len],
+            None,
+        );
     }
     w_next[z_off..z_off + z_hat_main.len()].copy_from_slice(&z_hat_main);
 
@@ -497,14 +521,36 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
             let dst = &mut w_next[base_s..base_s + len_s];
             let aw_off = lay_a.w_block.offset * R128_D;
             let at_off = lay_a.t_block.offset * R128_D;
+            let at_len = lay_a.t_block.size * R128_D;
             let az_off = lay_a.z_block.offset * R128_D;
             dst[aw_off..aw_off + w_hat_a.len()].copy_from_slice(&w_hat_a);
-            dst[at_off..at_off + a.state.stage0_t_hat_a.len()]
-                .copy_from_slice(&a.state.stage0_t_hat_a);
             if let Some(tb) = lay_a.tb_block {
                 let tb_off = tb.offset * R128_D;
-                dst[tb_off..tb_off + a.state.stage0_t_hat_b.len()]
-                    .copy_from_slice(&a.state.stage0_t_hat_b);
+                let tb_len = tb.size * R128_D;
+                if at_off < tb_off {
+                    let (left, right) = dst.split_at_mut(tb_off);
+                    write_col_nodes_t_hat_into_i64(
+                        lay_a,
+                        &a.state.stage0_col_nodes,
+                        &mut left[at_off..at_off + at_len],
+                        Some(&mut right[..tb_len]),
+                    );
+                } else {
+                    let (left, right) = dst.split_at_mut(at_off);
+                    write_col_nodes_t_hat_into_i64(
+                        lay_a,
+                        &a.state.stage0_col_nodes,
+                        &mut right[..at_len],
+                        Some(&mut left[tb_off..tb_off + tb_len]),
+                    );
+                }
+            } else {
+                write_col_nodes_t_hat_into_i64(
+                    lay_a,
+                    &a.state.stage0_col_nodes,
+                    &mut dst[at_off..at_off + at_len],
+                    None,
+                );
             }
             dst[az_off..az_off + z_hat_a.len()].copy_from_slice(z_hat_a);
             aux_cs.push(Some(cs_a));
@@ -538,92 +584,86 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
         Bin1_2L(Bin1Proj2Level, Vec<Q64Ext>),
     }
 
-    let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b, y_next, y_nonce, next_proj) =
-        if is_compact_last {
-            if let Some(ct_p) = &cont_params.compact_tail {
-                stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
-            } else if let Some(ct32_p) = &cont_params.compact32_tail {
-                stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
-            } else if let Some(ul_p) = &cont_params.ultra_tail {
-                stage0_ul_pre = Some(precommit_ultra_tail(
-                    ul_p,
-                    &w_next[..ul_p.n_scalars],
-                    &mut tr,
-                ));
-            }
+    let (u_next, u_next_hash, next_col_nodes, y_next, y_nonce, next_proj) = if is_compact_last {
+        if let Some(ct_p) = &cont_params.compact_tail {
+            stage0_ct_pre = Some(precommit_compact_tail(ct_p, &w_next, &mut tr));
+        } else if let Some(ct32_p) = &cont_params.compact32_tail {
+            stage0_ct32_pre = Some(precommit_compact32_tail(ct32_p, &w_next, &mut tr));
+        } else if let Some(ul_p) = &cont_params.ultra_tail {
+            stage0_ul_pre = Some(precommit_ultra_tail(
+                ul_p,
+                &w_next[..ul_p.n_scalars],
+                &mut tr,
+            ));
+        }
+        (
+            Q64SisNode::zero(0),
+            None,
+            Vec::new(),
+            Vec::new(),
+            0u16,
+            FusedNextProj::None,
+        )
+    } else {
+        let (u_next, u_next_hash, next_col_nodes) = if cont_start < cont_params.stages.len() {
+            let (u, nodes) = commit_2tier_stage(&cont_params.stages[cont_start], &w_next);
+            u.absorb_into(b"u_next", &mut tr);
+            (u, None, nodes)
+        } else if !cont_params.tail.arities.is_empty() {
+            let k0 = cont_params.tail.arities[0];
+            let mat0 = &cont_params.tail.flat_round_mats[0];
+            let chunk_sc = mat0.n_polys * R128_D;
+            let nodes: Vec<Q64SisNode> = (0..k0)
+                .map(|j| mat0.commit_i64(&w_next[j * chunk_sc..(j + 1) * chunk_sc]))
+                .collect();
+            let h = hash_q64_nodes(b"flat_tail_u", &nodes);
+            tr.absorb_bytes(b"u_next_hash", &h);
+            stage0_tail_nodes = Some(nodes);
+            (Q64SisNode::zero(0), Some(h), Vec::new())
+        } else {
+            let u = cont_params.tail.tree.commit_i64(&w_next);
+            u.absorb_into(b"u_next", &mut tr);
+            (u, None, Vec::new())
+        };
+
+        if cont_params.tail_mode == TailMode::Fanned
+            || (cont_start < cont_params.stages.len() && cont_params.tail_mode == TailMode::Tucked)
+        {
+            let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
+                &mut tr,
+                b"bin1_2l_pi",
+                &w_next,
+                kn_n,
+                kn_n,
+                beta_joint,
+            );
+            tr.absorb_bytes(b"bin1_2l_nonce", &b2.nonce.to_le_bytes());
+            absorb_kn_y(b"kn_y", &y_next, &mut tr);
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", BIN1_OUT);
+            let nonce = b2.nonce;
             (
-                Q64SisNode::zero(0),
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                0u16,
-                FusedNextProj::None,
+                u_next,
+                u_next_hash,
+                next_col_nodes,
+                y_next,
+                nonce,
+                FusedNextProj::Bin1_2L(b2, eta_next),
             )
         } else {
-            let (u_next, u_next_hash, next_t_hat_a, next_t_hat_b) =
-                if cont_start < cont_params.stages.len() {
-                    let (u, ta, tb) = commit_2tier_stage(&cont_params.stages[cont_start], &w_next);
-                    u.absorb_into(b"u_next", &mut tr);
-                    (u, None, ta, tb)
-                } else if !cont_params.tail.arities.is_empty() {
-                    let k0 = cont_params.tail.arities[0];
-                    let mat0 = &cont_params.tail.flat_round_mats[0];
-                    let chunk_sc = mat0.n_polys * R128_D;
-                    let nodes: Vec<Q64SisNode> = (0..k0)
-                        .map(|j| mat0.commit_i64(&w_next[j * chunk_sc..(j + 1) * chunk_sc]))
-                        .collect();
-                    let h = hash_q64_nodes(b"flat_tail_u", &nodes);
-                    tr.absorb_bytes(b"u_next_hash", &h);
-                    stage0_tail_nodes = Some(nodes);
-                    (Q64SisNode::zero(0), Some(h), Vec::new(), Vec::new())
-                } else {
-                    let u = cont_params.tail.tree.commit_i64(&w_next);
-                    u.absorb_into(b"u_next", &mut tr);
-                    (u, None, Vec::new(), Vec::new())
-                };
-
-            if cont_params.tail_mode == TailMode::Fanned
-                || (cont_start < cont_params.stages.len()
-                    && cont_params.tail_mode == TailMode::Tucked)
-            {
-                let (b2, y_next) = Bin1Proj2Level::sample_and_apply_resampled(
-                    &mut tr,
-                    b"bin1_2l_pi",
-                    &w_next,
-                    kn_n,
-                    kn_n,
-                    beta_joint,
-                );
-                tr.absorb_bytes(b"bin1_2l_nonce", &b2.nonce.to_le_bytes());
-                absorb_kn_y(b"kn_y", &y_next, &mut tr);
-                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", BIN1_OUT);
-                let nonce = b2.nonce;
-                (
-                    u_next,
-                    u_next_hash,
-                    next_t_hat_a,
-                    next_t_hat_b,
-                    y_next,
-                    nonce,
-                    FusedNextProj::Bin1_2L(b2, eta_next),
-                )
-            } else {
-                let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
-                let y_next = kn_next.apply_i64(&w_next);
-                absorb_kn_y(b"kn_y", &y_next, &mut tr);
-                let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
-                (
-                    u_next,
-                    u_next_hash,
-                    next_t_hat_a,
-                    next_t_hat_b,
-                    y_next,
-                    0u16,
-                    FusedNextProj::Kn(kn_next, eta_next),
-                )
-            }
-        };
+            let kn_next = KnProjection::sample(&mut tr, b"kn_pi", kn_n, kn_n);
+            let y_next = kn_next.apply_i64(&w_next);
+            absorb_kn_y(b"kn_y", &y_next, &mut tr);
+            let eta_next = challenge_q64_ext_vec(&mut tr, b"kn_eta", KN_OUT);
+            (
+                u_next,
+                u_next_hash,
+                next_col_nodes,
+                y_next,
+                0u16,
+                FusedNextProj::Kn(kn_next, eta_next),
+            )
+        }
+    };
 
     // 4. Direct linear `Bin1` on primary `G_w(w_hat_main)` if `lay0.ell_w > 1` (CRIT-5)
     let (bin1_w_m_state, y_w_m, y_w_m_nonce) = prove_stage_y_w(lay0, &w_hat_main, &mut tr, false);
@@ -757,9 +797,8 @@ pub fn open_fused_one_hot_with_seed_ext_inner(
     open_remaining_stages_and_tail(
         cont_params,
         cont_start,
-        w_next,
-        next_t_hat_a,
-        next_t_hat_b,
+        CompactWitness::I64(w_next),
+        next_col_nodes,
         r_next,
         cur_claim,
         None,

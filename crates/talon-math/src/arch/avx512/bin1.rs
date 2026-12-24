@@ -765,6 +765,133 @@ pub unsafe fn avx512_bin1_apply_blocks(
     }
 }
 
+/// AVX-512BW + BMI2 batched `Bin1Proj256` forward projection `out[b] += J * blocks[b]` directly on
+/// compact `&[&[i16]]` witness slices (zero widening to `i64`!).
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,bmi2")]
+pub unsafe fn avx512_bin1_apply_blocks_i16(
+    k0: u64,
+    k1: u64,
+    start: usize,
+    blocks: &[&[i16]],
+    out: &mut [[i64; 256]],
+) {
+    debug_assert!(!blocks.is_empty() && blocks.len() == out.len());
+    let len = blocks[0].len();
+    if len == 0 {
+        return;
+    }
+    const TILE: usize = 255;
+    let step = k1 | 1;
+    let mut wds = [0u64; TILE];
+    let mut add_m = [[0u32; TILE]; 8];
+    let mut sub_m = [[0u32; TILE]; 8];
+
+    unsafe {
+        let mut off = 0usize;
+        while off < len {
+            let cur_len = TILE.min(len - off);
+            for wi in 0..8 {
+                let w_off = (wi as u64).wrapping_mul(step);
+                fill_wds_avx512(k0, w_off, start + off, cur_len, &mut wds[..cur_len]);
+                let am = &mut add_m[wi];
+                let sm = &mut sub_m[wi];
+                for j in 0..cur_len {
+                    let wd = *wds.get_unchecked(j);
+                    let lo = _pext_u64(wd, 0x5555_5555_5555_5555);
+                    let hi = _pext_u64(wd, 0xAAAA_AAAA_AAAA_AAAA);
+                    *am.get_unchecked_mut(j) = (lo & !hi) as u32;
+                    *sm.get_unchecked_mut(j) = (hi & !lo) as u32;
+                }
+            }
+
+            for (b_idx, blk) in blocks.iter().enumerate() {
+                let sl = &blk[off..off + cur_len];
+                let mut or_mag = 0u32;
+                for &v in sl {
+                    or_mag |= (v as i32).unsigned_abs();
+                }
+                if or_mag == 0 {
+                    continue;
+                }
+                let dst_out = &mut out[b_idx];
+                if or_mag <= 128 {
+                    let mut a0 = _mm512_setzero_si512();
+                    let mut a1 = _mm512_setzero_si512();
+                    let mut a2 = _mm512_setzero_si512();
+                    let mut a3 = _mm512_setzero_si512();
+                    let mut a4 = _mm512_setzero_si512();
+                    let mut a5 = _mm512_setzero_si512();
+                    let mut a6 = _mm512_setzero_si512();
+                    let mut a7 = _mm512_setzero_si512();
+                    for j in 0..cur_len {
+                        let v = *sl.get_unchecked(j);
+                        if v == 0 {
+                            continue;
+                        }
+                        let vv = _mm512_set1_epi16(v);
+                        a0 = _mm512_mask_add_epi16(a0, *add_m[0].get_unchecked(j), a0, vv);
+                        a0 = _mm512_mask_sub_epi16(a0, *sub_m[0].get_unchecked(j), a0, vv);
+                        a1 = _mm512_mask_add_epi16(a1, *add_m[1].get_unchecked(j), a1, vv);
+                        a1 = _mm512_mask_sub_epi16(a1, *sub_m[1].get_unchecked(j), a1, vv);
+                        a2 = _mm512_mask_add_epi16(a2, *add_m[2].get_unchecked(j), a2, vv);
+                        a2 = _mm512_mask_sub_epi16(a2, *sub_m[2].get_unchecked(j), a2, vv);
+                        a3 = _mm512_mask_add_epi16(a3, *add_m[3].get_unchecked(j), a3, vv);
+                        a3 = _mm512_mask_sub_epi16(a3, *sub_m[3].get_unchecked(j), a3, vv);
+                        a4 = _mm512_mask_add_epi16(a4, *add_m[4].get_unchecked(j), a4, vv);
+                        a4 = _mm512_mask_sub_epi16(a4, *sub_m[4].get_unchecked(j), a4, vv);
+                        a5 = _mm512_mask_add_epi16(a5, *add_m[5].get_unchecked(j), a5, vv);
+                        a5 = _mm512_mask_sub_epi16(a5, *sub_m[5].get_unchecked(j), a5, vv);
+                        a6 = _mm512_mask_add_epi16(a6, *add_m[6].get_unchecked(j), a6, vv);
+                        a6 = _mm512_mask_sub_epi16(a6, *sub_m[6].get_unchecked(j), a6, vv);
+                        a7 = _mm512_mask_add_epi16(a7, *add_m[7].get_unchecked(j), a7, vv);
+                        a7 = _mm512_mask_sub_epi16(a7, *sub_m[7].get_unchecked(j), a7, vv);
+                    }
+                    let regs = [a0, a1, a2, a3, a4, a5, a6, a7];
+                    let mut tmp = [0i16; 32];
+                    for (wi, &reg) in regs.iter().enumerate() {
+                        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, reg);
+                        let base = wi * 32;
+                        for r in 0..32 {
+                            dst_out[base + r] += tmp[r] as i64;
+                        }
+                    }
+                } else {
+                    // `255 * 32768 = 8.36e6 << i32::MAX`: always fits in 16 ZMM i32 registers!
+                    let mut acc = [_mm512_setzero_si512(); 16];
+                    for j in 0..cur_len {
+                        let v = *sl.get_unchecked(j) as i32;
+                        if v == 0 {
+                            continue;
+                        }
+                        let vv = _mm512_set1_epi32(v);
+                        for wi in 0..8 {
+                            let am = *add_m[wi].get_unchecked(j);
+                            let sm = *sub_m[wi].get_unchecked(j);
+                            let lo = 2 * wi;
+                            acc[lo] = _mm512_mask_add_epi32(acc[lo], am as u16, acc[lo], vv);
+                            acc[lo] = _mm512_mask_sub_epi32(acc[lo], sm as u16, acc[lo], vv);
+                            let hi = lo + 1;
+                            acc[hi] =
+                                _mm512_mask_add_epi32(acc[hi], (am >> 16) as u16, acc[hi], vv);
+                            acc[hi] =
+                                _mm512_mask_sub_epi32(acc[hi], (sm >> 16) as u16, acc[hi], vv);
+                        }
+                    }
+                    let mut tmp = [0i32; 16];
+                    for (idx, &reg) in acc.iter().enumerate() {
+                        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, reg);
+                        let base = idx * 16;
+                        for r in 0..16 {
+                            dst_out[base + r] += tmp[r] as i64;
+                        }
+                    }
+                }
+            }
+            off += cur_len;
+        }
+    }
+}
+
 /// Helper: canonical `Q32` add on 8 `u64` lanes (`< Q32_P`).
 #[inline]
 #[target_feature(enable = "avx512f")]
