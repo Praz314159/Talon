@@ -129,6 +129,40 @@ pub unsafe fn gl_mac_slice_avx512(acc: &mut [u64], a: &[u64], b: &[u64]) {
     }
 }
 
+/// 8-wide AVX-512 4-way pointwise Goldilocks product `out_r[i] = gl_mul_nc(h[i], eq[r][i])`
+/// (shared load of `h[i]` across all 4 limbs for Peregrine `compute_h_tilde_from_hat`).
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn gl_mul4_slice_avx512(
+    h: &[u64],
+    e0: &[u64],
+    e1: &[u64],
+    e2: &[u64],
+    e3: &[u64],
+    o0: &mut [u64],
+    o1: &mut [u64],
+    o2: &mut [u64],
+    o3: &mut [u64],
+) {
+    let n = h.len();
+    debug_assert_eq!(n % 8, 0);
+    unsafe {
+        let mut i = 0usize;
+        while i < n {
+            let vh = _mm512_loadu_si512(h.as_ptr().add(i) as *const __m512i);
+            let v0 = _mm512_loadu_si512(e0.as_ptr().add(i) as *const __m512i);
+            let v1 = _mm512_loadu_si512(e1.as_ptr().add(i) as *const __m512i);
+            let v2 = _mm512_loadu_si512(e2.as_ptr().add(i) as *const __m512i);
+            let v3 = _mm512_loadu_si512(e3.as_ptr().add(i) as *const __m512i);
+            _mm512_storeu_si512(o0.as_mut_ptr().add(i) as *mut __m512i, gl_mul_nc_x8(vh, v0));
+            _mm512_storeu_si512(o1.as_mut_ptr().add(i) as *mut __m512i, gl_mul_nc_x8(vh, v1));
+            _mm512_storeu_si512(o2.as_mut_ptr().add(i) as *mut __m512i, gl_mul_nc_x8(vh, v2));
+            _mm512_storeu_si512(o3.as_mut_ptr().add(i) as *mut __m512i, gl_mul_nc_x8(vh, v3));
+            i += 8;
+        }
+    }
+}
+
 /// 8-wide AVX-512 Goldilocks 128-point negacyclic forward NTT!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn gl_ntt128_fwd_avx512(

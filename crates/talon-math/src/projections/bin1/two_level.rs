@@ -133,6 +133,53 @@ impl Bin1Proj2Level {
         let group_results: Vec<Vec<[i64; BIN1_OUT]>> = par_map_range(n_groups, |gid| {
             let b_start = gid * B;
             let b_cnt = (self.m_blks - b_start).min(B);
+            #[cfg(target_arch = "x86_64")]
+            if crate::arch::avx512::has_avx512_q64() {
+                let mut full_slices: Vec<&[i64]> = Vec::with_capacity(b_cnt);
+                let mut partial: Option<&[i64]> = None;
+                let mut zero_tail = 0usize;
+                for k in 0..b_cnt {
+                    let lo = (b_start + k) * n_in;
+                    if lo >= w.len() {
+                        zero_tail += 1;
+                    } else if lo + n_in <= w.len() {
+                        full_slices.push(&w[lo..lo + n_in]);
+                    } else {
+                        partial = Some(&w[lo..w.len()]);
+                    }
+                }
+                let mut out = Vec::with_capacity(b_cnt);
+                if !full_slices.is_empty() {
+                    let mut full_out = vec![[0i64; BIN1_OUT]; full_slices.len()];
+                    unsafe {
+                        crate::arch::avx512::x86::avx512_bin1_apply_blocks(
+                            k0,
+                            k1,
+                            0,
+                            &full_slices,
+                            &mut full_out,
+                        );
+                    }
+                    out.extend(full_out);
+                }
+                if let Some(p_sl) = partial {
+                    let mut p_out = [[0i64; BIN1_OUT]; 1];
+                    unsafe {
+                        crate::arch::avx512::x86::avx512_bin1_apply_blocks(
+                            k0,
+                            k1,
+                            0,
+                            &[p_sl],
+                            &mut p_out,
+                        );
+                    }
+                    out.push(p_out[0]);
+                }
+                for _ in 0..zero_tail {
+                    out.push([0i64; BIN1_OUT]);
+                }
+                return out;
+            }
             if b_cnt == B && (b_start + B) * n_in <= w.len() {
                 let ptrs: [&[i64]; B] = std::array::from_fn(|k| {
                     let lo = (b_start + k) * n_in;

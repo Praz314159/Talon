@@ -15,6 +15,7 @@ pub fn has_avx512_q64() -> bool {
             && std::arch::is_x86_feature_detected!("avx512dq")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("bmi2")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -563,6 +564,33 @@ mod tests {
             sh.squeeze(&mut exp);
             assert_eq!(d8[k], exp, "shake256_x8 lane {k} mismatch");
         }
+        // 1b. Multi-block shake256_x8_squeeze vs scalar Shake256 (73 B in -> 1000 B out)
+        let in73: [[u8; 73]; 8] = std::array::from_fn(|k| {
+            std::array::from_fn(|i| ((prng.next_u64() as usize + 7 * k + i) & 0xFF) as u8)
+        });
+        let in73_refs: [&[u8]; 8] = std::array::from_fn(|k| in73[k].as_slice());
+        let mut out_vecs: [Vec<u8>; 8] = std::array::from_fn(|_| vec![0u8; 1000]);
+        {
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut out_vecs;
+            let mut out_refs: [&mut [u8]; 8] = [
+                o0.as_mut_slice(),
+                o1.as_mut_slice(),
+                o2.as_mut_slice(),
+                o3.as_mut_slice(),
+                o4.as_mut_slice(),
+                o5.as_mut_slice(),
+                o6.as_mut_slice(),
+                o7.as_mut_slice(),
+            ];
+            unsafe { shake256_x8_squeeze(in73_refs, &mut out_refs) };
+        }
+        for k in 0..8 {
+            let mut sh = crate::transcript::Shake256::new();
+            sh.absorb(&in73[k]);
+            let mut exp = vec![0u8; 1000];
+            sh.squeeze(&mut exp);
+            assert_eq!(out_vecs[k], exp, "shake256_x8_squeeze lane {k} mismatch");
+        }
 
         // 2. Avx512FalconDotPlan vs exact scalar dot
         if super::has_avx512_ifma() {
@@ -579,5 +607,183 @@ mod tests {
             }
             assert_eq!(got, acc.finalize(), "Avx512FalconDotPlan mismatch");
         }
+
+        // 3. avx512_bin1_apply_blocks across all 3 magnitude paths (i16 <= 128, i32 <= 8e6, arbitrary i64)
+        let k0 = prng.next_u64();
+        let k1 = prng.next_u64();
+        let step = k1 | 1;
+        let len = 600usize; // spans >2 TILE=255 chunks!
+        let start = 37usize;
+        let b_small: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 257) as i64) - 128).collect();
+        let b_med: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 1_000_001) as i64) - 500_000).collect();
+        let b_big: Vec<i64> = (0..len).map(|_| ((prng.next_u64() % 1_000_000_000_000) as i64) - 500_000_000_000).collect();
+        let blocks = [b_small.as_slice(), b_med.as_slice(), b_big.as_slice()];
+        let mut got_b = [[0i64; 256]; 3];
+        unsafe { avx512_bin1_apply_blocks(k0, k1, start, &blocks, &mut got_b) };
+        for (bi, sl) in blocks.iter().enumerate() {
+            let mut exp = [0i64; 256];
+            for (j, &v) in sl.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                let x = start + j;
+                let lut = [0i64, v, -v, 0i64];
+                let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
+                for wi in 0..8 {
+                    let mut wd = crate::projections::bin1::Bin1Proj256::mix64(cur);
+                    cur = cur.wrapping_add(step);
+                    for r in 0..32 {
+                        exp[wi * 32 + r] += lut[(wd & 3) as usize];
+                        wd >>= 2;
+                    }
+                }
+            }
+            assert_eq!(got_b[bi], exp, "avx512_bin1_apply_blocks mismatch on block {bi}");
+        }
+
+        // 4. avx512_q32ext8_sc_eval, avx512_q32ext8_sc_fold_slice, and avx512_q32ext8_eval_row_slots
+        use crate::ring::r64_q32::{Q32Ext8, Q32_P};
+        let n_k0 = 64usize;
+        let ak0: Vec<Q32Ext8> = (0..n_k0)
+            .map(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) })
+            .collect();
+        let bk0: Vec<Q32Ext8> = (0..n_k0)
+            .map(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) })
+            .collect();
+        let (vg0, vg2) = unsafe { avx512_q32ext8_sc_eval(&ak0, &bk0, 0, n_k0 / 2) };
+        let (mut sg0, mut sg2) = (Q32Ext8::ZERO, Q32Ext8::ZERO);
+        for j in 0..(n_k0 / 2) {
+            let a0 = ak0[2 * j];
+            let a1 = ak0[2 * j + 1];
+            let b0 = bk0[2 * j];
+            let b1 = bk0[2 * j + 1];
+            sg0 = sg0.add(a0.mul(b0));
+            sg2 = sg2.add(a1.add(a1).sub(a0).mul(b1.add(b1).sub(b0)));
+        }
+        assert_eq!((vg0, vg2), (sg0, sg2), "avx512_q32ext8_sc_eval mismatch");
+
+        let rk0 = Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) };
+        let mut fk0 = vec![Q32Ext8::ZERO; n_k0 / 2];
+        unsafe { avx512_q32ext8_sc_fold_slice(&ak0, &mut fk0, 0, rk0) };
+        for j in 0..(n_k0 / 2) {
+            assert_eq!(fk0[j], ak0[2 * j].add(rk0.mul(ak0[2 * j + 1].sub(ak0[2 * j]))), "avx512_q32ext8_sc_fold_slice mismatch at {j}");
+        }
+
+        let a_row: Vec<[Q32Ext8; 8]> = (0..n_k0)
+            .map(|_| std::array::from_fn(|_| Q32Ext8 { c: std::array::from_fn(|_| (prng.next_u64() as u32) % Q32_P) }))
+            .collect();
+        let got_slots = unsafe { avx512_q32ext8_eval_row_slots(&ak0, &a_row) };
+        for s in 0..8 {
+            let mut exp = Q32Ext8::ZERO;
+            for j in 0..n_k0 {
+                exp = exp.add(ak0[j].mul(a_row[j][s]));
+            }
+            assert_eq!(got_slots[s], exp, "avx512_q32ext8_eval_row_slots mismatch at slot {s}");
+        }
+
+        // 5. Peregrine AVX-512 MSB-fold + Round-0/Round-k eval bit-exactness!
+        let rand_q = |p: &mut FastPrng| Q64Ext { c0: p.next_u64() % Q64_P, c1: p.next_u64() % Q64_P };
+        let s1_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
+        let s1_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
+        let s2_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
+        let s2_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 12289) as i64) - 6144).collect();
+        let k_0i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 2001) as i64) - 1000).collect();
+        let k_1i: Vec<i64> = (0..512).map(|_| ((prng.next_u64() % 2001) as i64) - 1000).collect();
+        let ht0: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let ht1: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let eqc: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let (gn0, gn2, gn3, gr0, gr2, gr3) = unsafe {
+            peregrine_round0_sig_eval_avx512(&s1_0i, &s1_1i, &s2_0i, &s2_1i, &k_0i, &k_1i, &ht0, &ht1, &eqc, 12289)
+        };
+        let (mut en0, mut en2, mut en3) = (0i128, 0i128, 0i128);
+        let (mut er0, mut er2, mut er3) = (
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+        );
+        for j in 0..512 {
+            let (u0, u1) = (s1_0i[j], s1_1i[j]);
+            let (u2, u3) = (2 * u1 - u0, 3 * u1 - 2 * u0);
+            let (v0, v1) = (s2_0i[j], s2_1i[j]);
+            let (v2, v3) = (2 * v1 - v0, 3 * v1 - 2 * v0);
+            en0 += (u0 * u0 + v0 * v0) as i128;
+            en2 += (u2 * u2 + v2 * v2) as i128;
+            en3 += (u3 * u3 + v3 * v3) as i128;
+            let (kv0, kv1) = (k_0i[j], k_1i[j]);
+            let (kv2, kv3) = (2 * kv1 - kv0, 3 * kv1 - 2 * kv0);
+            er0.add_scaled_i64(eqc[j], u0 - 12289 * kv0);
+            er2.add_scaled_i64(eqc[j], u2 - 12289 * kv2);
+            er3.add_scaled_i64(eqc[j], u3 - 12289 * kv3);
+            let dh = ht1[j].sub(ht0[j]);
+            let h2 = ht1[j].add(dh);
+            let h3 = h2.add(dh);
+            er0.add_scaled_i64(ht0[j], v0);
+            er2.add_scaled_i64(h2, v2);
+            er3.add_scaled_i64(h3, v3);
+        }
+        assert_eq!((gn0, gn2, gn3), (en0, en2, en3), "peregrine_round0_sig_eval norm mismatch");
+        assert_eq!((gr0, gr2, gr3), (er0.finalize(), er2.finalize(), er3.finalize()), "peregrine_round0_sig_eval ring mismatch");
+
+        let r_f = rand_q(&mut prng);
+        let mut s1_f = vec![Q64Ext::ZERO; 512];
+        unsafe { q64ext_msb_fold_i64_avx512(&s1_0i, &s1_1i, &mut s1_f, r_f) };
+        for j in 0..512 {
+            let exp = Q64Ext::from_i64(s1_0i[j]).add(r_f.scale_i64(s1_1i[j] - s1_0i[j]));
+            assert_eq!(s1_f[j], exp, "q64ext_msb_fold_i64 mismatch at {j}");
+        }
+        let mut ht_f = ht0.clone();
+        unsafe { q64ext_msb_fold_in_place_avx512(&mut ht_f, &ht1, r_f) };
+        for j in 0..512 {
+            assert_eq!(ht_f[j], ht0[j].add(r_f.mul(ht1[j].sub(ht0[j]))), "q64ext_msb_fold_in_place mismatch at {j}");
+        }
+
+        let s1_0q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let s1_1q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let s2_0q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let s2_1q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let k_0q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let k_1q: Vec<Q64Ext> = (0..512).map(|_| rand_q(&mut prng)).collect();
+        let got_k = unsafe {
+            peregrine_roundk_sig_eval_avx512(&s1_0q, &s1_1q, &s2_0q, &s2_1q, &k_0q, &k_1q, &ht0, &ht1, &eqc, 12289)
+        };
+        let (mut kn0, mut kn2, mut kn3, mut kr0, mut kr2, mut kr3) = (
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+            crate::field::q64::Q64ExtAcc::ZERO,
+        );
+        for j in 0..512 {
+            let du = s1_1q[j].sub(s1_0q[j]);
+            let u2 = s1_1q[j].add(du);
+            let u3 = u2.add(du);
+            let dv = s2_1q[j].sub(s2_0q[j]);
+            let v2 = s2_1q[j].add(dv);
+            let v3 = v2.add(dv);
+            kn0.add_mul(s1_0q[j], s1_0q[j]);
+            kn0.add_mul(s2_0q[j], s2_0q[j]);
+            kn2.add_mul(u2, u2);
+            kn2.add_mul(v2, v2);
+            kn3.add_mul(u3, u3);
+            kn3.add_mul(v3, v3);
+            let dk = k_1q[j].sub(k_0q[j]);
+            let k2 = k_1q[j].add(dk);
+            let k3 = k2.add(dk);
+            kr0.add_mul(eqc[j], s1_0q[j].sub(k_0q[j].scale_base(12289)));
+            kr2.add_mul(eqc[j], u2.sub(k2.scale_base(12289)));
+            kr3.add_mul(eqc[j], u3.sub(k3.scale_base(12289)));
+            let dh = ht1[j].sub(ht0[j]);
+            let h2 = ht1[j].add(dh);
+            let h3 = h2.add(dh);
+            kr0.add_mul(ht0[j], s2_0q[j]);
+            kr2.add_mul(h2, v2);
+            kr3.add_mul(h3, v3);
+        }
+        assert_eq!(
+            got_k,
+            (kn0.finalize(), kn2.finalize(), kn3.finalize(), kr0.finalize(), kr2.finalize(), kr3.finalize()),
+            "peregrine_roundk_sig_eval mismatch"
+        );
     }
 }

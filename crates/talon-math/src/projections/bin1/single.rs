@@ -109,6 +109,20 @@ impl Bin1Proj256 {
 
         let run_range = |lo: usize, hi: usize| -> [i64; BIN1_OUT] {
             let mut loc = [0i64; BIN1_OUT];
+            #[cfg(target_arch = "x86_64")]
+            if crate::arch::avx512::has_avx512_q64() {
+                let mut out_arr = [loc];
+                unsafe {
+                    crate::arch::avx512::x86::avx512_bin1_apply_blocks(
+                        k0,
+                        k1,
+                        lo,
+                        &[&w[lo..hi]],
+                        &mut out_arr,
+                    );
+                }
+                return out_arr[0];
+            }
             let step = k1 | 1;
             for x in lo..hi {
                 let v = w[x];
@@ -500,8 +514,22 @@ impl Bin1Proj256 {
     pub fn apply_i64_serial(&self, w: &[i64]) -> [i64; BIN1_OUT] {
         let n = self.active_len.min(w.len());
         let (k0, k1) = self.keys();
-        let step = k1 | 1;
         let mut loc = [0i64; BIN1_OUT];
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() {
+            let mut out_arr = [loc];
+            unsafe {
+                crate::arch::avx512::x86::avx512_bin1_apply_blocks(
+                    k0,
+                    k1,
+                    0,
+                    &[&w[..n]],
+                    &mut out_arr,
+                );
+            }
+            return out_arr[0];
+        }
+        let step = k1 | 1;
         for x in 0..n {
             let v = w[x];
             if v == 0 {

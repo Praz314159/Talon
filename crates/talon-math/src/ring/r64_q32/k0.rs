@@ -365,7 +365,57 @@ pub fn prove_deg2_k0(
     let mu = n.trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(mu);
     let mut rs = Vec::with_capacity(mu);
+    let mut a_buf = vec![Q32Ext8::ZERO; n / 2];
+    let mut b_buf = vec![Q32Ext8::ZERO; n / 2];
     let mut cur = n;
+
+    let eval_range = |a_sl: &[Q32Ext8], b_sl: &[Q32Ext8], lo: usize, hi: usize| -> (Q32Ext8, Q32Ext8) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() && hi.saturating_sub(lo) >= 16 {
+            let mut t0 = Q32Ext8::ZERO;
+            let mut t2 = Q32Ext8::ZERO;
+            let mut p = lo;
+            while p < hi {
+                let end = (p + 2_000_000).min(hi);
+                let (p0, p2) = unsafe {
+                    crate::arch::avx512::x86::avx512_q32ext8_sc_eval(a_sl, b_sl, p, end)
+                };
+                t0 = t0.add(p0);
+                t2 = t2.add(p2);
+                p = end;
+            }
+            return (t0, t2);
+        }
+        let mut l0 = Q32Ext8::ZERO;
+        let mut l2 = Q32Ext8::ZERO;
+        for j in lo..hi {
+            let a0 = a_sl[2 * j];
+            let a1 = a_sl[2 * j + 1];
+            let b0 = b_sl[2 * j];
+            let b1 = b_sl[2 * j + 1];
+            l0 = l0.add(a0.mul(b0));
+            let a2 = a1.add(a1).sub(a0);
+            let b2 = b1.add(b1).sub(b0);
+            l2 = l2.add(a2.mul(b2));
+        }
+        (l0, l2)
+    };
+
+    let fold_chunk = |src: &[Q32Ext8], dst: &mut [Q32Ext8], base: usize, ri: Q32Ext8| {
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::avx512::has_avx512_q64() && dst.len() >= 16 {
+            unsafe {
+                crate::arch::avx512::x86::avx512_q32ext8_sc_fold_slice(src, dst, base, ri);
+            }
+            return;
+        }
+        for (k, slot) in dst.iter_mut().enumerate() {
+            let j = base + k;
+            let x0 = src[2 * j];
+            *slot = x0.add(ri.mul(src[2 * j + 1].sub(x0)));
+        }
+    };
+
     for _ in 0..mu {
         let half = cur / 2;
         let (s0, s2) = if half >= 2048 && num_threads() > 1 {
@@ -374,19 +424,7 @@ pub fn prove_deg2_k0(
             let parts: Vec<(Q32Ext8, Q32Ext8)> = par_map_range(chunks, |cid| {
                 let lo = cid * csz;
                 let hi = (lo + csz).min(half);
-                let mut l0 = Q32Ext8::ZERO;
-                let mut l2 = Q32Ext8::ZERO;
-                for j in lo..hi {
-                    let a0 = a[2 * j];
-                    let a1 = a[2 * j + 1];
-                    let b0 = b[2 * j];
-                    let b1 = b[2 * j + 1];
-                    l0 = l0.add(a0.mul(b0));
-                    let a2 = a1.add(a1).sub(a0);
-                    let b2 = b1.add(b1).sub(b0);
-                    l2 = l2.add(a2.mul(b2));
-                }
-                (l0, l2)
+                eval_range(&a, &b, lo, hi)
             });
             let mut t0 = Q32Ext8::ZERO;
             let mut t2 = Q32Ext8::ZERO;
@@ -396,19 +434,7 @@ pub fn prove_deg2_k0(
             }
             (t0, t2)
         } else {
-            let mut t0 = Q32Ext8::ZERO;
-            let mut t2 = Q32Ext8::ZERO;
-            for j in 0..half {
-                let a0 = a[2 * j];
-                let a1 = a[2 * j + 1];
-                let b0 = b[2 * j];
-                let b1 = b[2 * j + 1];
-                t0 = t0.add(a0.mul(b0));
-                let a2 = a1.add(a1).sub(a0);
-                let b2 = b1.add(b1).sub(b0);
-                t2 = t2.add(a2.mul(b2));
-            }
-            (t0, t2)
+            eval_range(&a, &b, 0, half)
         };
         s0.absorb_into(label, tr);
         s2.absorb_into(label, tr);
@@ -417,35 +443,19 @@ pub fn prove_deg2_k0(
         rs.push(ri);
 
         if half >= 2048 && num_threads() > 1 {
-            let mut a_next = vec![Q32Ext8::ZERO; half];
-            let mut b_next = vec![Q32Ext8::ZERO; half];
             let csz = (half / num_threads()).max(512);
-            par_for_chunks_mut(&mut a_next, csz, |cid, dst| {
-                let base = cid * csz;
-                for (k, slot) in dst.iter_mut().enumerate() {
-                    let j = base + k;
-                    let a0 = a[2 * j];
-                    *slot = a0.add(ri.mul(a[2 * j + 1].sub(a0)));
-                }
+            par_for_chunks_mut(&mut a_buf[..half], csz, |cid, dst| {
+                fold_chunk(&a, dst, cid * csz, ri);
             });
-            par_for_chunks_mut(&mut b_next, csz, |cid, dst| {
-                let base = cid * csz;
-                for (k, slot) in dst.iter_mut().enumerate() {
-                    let j = base + k;
-                    let b0 = b[2 * j];
-                    *slot = b0.add(ri.mul(b[2 * j + 1].sub(b0)));
-                }
+            par_for_chunks_mut(&mut b_buf[..half], csz, |cid, dst| {
+                fold_chunk(&b, dst, cid * csz, ri);
             });
-            a = a_next;
-            b = b_next;
         } else {
-            for j in 0..half {
-                let a0 = a[2 * j];
-                a[j] = a0.add(ri.mul(a[2 * j + 1].sub(a0)));
-                let b0 = b[2 * j];
-                b[j] = b0.add(ri.mul(b[2 * j + 1].sub(b0)));
-            }
+            fold_chunk(&a, &mut a_buf[..half], 0, ri);
+            fold_chunk(&b, &mut b_buf[..half], 0, ri);
         }
+        std::mem::swap(&mut a, &mut a_buf);
+        std::mem::swap(&mut b, &mut b_buf);
         cur = half;
     }
     a[0].absorb_into(label, tr);

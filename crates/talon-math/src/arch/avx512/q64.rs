@@ -1567,3 +1567,309 @@ pub unsafe fn q64ext_axpy_slice_avx512(acc: &mut [Q64Ext], s: Q64Ext, x: &[Q64Ex
         }
     }
 }
+
+/// 8-wide AVX-512 in-place MSB fold: `lo[i] <- lo[i] + r * (hi[i] - lo[i])`!
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64ext_msb_fold_in_place_avx512(lo: &mut [Q64Ext], hi: &[Q64Ext], r: Q64Ext) {
+    debug_assert_eq!(lo.len(), hi.len());
+    unsafe {
+        let r0 = _mm512_set1_epi64(r.c0 as i64);
+        let r1 = _mm512_set1_epi64(r.c1 as i64);
+        let lp = lo.as_mut_ptr();
+        let hp = hi.as_ptr();
+        let n8 = lo.len() & !7;
+        let mut i = 0usize;
+        while i < n8 {
+            let (a0, a1) = load8_q64ext_soa(lp.add(i));
+            let (b0, b1) = load8_q64ext_soa(hp.add(i));
+            let (p0, p1) = q64ext_mul_x8(r0, r1, q64_sub_x8(b0, a0), q64_sub_x8(b1, a1));
+            store8_q64ext_soa(lp.add(i), q64_add_x8(a0, p0), q64_add_x8(a1, p1));
+            i += 8;
+        }
+        while i < lo.len() {
+            let a = lo[i];
+            lo[i] = a.add(r.mul(hi[i].sub(a)));
+            i += 1;
+        }
+    }
+}
+
+/// 8-wide AVX-512 Round-0 MSB fold from `i64` (`|v| < 2^60`): `dst[i] = lo[i] + r * (hi[i] - lo[i])`!
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64ext_msb_fold_i64_avx512(lo: &[i64], hi: &[i64], dst: &mut [Q64Ext], r: Q64Ext) {
+    debug_assert_eq!(lo.len(), hi.len());
+    debug_assert_eq!(lo.len(), dst.len());
+    unsafe {
+        let r0 = _mm512_set1_epi64(r.c0 as i64);
+        let r1 = _mm512_set1_epi64(r.c1 as i64);
+        let lp = lo.as_ptr();
+        let hp = hi.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let n8 = lo.len() & !7;
+        let mut i = 0usize;
+        while i < n8 {
+            let va_i = _mm512_loadu_si512(lp.add(i) as *const __m512i);
+            let vb_i = _mm512_loadu_si512(hp.add(i) as *const __m512i);
+            let vd_q = q64_from_i64_x8(_mm512_sub_epi64(vb_i, va_i));
+            let va_q = q64_from_i64_x8(va_i);
+            let p0 = q64_mul_x8(r0, vd_q);
+            let p1 = q64_mul_x8(r1, vd_q);
+            store8_q64ext_soa(dp.add(i), q64_add_x8(va_q, p0), p1);
+            i += 8;
+        }
+        while i < lo.len() {
+            let a = lo[i];
+            let d = hi[i] - a;
+            let rd = r.scale_i64(d);
+            dst[i] = Q64Ext {
+                c0: crate::field::q64::q_add(crate::field::q64::q_from_i64(a), rd.c0),
+                c1: rd.c1,
+            };
+            i += 1;
+        }
+    }
+}
+
+/// 8-wide AVX-512 Peregrine PIOP Round-0 signature-pair inner loop over 512 coefficients (`i64` witnesses):
+/// returns `(n0, n2, n3, r0, r2, r3)` where `n_t = sum_j (s1_t^2 + s2_t^2)` and
+/// `r_t = sum_j (eq_rcoef[j]*(s1_t - q*k_t) + ht_t[j]*s2_t)`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn peregrine_round0_sig_eval_avx512(
+    s1_0: &[i64],
+    s1_1: &[i64],
+    s2_0: &[i64],
+    s2_1: &[i64],
+    k_0: &[i64],
+    k_1: &[i64],
+    ht_0: &[Q64Ext],
+    ht_1: &[Q64Ext],
+    eq_rcoef: &[Q64Ext],
+    falcon_q: i64,
+) -> (i128, i128, i128, Q64Ext, Q64Ext, Q64Ext) {
+    debug_assert_eq!(s1_0.len(), 512);
+    unsafe {
+        let vfq = _mm512_set1_epi64(falcon_q);
+        let mut vn0 = _mm512_setzero_si512();
+        let mut vn2 = _mm512_setzero_si512();
+        let mut vn3 = _mm512_setzero_si512();
+        let mut r0_c0 = _mm512_setzero_si512();
+        let mut r0_c1 = _mm512_setzero_si512();
+        let mut r2_c0 = _mm512_setzero_si512();
+        let mut r2_c1 = _mm512_setzero_si512();
+        let mut r3_c0 = _mm512_setzero_si512();
+        let mut r3_c1 = _mm512_setzero_si512();
+
+        let mut j = 0usize;
+        while j < 512 {
+            let u0 = _mm512_loadu_si512(s1_0.as_ptr().add(j) as *const __m512i);
+            let u1 = _mm512_loadu_si512(s1_1.as_ptr().add(j) as *const __m512i);
+            let du = _mm512_sub_epi64(u1, u0);
+            let u2 = _mm512_add_epi64(u1, du);
+            let u3 = _mm512_add_epi64(u2, du);
+
+            let v0 = _mm512_loadu_si512(s2_0.as_ptr().add(j) as *const __m512i);
+            let v1 = _mm512_loadu_si512(s2_1.as_ptr().add(j) as *const __m512i);
+            let dv = _mm512_sub_epi64(v1, v0);
+            let v2 = _mm512_add_epi64(v1, dv);
+            let v3 = _mm512_add_epi64(v2, dv);
+
+            vn0 = _mm512_add_epi64(
+                vn0,
+                _mm512_add_epi64(_mm512_mullo_epi64(u0, u0), _mm512_mullo_epi64(v0, v0)),
+            );
+            vn2 = _mm512_add_epi64(
+                vn2,
+                _mm512_add_epi64(_mm512_mullo_epi64(u2, u2), _mm512_mullo_epi64(v2, v2)),
+            );
+            vn3 = _mm512_add_epi64(
+                vn3,
+                _mm512_add_epi64(_mm512_mullo_epi64(u3, u3), _mm512_mullo_epi64(v3, v3)),
+            );
+
+            let kv0 = _mm512_loadu_si512(k_0.as_ptr().add(j) as *const __m512i);
+            let kv1 = _mm512_loadu_si512(k_1.as_ptr().add(j) as *const __m512i);
+            let dkv = _mm512_sub_epi64(kv1, kv0);
+            let kv2 = _mm512_add_epi64(kv1, dkv);
+            let kv3 = _mm512_add_epi64(kv2, dkv);
+
+            let lin0 = q64_from_i64_x8(_mm512_sub_epi64(u0, _mm512_mullo_epi64(vfq, kv0)));
+            let lin2 = q64_from_i64_x8(_mm512_sub_epi64(u2, _mm512_mullo_epi64(vfq, kv2)));
+            let lin3 = q64_from_i64_x8(_mm512_sub_epi64(u3, _mm512_mullo_epi64(vfq, kv3)));
+            let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
+
+            let v0q = q64_from_i64_x8(v0);
+            let v2q = q64_from_i64_x8(v2);
+            let v3q = q64_from_i64_x8(v3);
+            let (h0_0, h0_1) = load8_q64ext_soa(ht_0.as_ptr().add(j));
+            let (h1_0, h1_1) = load8_q64ext_soa(ht_1.as_ptr().add(j));
+            let dh0 = q64_sub_x8(h1_0, h0_0);
+            let dh1 = q64_sub_x8(h1_1, h0_1);
+            let h2_0 = q64_add_x8(h1_0, dh0);
+            let h2_1 = q64_add_x8(h1_1, dh1);
+            let h3_0 = q64_add_x8(h2_0, dh0);
+            let h3_1 = q64_add_x8(h2_1, dh1);
+
+            r0_c0 = q64_add_x8(r0_c0, q64_add_x8(q64_mul_x8(ec0, lin0), q64_mul_x8(h0_0, v0q)));
+            r0_c1 = q64_add_x8(r0_c1, q64_add_x8(q64_mul_x8(ec1, lin0), q64_mul_x8(h0_1, v0q)));
+            r2_c0 = q64_add_x8(r2_c0, q64_add_x8(q64_mul_x8(ec0, lin2), q64_mul_x8(h2_0, v2q)));
+            r2_c1 = q64_add_x8(r2_c1, q64_add_x8(q64_mul_x8(ec1, lin2), q64_mul_x8(h2_1, v2q)));
+            r3_c0 = q64_add_x8(r3_c0, q64_add_x8(q64_mul_x8(ec0, lin3), q64_mul_x8(h3_0, v3q)));
+            r3_c1 = q64_add_x8(r3_c1, q64_add_x8(q64_mul_x8(ec1, lin3), q64_mul_x8(h3_1, v3q)));
+            j += 8;
+        }
+
+        let mut b_n0 = [0i64; 8];
+        let mut b_n2 = [0i64; 8];
+        let mut b_n3 = [0i64; 8];
+        _mm512_storeu_si512(b_n0.as_mut_ptr() as *mut __m512i, vn0);
+        _mm512_storeu_si512(b_n2.as_mut_ptr() as *mut __m512i, vn2);
+        _mm512_storeu_si512(b_n3.as_mut_ptr() as *mut __m512i, vn3);
+        let n0: i128 = b_n0.iter().map(|&x| x as i128).sum();
+        let n2: i128 = b_n2.iter().map(|&x| x as i128).sum();
+        let n3: i128 = b_n3.iter().map(|&x| x as i128).sum();
+        let r0 = Q64Ext {
+            c0: hsum_q64_x8(r0_c0),
+            c1: hsum_q64_x8(r0_c1),
+        };
+        let r2 = Q64Ext {
+            c0: hsum_q64_x8(r2_c0),
+            c1: hsum_q64_x8(r2_c1),
+        };
+        let r3 = Q64Ext {
+            c0: hsum_q64_x8(r3_c0),
+            c1: hsum_q64_x8(r3_c1),
+        };
+        (n0, n2, n3, r0, r2, r3)
+    }
+}
+
+/// 8-wide AVX-512 Peregrine PIOP Round-k (`k >= 1`) signature-pair inner loop over 512 `Q64Ext`s:
+/// returns `(n0, n2, n3, r0, r2, r3)` bit-identical to the scalar loop.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn peregrine_roundk_sig_eval_avx512(
+    s1_0: &[Q64Ext],
+    s1_1: &[Q64Ext],
+    s2_0: &[Q64Ext],
+    s2_1: &[Q64Ext],
+    k_0: &[Q64Ext],
+    k_1: &[Q64Ext],
+    ht_0: &[Q64Ext],
+    ht_1: &[Q64Ext],
+    eq_rcoef: &[Q64Ext],
+    falcon_q: u64,
+) -> (Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext, Q64Ext) {
+    debug_assert_eq!(s1_0.len(), 512);
+    unsafe {
+        let vfq = _mm512_set1_epi64(falcon_q as i64);
+        let mut n0_0 = _mm512_setzero_si512();
+        let mut n0_1 = _mm512_setzero_si512();
+        let mut n2_0 = _mm512_setzero_si512();
+        let mut n2_1 = _mm512_setzero_si512();
+        let mut n3_0 = _mm512_setzero_si512();
+        let mut n3_1 = _mm512_setzero_si512();
+        let mut r0_0 = _mm512_setzero_si512();
+        let mut r0_1 = _mm512_setzero_si512();
+        let mut r2_0 = _mm512_setzero_si512();
+        let mut r2_1 = _mm512_setzero_si512();
+        let mut r3_0 = _mm512_setzero_si512();
+        let mut r3_1 = _mm512_setzero_si512();
+
+        // Fast squaring in F_q[u]/(u^2 - 2): (a0 + a1*u)^2 = (a0^2 + 2*a1^2) + (2*a0*a1)*u (3 muls -> 2? Still 3 muls: a0^2, a1^2, a0*a1, 1 fewer add!)
+        macro_rules! sq_add {
+            ($acc0:expr, $acc1:expr, $x0:expr, $x1:expr) => {{
+                let x0sq = q64_mul_x8($x0, $x0);
+                let x1sq = q64_mul_x8($x1, $x1);
+                let x01 = q64_mul_x8($x0, $x1);
+                $acc0 = q64_add_x8($acc0, q64_add_x8(x0sq, q64_add_x8(x1sq, x1sq)));
+                $acc1 = q64_add_x8($acc1, q64_add_x8(x01, x01));
+            }};
+        }
+
+        let mut j = 0usize;
+        while j < 512 {
+            let (u0_0, u0_1) = load8_q64ext_soa(s1_0.as_ptr().add(j));
+            let (u1_0, u1_1) = load8_q64ext_soa(s1_1.as_ptr().add(j));
+            let du0 = q64_sub_x8(u1_0, u0_0);
+            let du1 = q64_sub_x8(u1_1, u0_1);
+            let u2_0 = q64_add_x8(u1_0, du0);
+            let u2_1 = q64_add_x8(u1_1, du1);
+            let u3_0 = q64_add_x8(u2_0, du0);
+            let u3_1 = q64_add_x8(u2_1, du1);
+
+            let (v0_0, v0_1) = load8_q64ext_soa(s2_0.as_ptr().add(j));
+            let (v1_0, v1_1) = load8_q64ext_soa(s2_1.as_ptr().add(j));
+            let dv0 = q64_sub_x8(v1_0, v0_0);
+            let dv1 = q64_sub_x8(v1_1, v0_1);
+            let v2_0 = q64_add_x8(v1_0, dv0);
+            let v2_1 = q64_add_x8(v1_1, dv1);
+            let v3_0 = q64_add_x8(v2_0, dv0);
+            let v3_1 = q64_add_x8(v2_1, dv1);
+
+            sq_add!(n0_0, n0_1, u0_0, u0_1);
+            sq_add!(n0_0, n0_1, v0_0, v0_1);
+            sq_add!(n2_0, n2_1, u2_0, u2_1);
+            sq_add!(n2_0, n2_1, v2_0, v2_1);
+            sq_add!(n3_0, n3_1, u3_0, u3_1);
+            sq_add!(n3_0, n3_1, v3_0, v3_1);
+
+            let (k0_0, k0_1) = load8_q64ext_soa(k_0.as_ptr().add(j));
+            let (k1_0, k1_1) = load8_q64ext_soa(k_1.as_ptr().add(j));
+            let dk0 = q64_sub_x8(k1_0, k0_0);
+            let dk1 = q64_sub_x8(k1_1, k0_1);
+            let k2_0 = q64_add_x8(k1_0, dk0);
+            let k2_1 = q64_add_x8(k1_1, dk1);
+            let k3_0 = q64_add_x8(k2_0, dk0);
+            let k3_1 = q64_add_x8(k2_1, dk1);
+
+            let (ec0, ec1) = load8_q64ext_soa(eq_rcoef.as_ptr().add(j));
+            let lin0_0 = q64_sub_x8(u0_0, q64_mul_x8(k0_0, vfq));
+            let lin0_1 = q64_sub_x8(u0_1, q64_mul_x8(k0_1, vfq));
+            let lin2_0 = q64_sub_x8(u2_0, q64_mul_x8(k2_0, vfq));
+            let lin2_1 = q64_sub_x8(u2_1, q64_mul_x8(k2_1, vfq));
+            let lin3_0 = q64_sub_x8(u3_0, q64_mul_x8(k3_0, vfq));
+            let lin3_1 = q64_sub_x8(u3_1, q64_mul_x8(k3_1, vfq));
+
+            let (p0, p1) = q64ext_mul_x8(ec0, ec1, lin0_0, lin0_1);
+            r0_0 = q64_add_x8(r0_0, p0);
+            r0_1 = q64_add_x8(r0_1, p1);
+            let (p0, p1) = q64ext_mul_x8(ec0, ec1, lin2_0, lin2_1);
+            r2_0 = q64_add_x8(r2_0, p0);
+            r2_1 = q64_add_x8(r2_1, p1);
+            let (p0, p1) = q64ext_mul_x8(ec0, ec1, lin3_0, lin3_1);
+            r3_0 = q64_add_x8(r3_0, p0);
+            r3_1 = q64_add_x8(r3_1, p1);
+
+            let (h0_0, h0_1) = load8_q64ext_soa(ht_0.as_ptr().add(j));
+            let (h1_0, h1_1) = load8_q64ext_soa(ht_1.as_ptr().add(j));
+            let dh0 = q64_sub_x8(h1_0, h0_0);
+            let dh1 = q64_sub_x8(h1_1, h0_1);
+            let h2_0 = q64_add_x8(h1_0, dh0);
+            let h2_1 = q64_add_x8(h1_1, dh1);
+            let h3_0 = q64_add_x8(h2_0, dh0);
+            let h3_1 = q64_add_x8(h2_1, dh1);
+
+            let (p0, p1) = q64ext_mul_x8(h0_0, h0_1, v0_0, v0_1);
+            r0_0 = q64_add_x8(r0_0, p0);
+            r0_1 = q64_add_x8(r0_1, p1);
+            let (p0, p1) = q64ext_mul_x8(h2_0, h2_1, v2_0, v2_1);
+            r2_0 = q64_add_x8(r2_0, p0);
+            r2_1 = q64_add_x8(r2_1, p1);
+            let (p0, p1) = q64ext_mul_x8(h3_0, h3_1, v3_0, v3_1);
+            r3_0 = q64_add_x8(r3_0, p0);
+            r3_1 = q64_add_x8(r3_1, p1);
+
+            j += 8;
+        }
+
+        (
+            Q64Ext { c0: hsum_q64_x8(n0_0), c1: hsum_q64_x8(n0_1) },
+            Q64Ext { c0: hsum_q64_x8(n2_0), c1: hsum_q64_x8(n2_1) },
+            Q64Ext { c0: hsum_q64_x8(n3_0), c1: hsum_q64_x8(n3_1) },
+            Q64Ext { c0: hsum_q64_x8(r0_0), c1: hsum_q64_x8(r0_1) },
+            Q64Ext { c0: hsum_q64_x8(r2_0), c1: hsum_q64_x8(r2_1) },
+            Q64Ext { c0: hsum_q64_x8(r3_0), c1: hsum_q64_x8(r3_1) },
+        )
+    }
+}
