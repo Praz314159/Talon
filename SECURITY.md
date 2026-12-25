@@ -4,37 +4,33 @@
 
 **Talon** is open-source cryptographic research software accompanying *Birds of a Feather Fold Together*. It has **not** yet undergone an independent third-party security audit and **must not be used in production** to protect real funds or consensus-critical systems.
 
-We maintain a transparent, standardized internal audit log in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) recording every confirmed finding (23/23 verified fixed), its exploit vector, remediation commit(s), and adversarial regression tests.
+Because Talon is open-source research software, we handle security and soundness findings **transparently in the open**. All internal findings (23/23 verified fixed) and future external findings are tracked in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
 
 ---
 
-## Reporting a Vulnerability
+## Reporting a Security or Soundness Finding
 
-If you discover a cryptographic soundness bug, forgery vector, parameter-sizing error, consensus split, arithmetic overflow, or canonical wire-parsing vulnerability in Talon or its adapters:
+If you find a cryptographic soundness bug, forgery vector, parameter-sizing error, cross-ISA consensus split, arithmetic overflow, or canonical wire-parsing bug:
 
-1. **Do not open a public GitHub issue or pull request** for an unpatched vulnerability.
-2. Report it privately using either:
-   - **GitHub Private Vulnerability Reporting** via the repository's **Security → Advisories → Report a vulnerability** flow, or
-   - Direct email to **Prashanth Ramakrishna** at [`Prashanth@strobe.org`](mailto:Prashanth@strobe.org).
-3. Include enough detail to reproduce the issue quickly:
-   - Affected repository, crate, file path, line numbers, and commit SHA.
-   - A minimal proof-of-concept, forged payload, or concrete attack description.
-   - Expected vs. observed prover/verifier behavior (and CPU architecture if SIMD-specific).
-
-### Response & Coordinated Disclosure
-
-- **Acknowledgement:** within **48 hours** of receipt.
-- **Initial triage & severity assessment:** within **7 days**.
-- **Remediation & disclosure:** once a fix and an adversarial regression test are merged and verified across scalar, ARM64 NEON, and x86\_64 AVX-512 builds, we will coordinate public disclosure and log the finding in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) under an external ID (`EXT-YYYY-NNN`), with reporter attribution if desired.
+1. **Open a public GitHub Issue** using the **[Security / Soundness Finding](.github/ISSUE_TEMPLATE/security_finding.yml)** template (`[Security]: <short title>`, label `security`).
+2. Include the following structured fields so the issue can be reproduced and logged cleanly:
+   - **Proposed Severity:** `Critical`, `High`, `Medium`, or `Low` (see [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md#severity-scale)).
+   - **Affected Component(s):** crate(s), adapter(s), `talon-lean` module, or paper section.
+   - **Commit SHA & Location:** exact commit hash, file path(s), and line numbers.
+   - **Vulnerability & Exploit Vector:** root cause and concrete attack or invariant bypass.
+   - **Minimal Reproduction / PoC:** failing unit test, minimal Rust snippet, forged payload, or exact commands (note CPU architecture if SIMD-specific).
+   - **Expected vs. Observed Behavior:** what the verifier or estimator should reject vs. what it currently accepts.
+   - **Suggested Remediation *(optional)*:** proposed fix or Lean/paper adjustment.
 
 ---
 
-## How Findings Are Tracked
+## Triage & Audit Lifecycle
 
-Every confirmed security finding—whether found internally or reported externally—is logged in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) following the standardized schema and status lifecycle defined there:
+Once an issue is opened, it follows the standardized lifecycle documented in [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md#audit-logging-standard--lifecycle):
 
-- **Lifecycle:** `Open` → `In Progress` → `Fixed` → `Verified`.
-- **Closure bar:** No finding is marked **`Verified`** until (1) the patch commit is merged, (2) a targeted adversarial regression test rejects the exploit in both debug and release modes across supported architectures, and (3) any affected formal bounds in [`talon-lean`](https://github.com/Praz314159/talon-lean) or the paper are brought into sync.
+1. **Confirmation & Logging (`Open`):** Confirmed findings are assigned the next external canonical ID (`EXT-YYYY-NNN`) and added to [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) linking back to the GitHub issue (with reporter attribution).
+2. **Remediation (`In Progress` → `Fixed`):** The fix PR references the finding ID and includes a targeted adversarial regression test demonstrating rejection of the concrete exploit (not just random bit-flips).
+3. **Closure (`Verified`):** A finding is marked **`Verified`** and its GitHub issue closed only after the fix commit is merged, the adversarial regression test passes in debug and release builds across ARM64 NEON and x86\_64 AVX-512, and any affected bounds in [`talon-lean`](https://github.com/Praz314159/talon-lean) or the paper are synced.
 
 ---
 

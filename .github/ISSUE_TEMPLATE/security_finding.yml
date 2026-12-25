@@ -1,0 +1,82 @@
+name: Security / Soundness Finding
+description: Report a cryptographic soundness bug, forgery vector, parameter error, overflow, or wire-codec vulnerability in Talon.
+title: "[Security]: "
+labels: ["security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Talon** is open-source cryptographic research software. Security and soundness findings are reported and resolved transparently in public issues, then logged in [`SECURITY_AUDIT.md`](../../blob/main/SECURITY_AUDIT.md) under a canonical `EXT-YYYY-NNN` ID once confirmed.
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Proposed Severity
+      description: See SECURITY_AUDIT.md for severity definitions.
+      options:
+        - Critical (soundness break, forgery, or arithmetic wraparound bypassing verification)
+        - High (security-bit erosion, assumption leakage, cross-ISA divergence, or verifier skip)
+        - Medium (defense-in-depth, wire malleability/DoS, transcript domain separation)
+        - Low (edge-case arithmetic, minor bias, defensive check, or documentation mismatch)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      multiple: true
+      options:
+        - talon-math
+        - kestrel-pcs
+        - kestrel-bin
+        - peregrine
+        - talon-bench
+        - talon-lean
+        - jolt-kestrel / aerie-kestrel
+        - Paper / Specification
+    validations:
+      required: true
+
+  - type: input
+    id: location
+    attributes:
+      label: Commit SHA & File Location(s)
+      description: Exact commit hash and file path(s) / line numbers where the issue occurs.
+      placeholder: "e.g., f302fc5 — crates/kestrel-pcs/src/engine/verify.rs:199"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Vulnerability & Exploit Vector
+      description: Describe the root cause and concrete attack / forgery / bypass mechanism.
+      placeholder: "Explain what invariant fails and how an adversary exploits it..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Proof of Concept / Reproduction
+      description: Provide a failing test, minimal Rust snippet, forged payload, or exact commands (include CPU architecture if SIMD-specific).
+      render: rust
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Observed Behavior
+      description: What should the verifier / parameter estimator do, and what does it currently do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested Remediation (Optional)
+      description: Optional notes on a fix, parameter adjustment, or corresponding Lean 4 theorem update.
+    validations:
+      required: false

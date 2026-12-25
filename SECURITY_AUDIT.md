@@ -10,7 +10,7 @@
 
 > **Scope & Architectural Note:** None of the findings logged below stem from theoretical flaws in Kestrel's design (CLT-free modular Kane–Nelson / $`\mathrm{Bin}_1`$ projections, non-circular $`\Pi_{\mathrm{reset}}`$ denominator resets, flat unstructured $`\mathsf{MSIS}`$ + ROM commitments, decoupled `Fanned` / `Tucked` tails, or the `Peregrine` / `KestrelBin` algebraic reductions). Every finding was a concrete implementation bug, missing verifier check, or protocol-specification omission, and every one has been patched and covered by regression tests.
 >
-> **Found a new security issue?** Do **not** open a public issue. Follow the private disclosure instructions in [`SECURITY.md`](SECURITY.md).
+> **Found a new security or soundness issue?** Open a public GitHub Issue using the **[Security / Soundness Finding](.github/ISSUE_TEMPLATE/security_finding.yml)** template (see [`SECURITY.md`](SECURITY.md)). Confirmed reports are assigned an `EXT-YYYY-NNN` ID and tracked here through `Verified`.
 
 ---
 
@@ -20,7 +20,7 @@ All internal audit findings and confirmed external vulnerability reports are tra
 
 ### Finding IDs
 - **Internal audit findings:** `CRIT-N`, `HIGH-N`, `MED-N`, `LOW-N` (sequential within severity).
-- **External vulnerability reports:** `EXT-YYYY-NNN` (assigned upon confirmation via [`SECURITY.md`](SECURITY.md), with optional reporter credit).
+- **External vulnerability reports:** `EXT-YYYY-NNN` (assigned upon confirmation of a public GitHub Issue filed via [`.github/ISSUE_TEMPLATE/security_finding.yml`](.github/ISSUE_TEMPLATE/security_finding.yml) / [`SECURITY.md`](SECURITY.md), linking the issue and crediting the reporter).
 
 ### Severity Scale
 | Severity | Definition |
