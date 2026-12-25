@@ -2,7 +2,7 @@
   <img src="assets/talon-plate.png" alt="Talon — Birds of a Feather Fold Together" width="840">
 </p>
 
-Pure-Rust, zero-dependency implementations of **Kestrel** (transparent prime-field lattice polynomial commitments), **Kestrel-Bin** (streaming binary-field commitments over $\mathbb{F}_{2^{162}}$), and **Peregrine** (single-field Falcon-512 signature aggregation), accompanying *Birds of a Feather Fold Together*.
+Pure-Rust, zero-dependency implementations of **Kestrel** (transparent prime-field lattice polynomial commitments), **Kestrel-Bin** (streaming binary-field commitments over $\mathbb{F}_{2^{162}}$), and **Peregrine** (single-field Falcon-512 signature aggregation), accompanying [*Birds of a Feather Fold Together*](https://eprint.iacr.org/2026/3585) (IACR ePrint 2026/3585).
 
 ---
 
@@ -119,6 +119,22 @@ Measured at commit `f302fc5` on a dedicated AWS `m8a.4xlarge` host (AMD EPYC 9R4
 
 - **Formal verification:** Every modular projection theorem and concrete $2^{-128}$ parameter bound (`Bin_1`, `Bin_1^(2)`, `KN(32,32)`, `KN^(2)`, 128-nonce resampling union bounds, and the linear-MSIS AM-GM floor) is mechanized in Lean 4 with zero `sorry`s and zero custom axioms in [`talon-lean`](https://github.com/Praz314159/talon-lean).
 - **Security policy & audit log:** See [`SECURITY.md`](SECURITY.md) for how to report findings (via our [Security Finding](.github/ISSUE_TEMPLATE/security_finding.yml) issue template) and the full internal audit ledger (23/23 findings verified fixed with adversarial forgery regression tests), plus [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`AGENTS.md`](AGENTS.md) for engineering invariants and CI gates.
+
+---
+
+## Citation
+
+If you use Talon or build on Kestrel, Kestrel-Bin, or Peregrine in your work, please cite [*Birds of a Feather Fold Together*](https://eprint.iacr.org/2026/3585):
+
+```bibtex
+@misc{cryptoeprint:2026/3585,
+      author = {Prashanth Ramakrishna},
+      title = {Birds of a Feather Fold Together},
+      howpublished = {Cryptology {ePrint} Archive, Paper 2026/3585},
+      year = {2026},
+      url = {https://eprint.iacr.org/2026/3585}
+}
+```
 
 ---
 
