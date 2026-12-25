@@ -6,13 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Talon** is open-source cryptographic research software. Security and soundness findings are reported and resolved transparently in public issues, then logged in [`SECURITY_AUDIT.md`](../../blob/main/SECURITY_AUDIT.md) under a canonical `EXT-YYYY-NNN` ID once confirmed.
+        **Talon** is open-source cryptographic research software. Security and soundness findings are reported and resolved transparently in public issues, then logged in [`SECURITY.md`](../../blob/main/SECURITY.md) under a canonical `EXT-YYYY-NNN` ID once confirmed.
 
   - type: dropdown
     id: severity
     attributes:
       label: Proposed Severity
-      description: See SECURITY_AUDIT.md for severity definitions.
+      description: See SECURITY.md for severity definitions.
       options:
         - Critical (soundness break, forgery, or arithmetic wraparound bypassing verification)
         - High (security-bit erosion, assumption leakage, cross-ISA divergence, or verifier skip)

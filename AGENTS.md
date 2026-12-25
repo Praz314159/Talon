@@ -45,7 +45,7 @@ Before considering any protocol, verifier, codec, or SIMD optimization change co
 5. **Cross-ISA consensus check:** Could valid or malformed inputs produce different verifier accept/reject outcomes on x86\_64 AVX-512 vs. aarch64 NEON vs. portable scalar?
 6. **Mandatory forgery regression tests:** Every soundness fix and every new verifier check MUST ship with a unit test that constructs an adversarial forgery (not just a random 1-bit flip) and asserts `Err(VerifyError::...)`.
 
-See [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the live tracker of audited findings and required regression tests.
+See [`SECURITY.md`](SECURITY.md) for the security audit ledger, finding lifecycle, and regression tests.
 
 ---
 

@@ -18,7 +18,7 @@ Our core engineering philosophy is **extreme efficiency, never at the cost of se
 
 ## Pull Request & Security Review Requirements
 
-Before opening a PR, please read [`AGENTS.md`](AGENTS.md), [`SECURITY.md`](SECURITY.md), and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+Before opening a PR, please read [`AGENTS.md`](AGENTS.md) and [`SECURITY.md`](SECURITY.md).
 
 ### 1. Cryptographic & Protocol Changes
 - **Zero new third-party dependencies** in library crates (`talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`).

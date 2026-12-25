@@ -118,7 +118,7 @@ Measured at commit `f302fc5` on a dedicated AWS `m8a.4xlarge` host (AMD EPYC 9R4
 ## Security, Verification & Contributing
 
 - **Formal verification:** Every modular projection theorem and concrete $2^{-128}$ parameter bound (`Bin_1`, `Bin_1^(2)`, `KN(32,32)`, `KN^(2)`, 128-nonce resampling union bounds, and the linear-MSIS AM-GM floor) is mechanized in Lean 4 with zero `sorry`s and zero custom axioms in [`talon-lean`](https://github.com/Praz314159/talon-lean).
-- **Internal security audit:** See [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the line-by-line adversarial audit tracker (23/23 findings remediated with dedicated forgery regression tests), [`SECURITY.md`](SECURITY.md) for disclosure policy, and [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`AGENTS.md`](AGENTS.md) for engineering invariants and CI gates.
+- **Security policy & audit log:** See [`SECURITY.md`](SECURITY.md) for how to report findings (via our [Security Finding](.github/ISSUE_TEMPLATE/security_finding.yml) issue template) and the full internal audit ledger (23/23 findings verified fixed with adversarial forgery regression tests), plus [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`AGENTS.md`](AGENTS.md) for engineering invariants and CI gates.
 
 ---
 
