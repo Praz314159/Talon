@@ -28,6 +28,7 @@ talon/
 | [**Talon**](https://github.com/Praz314159/Talon) *(this repo)* | Core pure-Rust workspace (`talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`, `talon-bench`) |
 | [**talon-lean**](https://github.com/Praz314159/talon-lean) | Zero-axiom Lean 4 + Mathlib mechanization of all modular projection theorems and the linear-MSIS floor |
 | [**jolt-kestrel**](https://github.com/Praz314159/jolt-kestrel) | Drop-in Kestrel PCS adapter for Modular Lattice Jolt (14 RISC-V workloads) |
+| [**aerie-kestrel**](https://github.com/Praz314159/aerie-kestrel) | Drop-in Kestrel PCS adapter for Aerie Falcon-512 signature aggregation |
 
 ---
 
