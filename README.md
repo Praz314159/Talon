@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/talon-banner.png" alt="Talon — Birds of a Feather Fold Together" width="840">
+  <img src="assets/talon-plate.png" alt="Talon — Birds of a Feather Fold Together" width="840">
 </p>
 
 Pure-Rust, zero-dependency implementations of **Kestrel** (transparent prime-field lattice polynomial commitments), **Kestrel-Bin** (streaming binary-field commitments over $\mathbb{F}_{2^{162}}$), and **Peregrine** (single-field Falcon-512 signature aggregation), accompanying *Birds of a Feather Fold Together*.
