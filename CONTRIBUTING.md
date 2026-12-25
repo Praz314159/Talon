@@ -10,8 +10,8 @@ Our core engineering philosophy is **extreme efficiency, never at the cost of se
 
 - `crates/talon-math`: Pure-Rust + SIMD lattice arithmetic (`q_64`, `q_32`, `q_36`, Goldilocks, `S_648`, `F_{2^162}`), CLT-free projections (`KN`, `Bin1`, `StructuredKn`), SHAKE256 transcripts, sumchecks, and canonical wire codecs.
 - `crates/kestrel-pcs`: Multi-stage linear-time prime-field $\mathsf{MSIS}$ PCS with byte-identical shared commitments and selectable `Fanned` / `Tucked` opening tails.
-- `crates/kestrel-bin`: Streaming binary-field PCS over $\mathbb{F}_{2^{162}}$ and split-root $S_{648}$.
-- `crates/peregrine`: Single-field $\mathbb{F}_{q_{64}^2}$ Falcon-512 post-quantum consensus signature aggregation built on `kestrel-pcs`.
+- `crates/kestrel-bin`: Streaming binary-field PCS over $`\mathbb{F}_{2^{162}}`$ and split-root $`S_{648}`$.
+- `crates/peregrine`: Single-field $`\mathbb{F}_{q_{64}^2}`$ Falcon-512 post-quantum consensus signature aggregation built on `kestrel-pcs`.
 - `crates/talon-bench`: Unified CLI reproducing all standalone PCS, binary PCS, and Peregrine benchmarks.
 
 ---

@@ -15,7 +15,7 @@ Never relax or defer any of these invariants to chase benchmark speed:
    - Every verifier challenge (field elements, challenge vectors, folding polynomials, batching weights, lift matrices, and projection seeds) MUST be squeezed from a 256-bit cryptographic XOF (`Shake256`, e.g., `Transcript::fork_squeeze`).
    - **FORBIDDEN:** Deriving any cryptographic challenge or projection matrix from a 64-bit PRNG (`FastPrng` / SplitMix64).
 3. **Strict commit-before-challenge ordering & complete transcript binding:**
-   - Every prover object referenced in a folding, sumcheck, or algebraic identity—including commitments $\mathbf{u}_i$, column-evaluation commitments $\mathbf{u}_{z,i}$ (or clear $Z_i$), projections $\mathbf{y}_i$, nonces, lift hints, query points, and claims—MUST be absorbed into the transcript **strictly before** sampling any challenge that depends on or folds it.
+   - Every prover object referenced in a folding, sumcheck, or algebraic identity—including commitments $`\mathbf{u}_i`$, column-evaluation commitments $`\mathbf{u}_{z,i}`$ (or clear $`Z_i`$), projections $`\mathbf{y}_i`$, nonces, lift hints, query points, and claims—MUST be absorbed into the transcript **strictly before** sampling any challenge that depends on or folds it.
    - Transcript initialization MUST absorb a canonical 32-byte `params_digest` binding CRS seed, security profile, tail mode, and dimensions, plus any external bridge seed.
 4. **Overflow-proof & wraparound-proof norm checks:**
    - Every $\ell_2$ norm accumulation MUST use checked arithmetic (`checked_add`, `checked_mul`) returning `Option<u128>` and rejecting on `None`—**NEVER** wrapping `+=` on `u128` or `.saturating_mul` on a verifier threshold `max_sq`.
@@ -24,7 +24,7 @@ Never relax or defer any of these invariants to chase benchmark speed:
 5. **Honest, complete extracted-norm Core-SVP accounting:**
    - Every `core_svp_bits()` estimator MUST account for **every** extraction factor: rewinding challenge-difference factors ($2T$ / $8T$), projection extraction slack (including any union-bound penalty for bounded resampling nonces `<= BIN1_MAX_NONCE`), and gadget reconstruction factors ($\sqrt{\sum_\ell b^{2\ell}}$) unless a direct linear projection bounds the reconstructed vector itself.
    - Never size an Ajtai rank $\kappa$ using an *honest* sub-vector norm (`beta_t`) when the verifier only enforces a larger *packed* norm (`beta_next`).
-   - `core_svp_bits_generic` MUST return `(0.0, 0.0)` whenever `log2_beta >= log2_q` (trivial MSIS vector $(q, 0, \dots, 0)$).
+   - `core_svp_bits_generic` MUST return `(0.0, 0.0)` whenever `log2_beta >= log2_q` (trivial MSIS vector $`(q, 0, \dots, 0)`$).
 6. **Zero-malleability canonical wire codecs:**
    - Every commitment and proof type MUST implement strict `to_bytes()` / `from_bytes()` checking `< q` canonical limbs, exact lengths, minimal bit widths / optimal Golomb–Rice parameters, bounded unary runs (DoS protection), zero padding bits, and `ByteReader::finish()` trailing-byte rejection.
    - All reported proof sizes MUST be exact `to_bytes().len()`.

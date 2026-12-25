@@ -1,141 +1,216 @@
-# Talon Cryptographic & Implementation Security Audit Tracker
+# Talon Security Audit Log
 
-**Audit Date:** 2026-12-22 (remediation & Zen 5 verification completed 2026-12-23)  
-**Scope:** Full adversarial line-by-line audit of `talon` (`talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`) and downstream adapters (`lattice-jolt/crates/jolt-kestrel*`, `aerie-kestrel/crates/aerie-prover`, `aerie-falcon/src/kestrel.rs`).  
-**Status:** Passes 1–4 complete & verified across ARM64 (58/58 tests) and AWS EPYC 9R45 Zen 5 AVX-512IFMA (63/63 tests, zero warnings under `fmt`, `clippy -D warnings`, and `rustdoc -D warnings`, `#![forbid(unsafe_code)]` enforced in all protocol/CLI crates), plus `talon-lean` zero-axiom proofs, `lattice-jolt`, `aerie-kestrel`, and adversarial forgery regression tests for every Critical/High finding.
+| Field | Value |
+| :--- | :--- |
+| **Audit Campaign** | Internal Adversarial Audit v1 (line-by-line review + forgery PoCs) |
+| **Audit & Remediation Window** | 2026-12-22 – 2026-12-24 |
+| **Verified Baseline Commits** | `Talon`: `f302fc5` · `talon-lean`: `fc80563` · `jolt-kestrel`: `d536556` |
+| **Scope** | `talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`, `talon-bench`, `jolt-kestrel*`, `aerie-kestrel` |
+| **Current Status** | **23 / 23 Findings `Verified` — 0 Open** |
 
-> **Architectural Note:** None of the findings below reflect fundamental theoretical flaws in Kestrel's design (CLT-free modular Kane–Nelson / $\mathrm{Bin}_1$ projections, non-circular $\Pi_{\mathrm{reset}}$ denominator reset, pure flat unstructured $\mathsf{MSIS}$ + ROM commitments, shared-commitment `Fanned`/`Tucked` tails, or `Peregrine`/`KestrelBin` algebraic reductions). Every finding is a concrete implementation bug, missing verifier check, or protocol-specification omission with an explicit, clean fix.
+> **Scope & Architectural Note:** None of the findings logged below stem from theoretical flaws in Kestrel's design (CLT-free modular Kane–Nelson / $`\mathrm{Bin}_1`$ projections, non-circular $`\Pi_{\mathrm{reset}}`$ denominator resets, flat unstructured $`\mathsf{MSIS}`$ + ROM commitments, decoupled `Fanned` / `Tucked` tails, or the `Peregrine` / `KestrelBin` algebraic reductions). Every finding was a concrete implementation bug, missing verifier check, or protocol-specification omission, and every one has been patched and covered by regression tests.
+>
+> **Found a new security issue?** Do **not** open a public issue. Follow the private disclosure instructions in [`SECURITY.md`](SECURITY.md).
 
 ---
 
-## Summary Checklist
+## Audit Logging Standard & Lifecycle
 
-### Critical (5)
-- [x] **CRIT-1:** Pre-challenge commitment $\mathbf{u}_{z,i}$ for column evaluations $Z_i$ (`kestrel-pcs` code + explicit $Z_{0,0}=\lambda c_1, Z_{0,1}=-\lambda c_0$ forgery tests verified; `sec-kestrel.tex` updated)
-- [x] **CRIT-2:** Replace 64-bit `FastPrng` with 256-bit `Shake256` XOF in all Fiat–Shamir challenge & matrix samplers (`talon-math`, `kestrel-pcs`, `kestrel-bin`)
-- [x] **CRIT-3:** Eliminate `u128` wraparound in `l2_norm_sq_i64`, `.saturating_mul` on `max_sq`, and add `linf` guards on all `y` and `proof.leaf` (`talon-math`, `kestrel-pcs`, `peregrine`, `kestrel-bin`; release-mode wrapping regression tests verified)
-- [x] **CRIT-4:** Enforce strict verifier bounds on `proof.q_quot` (`Q_QUOT_MAX = 2^{42}`) and `proof.s_lift` (`S_LIFT_MAX = 2^{48}`) with unconditional mod-$Q_{64}$ no-wrap assertions (`kestrel-bin`)
-- [x] **CRIT-5:** Eliminate omitted gadget-reconstruction blowup ($256^{\ell_w-1}$ / $b_w$) via direct linear `Bin1` norm check `y_w` on $G_w(W_{i+1})$, auto-size independent column rank `kappa_a_mat` alongside `k2`/`leaf_kappa`/`core_svp_bits_generic` sizing, decompose 32-bit standalone witnesses into two signed 16-bit limbs (`decompose_i32_poly_b16`), and enforce tight `stage0_beta_w` for `Peregrine` (`kestrel-pcs`, `peregrine`, `talon-bench`)
+All internal audit findings and confirmed external vulnerability reports are tracked in this file under a uniform schema so anyone inspecting the repository can verify what was found, how it was fixed, and which test prevents regression.
 
-### High (6)
-- [x] **HIGH-1:** Replace `Kn2Level` (`ext_w = 25`) with `Bin1Proj2Level` (`ext_w = 6`) in `kestrel-bin` Stage-1, add `KestrelBinV2StrictParams = KestrelBinParams<2, 3>`, and enforce exact `stage1_core_svp_bits()` with $\beta_{\mathrm{ext}} < P$ (`kestrel-bin`)
-- [x] **HIGH-2:** Cap `Bin1Proj256` / `Bin1Proj2Level` resampling `nonce` (`BIN1_MAX_NONCE = 127`) in all verifiers and tighten `BIN1_EXTRACTION_FACTOR = 2.50` / `BIN1_2L_EXTRACTION_FACTOR = 6`, verified with zero custom axioms in `talon-lean` (`bin1_256_modq_soundness_128nonce`, `bin1_2level_modq_soundness_128nonce`)
-- [x] **HIGH-3:** Remove all Tree-vSIS / Tree-Ajtai / `MatrixMode` code and flatten `Compact32` / `Compact36` to pure unstructured $\mathsf{MSIS}$ + SHAKE256 leaf digests (`kestrel-pcs`, `talon-bench`)
-- [x] **HIGH-4:** Reject empty `params.stages` in `verify_split_with_seed_inner` (`kestrel-pcs`)
-- [x] **HIGH-5:** Validate `[-6144, 6144]` input range in `peregrine::verify_streaming_i16` / `aggregate_streaming_i16` (`peregrine`)
-- [x] **HIGH-6:** Fix `SparseOneHotWitness` `u8::MAX` (`255`) sentinel collision at `K = 256` via `u16` (`ONE_HOT_ABSENT = u16::MAX`) + bounds guards, and store `encoding_kind` explicitly in `KestrelOpeningPayload::Dense` (`kestrel-pcs`, `jolt-kestrel`)
+### Finding IDs
+- **Internal audit findings:** `CRIT-N`, `HIGH-N`, `MED-N`, `LOW-N` (sequential within severity).
+- **External vulnerability reports:** `EXT-YYYY-NNN` (assigned upon confirmation via [`SECURITY.md`](SECURITY.md), with optional reporter credit).
 
-### Medium / Low (12)
-- [x] **MED-1:** Absorb 32-byte `params_digest` at transcript init across `kestrel-pcs`, `peregrine`, `kestrel-bin`; pass Stage-2 bridge seed via `open_split_with_seed` / `verify_split_with_seed` in `kestrel-bin`
-- [x] **MED-2:** Enforce canonical wire parameters (`bits == min_signed_bit_width`, `k == optimal_golomb_rice_k`, unary-run DoS cap, `q > (u64::MAX >> k)`) in `talon-math/src/wire.rs`
-- [x] **MED-3:** Upgrade limb-bridge no-wrap `debug_assert!` to unconditional `assert!` in `tail/{ultra,compact32,compact36}/params.rs`
-- [x] **MED-4:** Add `expected_rounds: usize` enforcement to `talon-math/src/sumcheck/generic.rs` (`verify_deg2`, `verify_deg3`, `verify_unified_rounds`)
-- [x] **MED-5:** Fold `seed[24..32]` into `Kn32x32::keys` and `Bin1Proj256::keys` (full 128+ bit key material); use `assert!` instead of `.min(dst.len())` in `Bin1Proj2Level`; checked/i128 accumulation in `Kn32x32::apply_i64`; `assert!(n_out <= 65536)` in `KaneNelsonMatrix`
-- [x] **MED-6:** Absorb `final_a` / reject degenerate `final_b == 0` in `verify_deg2_*`
-- [x] **LOW-1:** Fix high-bit truncation in `q36_reduce128` (`talon-math/src/ring/r64_q36/field.rs:58-74`)
-- [x] **LOW-2:** Exclude `(w1 = 0, w2 = 0)` from `challenge64_ball72_cdf` (`talon-math/src/ring/r64_q36/challenge.rs:58-92`)
-- [x] **LOW-3:** Add 1-byte op-tag + absorb `label` in `Transcript::fork_squeeze` (`talon-math/src/transcript.rs:152-163`)
-- [x] **LOW-4:** Add `n_sigs <= (1 << 25)` guard, `i128` squaring in `FalconSignature::verify_native` / `build_witness_vec`, and preserve inner PCS `WireError` in `peregrine`
-- [x] **LOW-5:** Re-check canonical `< q` on in-memory verifier inputs, assert `1 <= stage1_ell_w <= KR_ELL_G`, reject silent `min_kappa_q32`/`q36` cap at `48`, fix `+1` round-count byte in `SumcheckProofDeg2Q64::wire_bytes()`
-- [x] **LOW-6:** Add defensive `num_vars <= setup.max_num_vars`, `!commitment.is_one_hot`, explicit `tail_mode` header/setup binding, and self-contained `final_group.evaluations` transcript absorption in `jolt-kestrel-verifier`; fix stale `w = 7` comment in `aerie-prover/src/kestrel.rs`
+### Severity Scale
+| Severity | Definition |
+| :--- | :--- |
+| **Critical** | Direct soundness break, practical or sub-claimed-security proof forgery, or arithmetic wraparound bypassing verification. |
+| **High** | Material erosion of concrete Core-SVP / extraction security below target bits, non-standard assumption leakage, cross-ISA consensus split, or verifier skip on valid-shape inputs. |
+| **Medium** | Defense-in-depth weakness, non-canonical wire malleability / DoS vector, missing transcript domain separation, or unchecked panic/truncation boundary. |
+| **Low** | Edge-case arithmetic bug, negligible entropy bias, incomplete in-memory defensive validation, or documentation/adapter hygiene issue. |
+
+### Status Lifecycle
+Every finding carries an explicit status tag and may advance only when the corresponding exit criteria are met:
+
+| Status | Meaning & Exit Criteria |
+| :--- | :--- |
+| **`Open`** | Confirmed issue logged with affected components and impact; no patch merged yet. |
+| **`In Progress`** | Remediation branch under active implementation and review. |
+| **`Fixed`** | Patch merged to `main`; awaiting cross-ISA verification, regression test confirmation, or formal/spec sync. |
+| **`Verified`** | Patch merged (commit SHA cited), adversarial regression test passing in debug & release on ARM64 and x86\_64 AVX-512, and any affected Lean theorems (`talon-lean`) or manuscript statements updated. |
+
+### Standardized Entry Fields
+Each detailed Critical/High entry records: **Status**, **Affected Components**, **Vulnerability / Issue**, **Resolution**, **Fix Commit(s)**, and **Verification**. Medium and Low findings use the same columns in the structured ledger below.
+
+---
+
+## Summary Ledger (23 / 23 Verified)
+
+| ID | Severity | Status | Component(s) | Summary | Fix Commit(s) |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| [`CRIT-1`](#crit-1-post-challenge-z-forgery-o1-soundness-break) | Critical | `Verified` | `kestrel-pcs`, paper | Pre-challenge commitment $`\mathbf{u}_{z,i}`$ for column evaluations $`Z_i`$ | `1e7bdf2` |
+| [`CRIT-2`](#crit-2-64-bit-fastprng-truncates-fiatshamir-challenges) | Critical | `Verified` | `talon-math`, `kestrel-pcs`, `kestrel-bin` | Replace 64-bit `FastPrng` with 256-bit `Shake256` XOF everywhere | `7327cd3` |
+| [`CRIT-3`](#crit-3-u128-wraparound-in-l2_norm_sq_i64-and-saturating-max_sq) | Critical | `Verified` | `talon-math`, all protocol crates | Checked `u128` norm accumulation, checked `max_sq`, and `linf` guards | `7327cd3`, `1e7bdf2`, `080548a` |
+| [`CRIT-4`](#crit-4-kestrel-bin-unbounded-proofq_quot-and-proofs_lift) | Critical | `Verified` | `kestrel-bin` | Bounded `q_quot` / `s_lift` packed in `w_half` with mod-$`Q_{64}`$ guards | `080548a`, `38780a7` |
+| [`CRIT-5`](#crit-5-omitted-gadget-reconstruction-factors-and-msis-under-sizing) | Critical | `Verified` | `kestrel-pcs`, `peregrine`, `talon-bench` | Direct linear `Bin1` check `y_w` on $`G_w(W_{i+1})`$, Core-SVP sizing, $`2{\times}16`$-bit limb split | `1e7bdf2`, `080548a`, `8b7c18b` |
+| [`HIGH-1`](#high-1-kestrel-bin-stage-1-msis-slack) | High | `Verified` | `kestrel-bin` | Switch Stage-1 to `Bin1Proj2Level` ($`\mathrm{ef}=6`$) + `KestrelBinV2StrictParams` | `080548a` |
+| [`HIGH-2`](#high-2-bin1-unbounded-u16-nonce-grinding) | High | `Verified` | `talon-math`, all verifiers, `talon-lean` | Enforce `BIN1_MAX_NONCE = 127` + 128-nonce union bounds in Lean 4 | `7327cd3`, `080548a`, `05b5e4c` |
+| [`HIGH-3`](#high-3-remove-all-tree-vsis-and-flatten-compact32--compact36) | High | `Verified` | `kestrel-pcs`, `talon-bench` | Remove all Tree-vSIS / `MatrixMode` code; pure flat unstructured $`\mathsf{MSIS}`$ | `1e7bdf2` |
+| [`HIGH-4`](#high-4-empty-paramsstages-bypass-in-verify_split_with_seed_inner) | High | `Verified` | `kestrel-pcs` | Reject empty `params.stages` with `VerifyError::InvalidDimension` | `1e7bdf2` |
+| [`HIGH-5`](#high-5-unvalidated-input-range-in-peregrineverify_streaming_i16) | High | `Verified` | `peregrine` | Validate `[-6144, 6144]` input range before AVX-512IFMA dispatch | `080548a` |
+| [`HIGH-6`](#high-6-one-hot-k--256-sentinel-collision-and-ext2b8-tag-misclassification) | High | `Verified` | `kestrel-pcs`, `jolt-kestrel` | Switch `SparseOneHotWitness` to `u16` (`ONE_HOT_ABSENT = u16::MAX`) + explicit `encoding_kind` | `1e7bdf2`, `6dd5ec7` |
+| `MED-1` | Medium | `Verified` | `kestrel-pcs`, `peregrine`, `kestrel-bin` | Absorb 32-byte `params_digest` at transcript init + pass Stage-2 bridge seed | `1e7bdf2`, `080548a` |
+| `MED-2` | Medium | `Verified` | `talon-math` (`wire.rs`) | Enforce canonical bit-width, optimal Golomb-Rice `k`, unary-run cap, and overflow guard | `7327cd3` |
+| `MED-3` | Medium | `Verified` | `kestrel-pcs` (`tail/*/params.rs`) | Upgrade limb-bridge no-wrap `debug_assert!` to unconditional `assert!` | `1e7bdf2` |
+| `MED-4` | Medium | `Verified` | `talon-math` (`sumcheck/generic.rs`) | Enforce `expected_rounds: usize` in `verify_deg2`, `verify_deg3`, `verify_unified_rounds` | `7327cd3` |
+| `MED-5` | Medium | `Verified` | `talon-math` (`projections/`) | Fold `seed[24..32]` into keys; `assert!` length checks; checked `i128` accumulation | `7327cd3` |
+| `MED-6` | Medium | `Verified` | `talon-math` (`sumcheck/`) | Absorb `final_a` and reject degenerate `final_b == 0` in `verify_deg2_*` | `7327cd3` |
+| `LOW-1` | Low | `Verified` | `talon-math` (`r64_q36/field.rs`) | Fix high-bit truncation in `q36_reduce128` | `7327cd3` |
+| `LOW-2` | Low | `Verified` | `talon-math` (`r64_q36/challenge.rs`) | Exclude `(w1 = 0, w2 = 0)` from `challenge64_ball72_cdf` | `7327cd3` |
+| `LOW-3` | Low | `Verified` | `talon-math` (`transcript.rs`) | Add 1-byte op-tag and absorb `label` in `Transcript::fork_squeeze` | `7327cd3` |
+| `LOW-4` | Low | `Verified` | `peregrine` | Add `n_sigs <= (1 << 25)` guard, `i128` squaring, and preserve inner `WireError` | `080548a` |
+| `LOW-5` | Low | `Verified` | `kestrel-pcs` | Re-check canonical `< q` on verifier inputs, enforce `stage1_ell_w`, remove silent `48` cap, fix round byte | `1e7bdf2` |
+| `LOW-6` | Low | `Verified` | `jolt-kestrel`, `aerie-kestrel` | Defensive `num_vars` / `!is_one_hot` / `tail_mode` header checks & self-contained transcript absorption | `6dd5ec7` |
 
 ---
 
 ## Detailed Critical Findings
 
 ### CRIT-1: Post-Challenge `Z` Forgery ($O(1)$ Soundness Break)
-- **Locations:**
-  - `crates/kestrel-pcs/src/engine/open.rs:217, 436` & `verify.rs:199, 458`
-  - `crates/kestrel-pcs/src/engine/fused.rs` (Stage 0)
-  - `crates/kestrel-pcs/src/tail/ultra/protocol.rs:454`
-  - `crates/kestrel-pcs/src/tail/compact32/protocol.rs` & `tail/compact36/protocol.rs`
-  - Manuscript: `birds-of-a-feather/sec-kestrel.tex` (`lem:single-stage-extract`, `alg:kestrel-open`, `alg:kestrel-verify`)
-- **Vulnerability:** Every folding stage samples folding challenges `cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i)` (or `Challenge64::sample_vec`) **before** the column evaluation polynomials $Z_i$ are committed or absorbed into `tr`. `Z_hat` is only committed inside `u_next` *after* `cs` is known.
-- **Exploit:** Commit to $\mathbf{W}_0 = \mathbf{0}$ (`u_1 = 0`, `T_hat = 0`). After reading `cs = (c_0, c_1, ...)`, set `w_hat = 0`, `T_hat = 0`, $Z_{0,j} = 0$ for $j \ge 2$, and $Z_{0,0} = \lambda c_1,\; Z_{0,1} = -\lambda c_0$ where $\lambda$ is solved so $\sum_j \widetilde{\mathrm{eq}}(r_{\mathrm{col}}, j)\langle \widetilde{\mathrm{eq}}(r_{\mathrm{coeff}}), Z_{0,j}\rangle = \text{claim}_{\text{fake}}$. Then $\sum_j c_j Z_{0,j} = 0$ identically by ring commutativity, all Bridge-0 equations hold, and all remaining stages run honestly. Breaks standalone `Kestrel`, `Peregrine` (0 valid signatures), `KestrelBin`, and `Jolt+Kestrel` in milliseconds.
-- **Fix:**
-  - Commit $\widehat{\mathbf{Z}}_i$ via a flat unstructured Ajtai commitment $\mathbf{u}_{z,i} = \mathbf{B}_{z,i}\widehat{\mathbf{Z}}_i \bmod q$ and absorb $\mathbf{u}_{z,i}$ into `tr` **strictly before** sampling `fold_c`, binding $\mathbf{B}_{z,i}\widehat{\mathbf{Z}}_i = \mathbf{u}_{z,i}$ in Bridge-$i$. Because $\mathbf{B}_{z,i}$ has no $2T$ rewinding factor, $\kappa_z = 3$ ($3\text{ KiB}$) yields $>218\text{b}$ PQ over $q_{64}$.
-  - In inner `Tucked` stages where $r_i \le \kappa_z$, optionally send $Z_i$ directly in the clear before `fold_c` (avoiding packing `z_polys` into `s_next` altogether).
-  - Update `lem:single-stage-extract` and `alg:kestrel-open`/`alg:kestrel-verify` in `sec-kestrel.tex` so $\widehat{\mathbf{Z}}_i$ is bound prior to $\mathbf{c}_i$.
-- **Required Regression Test:** Adversarial forgery test constructing the $Z_{0,0} = \lambda c_1,\; Z_{0,1} = -\lambda c_0$ payload and asserting verifier rejection on `Kestrel`, `Peregrine`, and `KestrelBin`.
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-pcs/src/engine/{open,verify,fused}.rs`, `crates/kestrel-pcs/src/tail/{ultra,compact32,compact36}/protocol.rs`, manuscript `sec-kestrel.tex` (`lem:single-stage-extract`, `alg:kestrel-open`, `alg:kestrel-verify`).
+- **Vulnerability & Exploit Vector:** Each folding stage previously sampled folding challenges `fold_c` before the column evaluation polynomials $`Z_i`$ were committed or absorbed into the transcript (`Z_hat` was only bound inside `u_next` afterward). A forger committing to $`\mathbf{W}_0 = \mathbf{0}`$ could read `cs = (c_0, c_1, ...)`, set $`Z_{0,0} = \lambda c_1`$, $`Z_{0,1} = -\lambda c_0`$, and solve for $`\lambda`$ matching any fake evaluation claim while keeping $`\sum_j c_j Z_{0,j} = 0`$ identically by ring commutativity.
+- **Resolution:** Added a pre-challenge flat unstructured Ajtai commitment $`\mathbf{u}_{z,i} = \mathbf{B}_{z,i}\widehat{\mathbf{Z}}_i \bmod q`$ ($`\kappa_z = 3`$, yielding $`\gt 218\text{b}`$ PQ without rewinding slack) absorbed into the transcript strictly before sampling `fold_c`, bound in Bridge-$`i`$ (and batched into a single joint flat node in `FusedStage0` in `dc4fc82`). Where $`r_i \le \kappa_z`$ in inner `Tucked` stages, $`Z_i`$ is sent directly in the clear before `fold_c`. Updated `sec-kestrel.tex` accordingly.
+- **Fix Commit(s):** `1e7bdf2` (joint-node optimization in `dc4fc82`).
+- **Verification:** Adversarial forgery tests constructing the $`Z_{0,0} = \lambda c_1, Z_{0,1} = -\lambda c_0`$ payload and asserting rejection across `Kestrel`, `Peregrine`, and `KestrelBin` (`test_kestrel_pcs_security_audit_regressions`, `test_peregrine_security_audit_regressions`, `test_kestrel_bin_security_audit_regressions`).
 
-### CRIT-2: 64-Bit `FastPrng` Truncates All Fiat–Shamir Challenges ($2^{63}$ cl / $2^{32}$ PQ)
-- **Locations:**
-  - `crates/talon-math/src/transcript.rs:277-307` (`FastPrng { state: u64 }`)
-  - `crates/talon-math/src/field/q64/arith.rs:283-325` (`challenge_q64_ext[_vec]`)
-  - `crates/talon-math/src/field/q64/challenge.rs:115-145` (`Challenge128::sample_vec`)
-  - `crates/talon-math/src/ring/r64_q32/field.rs:395-444` (`challenge_q32_ext4[_vec]`)
-  - `crates/talon-math/src/ring/r64_q32/k0.rs:226-291` (`challenge_q32_ext8[_vec]`)
-  - `crates/talon-math/src/ring/r64_q36/field.rs:424-468` (`challenge_q36_ext4[_vec]`)
-  - `crates/talon-math/src/ring/r64_q36/challenge.rs:129-180` (`Challenge64::sample_vec`)
-  - `crates/talon-math/src/ring/s648/embed.rs:479-490` (`Challenge162Signed::sample`)
-  - `crates/talon-math/src/projections/structured/{matrix,bilinear}.rs`
-  - `crates/kestrel-pcs/src/tail/ultra/stage.rs:28-45` (`challenge_base_u32_matrix`)
-- **Vulnerability:** `FastPrng` folds a 32-byte SHAKE256 seed into a single `u64` SplitMix64 state (forcing `0 -> 0x9e3779b97f4a7c15`, giving probability $2^{-63}$ for that state). Every 128-bit, 144-bit, and 256-bit challenge (and entire challenge vectors and JL matrices) lies in a $2^{64}$-sized image.
-- **Exploit:** Precompute the challenge $r^*$ (or kernel vector $w \in \ker(\Psi^*)$) for `state = 0x9e3779b97f4a7c15`, grind free transcript bytes in $2^{63}$ classical hashes ($2^{32}$ Grover queries) to forge any sumcheck round or bypass any structured JL norm check.
-- **Fix:** Delete `FastPrng` from all cryptographic challenge and matrix derivation paths. Squeeze directly from 256-bit `Shake256` XOF (`tr.fork_squeeze(label)` or a `Shake256` XOF initialized from the full 32-byte seed).
+### CRIT-2: 64-Bit `FastPrng` Truncates Fiat–Shamir Challenges
+- **Status:** `Verified`
+- **Affected Components:** `crates/talon-math/src/transcript.rs`, `field/{q64,goldilocks}/`, `ring/{r64_q32,r64_q36,s648}/`, `projections/structured/`, `crates/kestrel-pcs/src/tail/ultra/stage.rs`.
+- **Vulnerability & Exploit Vector:** `FastPrng` folded a 32-byte `SHAKE256` seed into a single `u64` SplitMix64 state (mapping `0` to `0x9e3779b97f4a7c15`, giving probability $`2^{-63}`$). Every challenge vector and projection matrix lay in a $`2^{64}`$-sized image, enabling $`2^{63}`$ classical / $`2^{32}`$ Grover grinding against sumcheck or projection soundness.
+- **Resolution:** Removed `FastPrng` from all cryptographic challenge and matrix derivation paths. All challenges, lift matrices, and projection seeds now squeeze directly from 256-bit `Shake256` XOF via `Transcript::fork_squeeze`.
+- **Fix Commit(s):** `7327cd3`.
+- **Verification:** NIST FIPS-202 `SHAKE256` test vectors (`test_shake256_nist_empty`), codebase-wide grep confirming zero `FastPrng` usage in cryptographic paths, and full workspace tests across ARM64 and AVX-512.
 
-### CRIT-3: `u128` Wraparound in `l2_norm_sq_i64` & `.saturating_mul` on `max_sq` ($<1\text{s}$ Forgery)
-- **Locations:**
-  - `crates/talon-math/src/projections/kane_nelson.rs:34-41` (`l2_norm_sq_i64`)
-  - Unchecked callers across `engine/verify.rs`, `engine/fused.rs`, `tail/{ultra,compact32,compact36}/protocol.rs`, `peregrine/src/{streaming,epoch}.rs`, `kestrel-bin/src/protocol.rs`
-- **Vulnerability:** `l2_norm_sq_i64` computes `s += a * a` using wrapping `u128` addition in release builds (and panics in debug). Four entries of `i64::MIN` ($4 \cdot 2^{126} = 2^{128}$) or 16 entries of $2^{62}$ wrap to `0 <= max_sq`. In `Tucked`, `Compact32`, and `Compact36`, `proof.leaf` also lacks any `linf` pre-check—enabling an experimentally verified `< 0.3s` meet-in-the-middle forgery over arbitrary `leaf mod q_32`. Additionally, `.saturating_mul` on `max_sq` silently saturates to `u128::MAX` if `max_l2 >= 2^64`.
-- **Fix:** Replace `l2_norm_sq_i64` with `checked_l2_norm_sq_i64(v: &[i64]) -> Option<u128>` (`s = s.checked_add(a * a)?`), compute every `max_sq` via `checked_mul`, and enforce an explicit `linf_norm_i64` cap on every `y` vector and `proof.leaf`.
-- **Required Regression Test:** Verify rejection of `[i64::MIN, i64::MIN, i64::MIN, i64::MIN, 0..]` and `[1i64 << 62; 16]` in every norm check and leaf verifier.
+### CRIT-3: `u128` Wraparound in `l2_norm_sq_i64` and Saturating `max_sq`
+- **Status:** `Verified`
+- **Affected Components:** `crates/talon-math/src/projections/kane_nelson.rs` and verifier norm checks across `kestrel-pcs`, `peregrine`, and `kestrel-bin`.
+- **Vulnerability & Exploit Vector:** `l2_norm_sq_i64` used wrapping `u128` addition in release builds, allowing four `i64::MIN` entries ($`4 \cdot 2^{126} = 2^{128}`$) or sixteen $`2^{62}`$ entries to wrap to `0 <= max_sq`. In `Tucked`, `Compact32`, and `Compact36`, `proof.leaf` also lacked a per-entry `linf` check, enabling sub-second forgeries, and `.saturating_mul` on `max_sq` silently saturated to `u128::MAX` if `max_l2 >= 2^64`.
+- **Resolution:** Replaced `l2_norm_sq_i64` with `checked_l2_norm_sq_i64(v: &[i64]) -> Option<u128>` using `checked_add`, replaced `.saturating_mul` with `checked_mul` on every threshold, and enforced explicit `linf_norm_i64` bounds on all projection outputs `y` and `proof.leaf`.
+- **Fix Commit(s):** `7327cd3`, `1e7bdf2`, `080548a`.
+- **Verification:** `test_crit3_u128_wraparound_rejected` (rejecting `[i64::MIN; 4]` and `[1i64 << 62; 16]` in release mode) plus leaf `linf` tamper checks in `test_kestrel_pcs_security_audit_regressions`, `test_peregrine_security_audit_regressions`, and `test_kestrel_bin_security_audit_regressions`.
 
-### CRIT-4: `kestrel-bin` Unbounded `proof.q_quot` ($O(1)$ Forgery) & Unbounded `proof.s_lift`
-- **Locations:** `crates/kestrel-bin/src/protocol.rs:850-910`, `crates/kestrel-bin/src/wire.rs:106-116`
-- **Vulnerability:**
-  1. `q_quot[ps][k][c]` has no verifier range bound. Because $p_u \in \{9721, 17497, 19441\}$ is invertible mod $Q_{64}$, a forger commits to `0`, chooses any fake witness matching any fake claim, and sets `q_quot = centered(diff * p_u^{-1} mod Q64_P)`, satisfying the Stage-1 Ajtai folding check identically.
-  2. `s_lift[i]` has no verifier range bound; `bit + 2 * proof.s_lift[i]` overflows `i64` for `|s_lift| >= 2^62` and lacks a mod-$Q_{64}$ parity-wraparound guard.
-- **Fix:** Enforce explicit verifier coefficient bounds on `proof.q_quot` (asserting `max_lhs_bound + p_u * q_max < Q64_P`) and `proof.s_lift` (e.g. `|s_lift[i]| <= 1 << 54`, guaranteeing `|1 + 2 * s_lift| + max_ew < Q64_P` with zero overflow).
-- **Required Regression Test:** Forgery test solving `q_quot` mod $Q_{64}$ on a zero commitment and asserting `Err(...)`, plus boundary overflow test on `s_lift = i64::MAX / 2`.
+### CRIT-4: `kestrel-bin` Unbounded `proof.q_quot` and `proof.s_lift`
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-bin/src/protocol.rs`, `crates/kestrel-bin/src/wire.rs`.
+- **Vulnerability & Exploit Vector:** `q_quot` and `s_lift` previously lacked verifier coefficient bounds. Because each RNS modulus $`p_u \in \{9721, 17497, 19441\}`$ is invertible mod $`Q_{64}`$, a forger committing to zero could solve for `q_quot` mod $`Q_{64}`$ to satisfy Stage-1 folding for any fake claim; unbounded `s_lift` also overflowed `i64` in `bit + 2 * s_lift` and bypassed mod-$`Q_{64}`$ parity checks.
+- **Resolution:** First bounded `q_quot` and `s_lift` explicitly in `080548a`, then packed balanced base-128 gadget digits of `(q_quot, s_lift, s_z1)` directly into `w_half` behind a pre-challenge flat Ajtai commitment in `38780a7`, guarded by unconditional `assert!` mod-$`Q_{64}`$ no-wraparound inequalities ($`\ge 6.17`$ bits headroom on `q_quot`, $`\ge 19.4`$ bits on `s_lift`).
+- **Fix Commit(s):** `080548a`, `38780a7`.
+- **Verification:** `test_kestrel_bin_security_audit_regressions` and `test_kestrel_bin_all_three_presets_wire_packed_and_forgery`.
 
-### CRIT-5: Omitted Gadget-Reconstruction Factors ($256^{\ell_w-1}$ / $b_w$) & MSIS Under-Sizing
-- **Locations:**
-  - `crates/kestrel-pcs/src/params.rs:315-345, 675-775`
-  - `crates/kestrel-pcs/src/tail/ultra/params.rs:194-242, 307, 420-455`
-  - `crates/kestrel-pcs/src/tail/compact32/params.rs` & `compact36/params.rs`
-  - `crates/kestrel-pcs/src/tail/mod.rs:30` (`core_svp_bits_generic`)
-  - `crates/peregrine/src/lib.rs:226-260`
-- **Vulnerability:**
-  1. Packing $\ell_w$ base-$b$ digits of `w_folded` into `W_{i+1}` with only an $\ell_2$ check on `W_{i+1}` amplifies the extracted norm of `G_w(W_{i+1})` by $\sqrt{\sum_\ell b^{2\ell}} \approx b^{\ell_w-1}$ ($65{,}536\times$ for `Peregrine`'s $\ell_w=3$; $2^{40}\times$ for standalone 32-bit `ell_w=6`; $b_w \approx 151\times$ for `Tucked`). This factor was omitted from `extracted_msis_norm()` / `core_svp_bits()` and caused unsafe `stage_profile` rank auto-downgrades.
-  2. Raw undecomposed 32-bit witnesses already have honest column $\ell_2$ norm $\approx 2^{39.2}$—too large for 128b PQ $\mathsf{MSIS}$ over $q_{64}$ at $\kappa \in \{5, 6\}$.
-  3. In `Tucked` (`Ultra`) and `Compact32`, `b_mat` (`k2`) was sized on honest `beta_t` instead of verifier-enforced `beta_next`, and `leaf_a` used $2 \cdot \mathrm{op} \cdot \beta_{\mathrm{leaf}}$ instead of $8 \cdot \mathrm{op} \cdot \beta_{\mathrm{leaf}}$.
-  4. `core_svp_bits_generic` did not return `(0.0, 0.0)` when `log2_beta >= log2_q`.
-- **Fix:**
-  1. Add a direct linear `Bin1Proj256` projection `y_w = Pi_w * G_w(W_{i+1})` (~0.6 KiB, folded into the exact same Bridge-$i$ sumcheck) certifying $\|G_w(W_{i+1}^*)\|_2 \le \mathrm{ef}\cdot\beta_{w,i}$ directly (checking no-wraparound $\sqrt{\sum b^{2\ell}} \cdot \mathrm{ef} \cdot \beta_{i+1} < q / 2$), completely eliminating the $b^{\ell_w-1}$ / $b_w$ blowup.
-  2. Decompose standalone 32-bit input witnesses into 4 signed 8-bit bytes before Stage-0 `A_0` (matching `Akita dense_fp32` and `jolt-kestrel` `BaseFieldB8`), and split `Peregrine`'s 22-bit quotient $K$ into two small limbs (`K_lo`, `K_hi`).
-  3. Size `k2` using `2 * ef * beta_next`, size `leaf_kappa` using `8 * op * leaf_beta`, remove unsafe `stage_profile` downgrades, and return `(0.0, 0.0)` from `core_svp_bits_generic` whenever `log2_beta >= log2_q`.
+### CRIT-5: Omitted Gadget-Reconstruction Factors and MSIS Under-Sizing
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-pcs/src/params.rs`, `crates/kestrel-pcs/src/tail/{mod,ultra,compact32,compact36}/params.rs`, `crates/peregrine/src/lib.rs`, `crates/talon-bench/src/main.rs`.
+- **Vulnerability & Exploit Vector:** Packing $`\ell_w`$ base-$`b`$ gadget digits of `w_folded` into `W_{i+1}` with an $`\ell_2`$ check only on `W_{i+1}` amplifies the extracted norm of $`G_w(W_{i+1})`$ by $`\sqrt{\sum_\ell b^{2\ell}} \approx b^{\ell_w-1}`$, which had been omitted from `extracted_msis_norm()` / `core_svp_bits()`. In addition, undecomposed 32-bit witnesses exceeded 128b PQ $`\mathsf{MSIS}`$ headroom at $`\kappa \in \{5, 6\}`$, `Tucked`/`Compact32` sized `k2` on honest `beta_t` and `leaf_a` on $`2 \cdot \mathrm{op} \cdot \beta_{\mathrm{leaf}}`$ instead of $`8 \cdot \mathrm{op} \cdot \beta_{\mathrm{leaf}}`$, and `core_svp_bits_generic` failed to return `(0.0, 0.0)` when $`\log_2 \beta \ge \log_2 q`$.
+- **Resolution:** Added a direct linear `Bin1` norm check `y_w = Pi_w * G_w(W_{i+1})` (folded into the same Bridge-$`i`$ sumcheck with unconditional mod-$`q`$ no-wrap checks), eliminating the $`b^{\ell_w-1}`$ blowup; decomposed standalone 32-bit prime-field witnesses into two balanced signed 16-bit limbs (`decompose_i32_poly_b16`); enforced tight `stage0_beta_w` for `Peregrine`; sized `kappa_a_mat`, `k2`, and `leaf_kappa` against worst-case extracted norms (`2 * ef * beta_next`, `8 * op * leaf_beta`); removed unsafe rank downgrades; and returned `(0.0, 0.0)` whenever $`\log_2 \beta \ge \log_2 q`$.
+- **Fix Commit(s):** `1e7bdf2`, `080548a`, `8b7c18b` (adaptive 2-level `y_w` in `4691593`).
+- **Verification:** `test_kestrel_pcs_security_audit_regressions`, `test_streaming_i32_b16_and_i8_bit_exact`, `test_peregrine_security_audit_regressions`, plus Core-SVP cross-verification against `scripts/verify_msis.py`.
 
 ---
 
 ## Detailed High Findings
 
-- **HIGH-1 (`kestrel-bin` Stage-1 MSIS slack):** `crates/kestrel-bin/src/protocol.rs:190` uses `Kn2Level` (`ext_w = 25`), pushing strict extracted Stage-1 norm above $P = 3.40 \times 10^8$ for `NP = 2` at $\mu \ge 24$. Fix: switch Stage-1 to `Bin1Proj2Level` (`ext_w = 6`), add `stage1_core_svp_bits()` asserting $\beta_{\mathrm{ext}} < P$, and use `NP = 3` where required for strict 128b PQ.
-- **HIGH-2 (`Bin1` unbounded `u16` nonce grinding):** `talon-math/src/projections/bin1/{mod,single,two_level}.rs` and all verifier call sites accept any `nonce: u16` ($2^{16}$ trials), eroding a single-trial $2^{-128}$ bound to $2^{-112}$. Fix: enforce `nonce <= BIN1_MAX_NONCE` (`63` or `127`) in all verifiers and raise `BIN1_EXTRACTION_FACTOR` (e.g., `2.25 -> 2.50`, giving $128 \cdot 2^{-154.5} < 2^{-147} \ll 2^{-128}$; sync with `talon-lean`).
-- **HIGH-3 (Remove all Tree-vSIS & flatten `Compact32`/`Compact36`):** Delete `MatrixMode::TreeVsis`, `Q64TreeAjtai` tree levels, `Q32ArityRoot`, and `Q32TreeAjtai`/`Q36TreeAjtai` tree levels; convert `Compact32` and `Compact36` to pure unstructured flat $\mathsf{MSIS}$ + SHAKE256 leaf digests.
-- **HIGH-4 (`verify_split_with_seed_inner` empty stages):** `crates/kestrel-pcs/src/engine/verify.rs:46` never verifies `u_right` when `params.stages.is_empty()`. Fix: reject empty `params.stages` with `VerifyError::InvalidDimension`.
-- **HIGH-5 (`peregrine::verify_streaming_i16` unvalidated range):** `crates/peregrine/src/streaming.rs:598` dispatches to AVX-512IFMA `dot_i16_avx512_ifma` assuming `[-6144, 6144]`; uncentered inputs silently overflow 52-bit IFMA lanes on x86\_64 while passing on ARM64 (consensus split). Fix: validate `-6144..=6144` on entry.
-- **HIGH-6 (`jolt-kestrel` one-hot `K = 256` sentinel & `Ext2B8` tag):** `bridge.rs` / `jolt-kestrel/src/lib.rs:724-736` use `u8::MAX` (`255`) as absent sentinel, silently dropping hot row `k = 255` when `one_hot_k == 256`, and lack `k < k_len` / `num_cols <= 64` guards. Also `jolt-kestrel/src/lib.rs:319-330` misclassifies small `Ext2B8` polynomials (`num_vars <= 8`) as `BaseFieldB8`. Fix: switch `hot_indices` to `Vec<Vec<u16>>` (`u16::MAX` sentinel) with explicit bounds checks, and store `encoding_kind` directly in `KestrelOpeningPayload::Dense`.
+### HIGH-1: `kestrel-bin` Stage-1 MSIS Slack
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-bin/src/protocol.rs`, `crates/kestrel-bin/src/lib.rs`.
+- **Issue:** Using `Kn2Level` ($`\mathrm{ef}_w = 25`$) in Stage-1 pushed the strict extracted Stage-1 norm above $`P = 3.40 \times 10^8`$ for `NP = 2` at $`\mu \ge 24`$.
+- **Resolution:** Switched Stage-1 to `Bin1Proj2Level` ($`\mathrm{ef}_w = 6`$), added `KestrelBinV2StrictParams = KestrelBinParams<2, 3>` for universal 129b PQ extraction, and enforced `stage1_core_svp_bits()` asserting $`\beta_{\mathrm{ext}} \lt P`$.
+- **Fix Commit(s):** `080548a`.
+- **Verification:** `test_kestrel_bin_all_three_presets_wire_packed_and_forgery`, `test_kestrel_bin_security_audit_regressions`.
+
+### HIGH-2: `Bin1` Unbounded `u16` Nonce Grinding
+- **Status:** `Verified`
+- **Affected Components:** `crates/talon-math/src/projections/bin1/`, all verifier call sites, `talon-lean`.
+- **Issue:** Verifiers accepted arbitrary `nonce: u16` ($`2^{16}`$ resampling trials), eroding a single-trial $`2^{-128}`$ projection bound to $`2^{-112}`$.
+- **Resolution:** Enforced `nonce <= BIN1_MAX_NONCE` (`127`, 128 trials max) across all verifiers with `BIN1_EXTRACTION_FACTOR = 2.50` and `BIN1_2L_EXTRACTION_FACTOR = 6`, and mechanized both 128-nonce union-bound theorems with zero custom axioms in `talon-lean` (`Talon.Bin1CramerChernoff.bin1_256_modq_soundness_128nonce` and `Talon.ComposedBin1Modular.bin1_2level_modq_soundness_128nonce`).
+- **Fix Commit(s):** `7327cd3`, `080548a` (`Talon`); `05b5e4c`, `fc80563` (`talon-lean`).
+- **Verification:** `test_high2_bin1_nonce_cap_enforced`, plus nonce `BIN1_MAX_NONCE + 1` rejection assertions in `test_kestrel_pcs_security_audit_regressions`, `test_peregrine_security_audit_regressions`, and `test_kestrel_bin_security_audit_regressions`.
+
+### HIGH-3: Remove All Tree-vSIS and Flatten `Compact32` / `Compact36`
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-pcs/src/`, `crates/talon-bench/src/main.rs`.
+- **Issue:** Legacy `MatrixMode::TreeVsis` and tree-Ajtai paths remained in the codebase and `Compact32` / `Compact36` tails, conflicting with the pure unstructured $`\mathsf{MSIS}`$ claim.
+- **Resolution:** Deleted `MatrixMode::TreeVsis`, `Q64TreeAjtai` tree levels, `Q32ArityRoot`, and `Q32TreeAjtai`/`Q36TreeAjtai` tree paths; converted `Compact32` and `Compact36` to pure flat unstructured $`\mathsf{MSIS}`$ + `SHAKE256` leaf digests.
+- **Fix Commit(s):** `1e7bdf2`.
+- **Verification:** `test_flat_msis_all_tail_modes_e2e_and_tamper`, `test_compact32_tail_full_e2e_wire_and_tamper`, `test_compact_tail_full_e2e_wire_and_tamper`.
+
+### HIGH-4: Empty `params.stages` Bypass in `verify_split_with_seed_inner`
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-pcs/src/engine/verify.rs`.
+- **Issue:** When `params.stages` was empty, `verify_split_with_seed_inner` exited without verifying `u_right`.
+- **Resolution:** Rejected empty `params.stages` upfront with `VerifyError::InvalidDimension`.
+- **Fix Commit(s):** `1e7bdf2`.
+- **Verification:** `test_kestrel_pcs_security_audit_regressions`.
+
+### HIGH-5: Unvalidated Input Range in `peregrine::verify_streaming_i16`
+- **Status:** `Verified`
+- **Affected Components:** `crates/peregrine/src/streaming.rs`.
+- **Issue:** AVX-512IFMA `dot_i16_avx512_ifma` relies on centered Falcon-512 coefficients in `[-6144, 6144]`; out-of-range inputs could overflow 52-bit IFMA lanes on x86\_64 while passing on ARM64 (consensus split).
+- **Resolution:** Added explicit `-6144..=6144` input validation on entry to `verify_streaming_i16` and `aggregate_streaming_i16`.
+- **Fix Commit(s):** `080548a`.
+- **Verification:** `test_peregrine_security_audit_regressions` (out-of-range input rejected identically on ARM64 and x86\_64 AVX-512).
+
+### HIGH-6: One-Hot `K = 256` Sentinel Collision and `Ext2B8` Tag Misclassification
+- **Status:** `Verified`
+- **Affected Components:** `crates/kestrel-pcs/src/bridge.rs`, `jolt-kestrel/crates/jolt-kestrel/src/lib.rs`.
+- **Issue:** Using `u8::MAX` (`255`) as the absent sentinel silently dropped row `k = 255` when `one_hot_k == 256`, lacked `k < k_len` / `num_cols <= 64` guards, and misclassified small `Ext2B8` polynomials (`num_vars <= 8`) as `BaseFieldB8`.
+- **Resolution:** Switched `SparseOneHotWitness` to `u16` (`ONE_HOT_ABSENT = u16::MAX`) with explicit bounds checks (reserving `ONE_HOT_ABSENT_U8` strictly for `K < 256` compact paths), and stored `encoding_kind` explicitly in `KestrelOpeningPayload::Dense`.
+- **Fix Commit(s):** `1e7bdf2` (`Talon`), `6dd5ec7` (`jolt-kestrel`).
+- **Verification:** `test_kestrel_pcs_security_audit_regressions`, `test_sparse_one_hot_bit_exact_and_gadget_b8_points`, `test_compact_u8_onehot_nz_rows_and_streaming_q64_b8_bit_exact`, and `jolt-kestrel` integration tests.
 
 ---
 
-## Verified Clean Inventory
+## Medium & Low Findings Detail
 
-The three adversarial auditors independently verified the following components clean (modulo the fixes above):
+| ID | Status | Component | Issue & Resolution | Fix Commit(s) |
+| :--- | :---: | :--- | :--- | :--- |
+| `MED-1` | `Verified` | `kestrel-pcs`, `peregrine`, `kestrel-bin` | Transcript init lacked full parameter binding and Stage-2 bridge seed propagation. Absorbed canonical 32-byte `params_digest` at transcript init across all crates and wired `open_split_with_seed` / `verify_split_with_seed` in `kestrel-bin`. | `1e7bdf2`, `080548a` |
+| `MED-2` | `Verified` | `talon-math/src/wire.rs` | Wire decoder accepted non-minimal bit widths, non-optimal Golomb-Rice `k`, and unbounded unary runs. Enforced `bits == min_signed_bit_width`, `k == optimal_golomb_rice_k`, unary-run DoS cap, and `q > (u64::MAX >> k)` check (`test_canonical_bit_width_and_rice_k_rejected`). | `7327cd3` |
+| `MED-3` | `Verified` | `kestrel-pcs/src/tail/*/params.rs` | Limb-bridge no-wrap checks used `debug_assert!` only. Upgraded to unconditional `assert!`. | `1e7bdf2` |
+| `MED-4` | `Verified` | `talon-math/src/sumcheck/generic.rs` | Generic sumcheck verifiers did not validate round count against caller expectation. Added `expected_rounds: usize` enforcement to `verify_deg2`, `verify_deg3`, and `verify_unified_rounds`. | `7327cd3` |
+| `MED-5` | `Verified` | `talon-math/src/projections/` | `Kn32x32` / `Bin1Proj256` key derivation omitted `seed[24..32]`, `Bin1Proj2Level` silently clamped output slice lengths, and `Kn32x32::apply_i64` lacked `i128`/checked accumulation. Folded full 256-bit seed material, replaced `.min(dst.len())` with `assert!`, switched to checked `i128` accumulation, and enforced `assert!(n_out <= 65536)`. | `7327cd3` |
+| `MED-6` | `Verified` | `talon-math/src/sumcheck/` | Degree-2 sumcheck verifiers did not absorb `final_a` or reject degenerate `final_b == 0`. Added both checks in `verify_deg2_*`. | `7327cd3` |
+| `LOW-1` | `Verified` | `talon-math/src/ring/r64_q36/field.rs` | High-bit truncation in `q36_reduce128`. Fixed full-range reduction (`test_q36_reduce128_full_range`). | `7327cd3` |
+| `LOW-2` | `Verified` | `talon-math/src/ring/r64_q36/challenge.rs` | `challenge64_ball72_cdf` allowed `(w1 = 0, w2 = 0)`. Excluded the zero challenge pair. | `7327cd3` |
+| `LOW-3` | `Verified` | `talon-math/src/transcript.rs` | `Transcript::fork_squeeze` lacked op-tag and label absorption. Added 1-byte op-tag and domain label absorption. | `7327cd3` |
+| `LOW-4` | `Verified` | `peregrine` | Missing upper bound on `n_sigs`, `i64` squaring risk in native verifier/witness builder, and swallowed inner `WireError`. Added `n_sigs <= (1 << 25)`, `i128` squaring, and error preservation. | `080548a` |
+| `LOW-5` | `Verified` | `kestrel-pcs` | In-memory verifier inputs skipped `< q` canonical check, `min_kappa_q32`/`q36` silently capped at `48`, `stage1_ell_w` unchecked, and `SumcheckProofDeg2Q64::wire_bytes()` missed `+1` round byte. Fixed all four checks. | `1e7bdf2` |
+| `LOW-6` | `Verified` | `jolt-kestrel`, `aerie-kestrel` | Added defensive `num_vars <= setup.max_num_vars`, `!commitment.is_one_hot`, explicit `tail_mode` header/setup binding, and self-contained `final_group.evaluations` transcript absorption in `jolt-kestrel-verifier`; fixed stale `w = 7` comment in `aerie-kestrel`. | `6dd5ec7` |
+
+---
+
+## Verified-Clean Component Inventory
+
+The internal audit independently verified the following components clean (modulo the remediated findings above):
+
 1. **Primes, irreducibility, roots of unity, and CRT constants:** `Q64_P`, `GOLDILOCKS_P`, `P2`, `Q32_P`, `Q36_P`, `IFMA_P0..P2`, non-residues, and all CRT inverses/products.
-2. **Deterministic challenge-difference invertibility:** All nonzero $c - c'$ in $\mathcal{C}_{128}$ (mod $q_{64}$) and $\mathcal{C}_{64}$ (all 8 CRT slots $K_0$ mod $q_{32}$, resultant bound $2^{28} < q_{32}$).
-3. **AVX-512IFMA / AVX-512BW / 50-bit Crandall RNS overflow margins:** Including `q64_flat_stream_comb_ifma_avx512` (52+12 IFMA contraction, `CHUNK = 1024`), 2-prime/3-prime switchover thresholds, and $S_{648}$ MACs.
-4. **Projection transpose & verifier-eval exactness:** `Kn32x32`, `Kn2Level`, `Bin1Proj256`, `Bin1Proj2Level`, `StructuredKaneNelson`, `DeferredSknState` across power-of-two and non-power-of-two lengths.
-5. **`Peregrine` Falcon-512 algebra & mod-$q_{64}$ non-wraparound** (for $N \le 2^{25}$), 3-limb Goldilocks negacyclic convolution (`ntt_ring.rs`), unified degree-3 sumcheck, and Epoch offload batching.
-6. **`KestrelBin` $S_{648} \leftrightarrow \mathbb{F}_{2^{162}}^4$ embedding**, exact-64 CRT, and `Challenge162Signed` mod-2 injectivity.
+2. **Deterministic challenge-difference invertibility:** All nonzero $`c - c'`$ in $`\mathcal{C}_{128}`$ (mod $`q_{64}`$) and $`\mathcal{C}_{64}`$ (all 8 CRT slots $`K_0`$ mod $`q_{32}`$, resultant bound $`2^{28} \lt q_{32}`$).
+3. **AVX-512IFMA / AVX-512BW / 50-bit Crandall RNS overflow margins:** Including `q64_flat_stream_comb_ifma_avx512` (52+12 IFMA contraction, `CHUNK = 1024`), 2-prime/3-prime switchover thresholds, and $`S_{648}`$ MACs.
+4. **Projection transpose & verifier-eval exactness:** `Kn32x32`, `Kn2Level`, `Bin1Proj256`, `Bin1Proj2Level`, `StructuredKaneNelson`, and `DeferredSknState` across power-of-two and non-power-of-two lengths.
+5. **`Peregrine` Falcon-512 algebra & mod-$`q_{64}`$ non-wraparound** (for $`N \le 2^{25}`$), 3-limb Goldilocks negacyclic convolution (`ntt_ring.rs`), unified degree-3 sumcheck, and Epoch offload batching.
+6. **`KestrelBin` $`S_{648} \leftrightarrow \mathbb{F}_{2^{162}}^4`$ embedding**, exact-64 CRT, and `Challenge162Signed` mod-2 injectivity.
 7. **`Jolt-Kestrel` & `Aerie-Kestrel` commitment/transcript binding**, `FusedStage0` slot layout, and zero `TreeVsis` usage in downstream adapters.
 
 ---
 
-## Phased Remediation Plan
+## Completed Remediation History
 
-- **Pass 1 (`talon-math`):** CRIT-2 (`Shake256` XOF), CRIT-3 (`checked_l2_norm_sq_i64`), HIGH-2 (`BIN1_MAX_NONCE` + factor), MED-2/4/5/6, LOW-1/2/3.
-- **Pass 2 (`kestrel-pcs`):** HIGH-3 (remove all Tree-vSIS + flatten `C32`/`C36`), CRIT-1 (`u_z` pre-challenge commit), CRIT-5 (`y_w` on $G_w(W_{i+1})$ + Core-SVP sizing + 4-byte standalone helper), HIGH-4 (`verify_split`), HIGH-6 (`SparseOneHotWitness` `u16`), MED-1/3, LOW-5.
-- **Pass 3 (`peregrine`, `kestrel-bin`, `jolt-kestrel`, `aerie-kestrel`, `talon-lean`):** CRIT-4 (`q_quot`/`s_lift`), CRIT-5 (`Peregrine` split $K$), HIGH-1 (`Bin1Proj2Level` Stage-1), HIGH-5 (`verify_streaming_i16`), HIGH-6 (`jolt-kestrel` `K=256` & `Ext2B8`), LOW-4/6, adversarial forgery regression tests for every Critical/High bug.
-- **Pass 4 (Verification & Re-benchmark — Complete):** Full ARM64 + Zen 5 AVX-512IFMA debug/release CI (`fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `#![forbid(unsafe_code)]` across protocol/CLI crates), fresh Zen 5 benchmark refresh across `talon-bench`, `aerie-kestrel`, and `lattice-jolt`, plus `birds-of-a-feather/` manuscript and `README.md` sync.
+All four remediation and verification passes from the December 2026 audit campaign are complete:
+
+| Pass | Scope | Status | Key Commits | Verification Outcome |
+| :--- | :--- | :---: | :--- | :--- |
+| **Pass 1** | `talon-math` (`CRIT-2/3`, `HIGH-2`, `MED-2/4/5/6`, `LOW-1/2/3`) | `Completed` | `7327cd3` | All `talon-math` unit, NIST vector, canonical-wire, and wraparound tests passing on ARM64 + AVX-512. |
+| **Pass 2** | `kestrel-pcs` (`CRIT-1/5`, `HIGH-3/4/6`, `MED-1/3`, `LOW-5`) | `Completed` | `1e7bdf2`, `8b7c18b` | Pre-challenge `u_z`, linear `y_w`, Core-SVP sizing, $`2{\times}16`$-bit witness split, and Tree-vSIS removal verified across all tail modes. |
+| **Pass 3** | `peregrine`, `kestrel-bin`, adapters, `talon-lean` (`CRIT-4/5`, `HIGH-1/2/5/6`, `LOW-4/6`) | `Completed` | `080548a`, `38780a7`, `6dd5ec7`, `05b5e4c` | Adversarial forgery regression suites passing across all protocol crates; 128-nonce union bounds mechanized in `talon-lean` with zero axioms. |
+| **Pass 4** | Cross-ISA CI, `unsafe` isolation, lints, benchmarks, & manuscript sync | `Completed` | `acea123`, `b2b5bfb`, `f302fc5`, `fc80563` | 78 workspace tests green on ARM64 NEON and AWS Zen 5 AVX-512IFMA (`fmt`, `clippy -D warnings`, `rustdoc -D warnings`, `#![forbid(unsafe_code)]` in protocol/CLI crates); `talon-lean` `lake build` green (3,668 jobs, 0 `sorry`, 0 custom axioms); paper & READMEs synced. |
