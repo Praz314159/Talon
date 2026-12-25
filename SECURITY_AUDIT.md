@@ -11,7 +11,7 @@
 ## Summary Checklist
 
 ### Critical (5)
-- [x] **CRIT-1:** Pre-challenge commitment $\bm u_{z,i}$ for column evaluations $Z_i$ (`kestrel-pcs` code + explicit $Z_{0,0}=\lambda c_1, Z_{0,1}=-\lambda c_0$ forgery tests verified; `sec-kestrel.tex` update scheduled in Pass 4)
+- [x] **CRIT-1:** Pre-challenge commitment $\mathbf{u}_{z,i}$ for column evaluations $Z_i$ (`kestrel-pcs` code + explicit $Z_{0,0}=\lambda c_1, Z_{0,1}=-\lambda c_0$ forgery tests verified; `sec-kestrel.tex` updated)
 - [x] **CRIT-2:** Replace 64-bit `FastPrng` with 256-bit `Shake256` XOF in all Fiat–Shamir challenge & matrix samplers (`talon-math`, `kestrel-pcs`, `kestrel-bin`)
 - [x] **CRIT-3:** Eliminate `u128` wraparound in `l2_norm_sq_i64`, `.saturating_mul` on `max_sq`, and add `linf` guards on all `y` and `proof.leaf` (`talon-math`, `kestrel-pcs`, `peregrine`, `kestrel-bin`; release-mode wrapping regression tests verified)
 - [x] **CRIT-4:** Enforce strict verifier bounds on `proof.q_quot` (`Q_QUOT_MAX = 2^{42}`) and `proof.s_lift` (`S_LIFT_MAX = 2^{48}`) with unconditional mod-$Q_{64}$ no-wrap assertions (`kestrel-bin`)
@@ -51,11 +51,11 @@
   - `crates/kestrel-pcs/src/tail/compact32/protocol.rs` & `tail/compact36/protocol.rs`
   - Manuscript: `birds-of-a-feather/sec-kestrel.tex` (`lem:single-stage-extract`, `alg:kestrel-open`, `alg:kestrel-verify`)
 - **Vulnerability:** Every folding stage samples folding challenges `cs = Challenge128::sample_vec(&mut tr, b"fold_c", lay.m_i)` (or `Challenge64::sample_vec`) **before** the column evaluation polynomials $Z_i$ are committed or absorbed into `tr`. `Z_hat` is only committed inside `u_next` *after* `cs` is known.
-- **Exploit:** Commit to $\bm W_0 = \bm 0$ (`u_1 = 0`, `T_hat = 0`). After reading `cs = (c_0, c_1, ...)`, set `w_hat = 0`, `T_hat = 0`, $Z_{0,j} = 0$ for $j \ge 2$, and $Z_{0,0} = \lambda c_1,\; Z_{0,1} = -\lambda c_0$ where $\lambda$ is solved so $\sum_j \eq(r_{\mathrm{col}}, j)\langle \eq(r_{\mathrm{coeff}}), Z_{0,j}\rangle = \text{claim}_{\text{fake}}$. Then $\sum_j c_j Z_{0,j} = 0$ identically by ring commutativity, all Bridge-0 equations hold, and all remaining stages run honestly. Breaks standalone `Kestrel`, `Peregrine` (0 valid signatures), `KestrelBin`, and `Jolt+Kestrel` in milliseconds.
+- **Exploit:** Commit to $\mathbf{W}_0 = \mathbf{0}$ (`u_1 = 0`, `T_hat = 0`). After reading `cs = (c_0, c_1, ...)`, set `w_hat = 0`, `T_hat = 0`, $Z_{0,j} = 0$ for $j \ge 2$, and $Z_{0,0} = \lambda c_1,\; Z_{0,1} = -\lambda c_0$ where $\lambda$ is solved so $\sum_j \widetilde{\mathrm{eq}}(r_{\mathrm{col}}, j)\langle \widetilde{\mathrm{eq}}(r_{\mathrm{coeff}}), Z_{0,j}\rangle = \text{claim}_{\text{fake}}$. Then $\sum_j c_j Z_{0,j} = 0$ identically by ring commutativity, all Bridge-0 equations hold, and all remaining stages run honestly. Breaks standalone `Kestrel`, `Peregrine` (0 valid signatures), `KestrelBin`, and `Jolt+Kestrel` in milliseconds.
 - **Fix:**
-  - Commit $\widehat{\bm Z}_i$ via a flat unstructured Ajtai commitment $\bm u_{z,i} = \bm B_{z,i}\widehat{\bm Z}_i \bmod q$ and absorb $\bm u_{z,i}$ into `tr` **strictly before** sampling `fold_c`, binding $\bm B_{z,i}\widehat{\bm Z}_i = \bm u_{z,i}$ in Bridge-$i$. Because $\bm B_{z,i}$ has no $2T$ rewinding factor, $\kappa_z = 3$ ($3\text{ KiB}$) yields $>218\text{b}$ PQ over $q_{64}$.
+  - Commit $\widehat{\mathbf{Z}}_i$ via a flat unstructured Ajtai commitment $\mathbf{u}_{z,i} = \mathbf{B}_{z,i}\widehat{\mathbf{Z}}_i \bmod q$ and absorb $\mathbf{u}_{z,i}$ into `tr` **strictly before** sampling `fold_c`, binding $\mathbf{B}_{z,i}\widehat{\mathbf{Z}}_i = \mathbf{u}_{z,i}$ in Bridge-$i$. Because $\mathbf{B}_{z,i}$ has no $2T$ rewinding factor, $\kappa_z = 3$ ($3\text{ KiB}$) yields $>218\text{b}$ PQ over $q_{64}$.
   - In inner `Tucked` stages where $r_i \le \kappa_z$, optionally send $Z_i$ directly in the clear before `fold_c` (avoiding packing `z_polys` into `s_next` altogether).
-  - Update `lem:single-stage-extract` and `alg:kestrel-open`/`alg:kestrel-verify` in `sec-kestrel.tex` so $\widehat{\bm Z}_i$ is bound prior to $\bm c_i$.
+  - Update `lem:single-stage-extract` and `alg:kestrel-open`/`alg:kestrel-verify` in `sec-kestrel.tex` so $\widehat{\mathbf{Z}}_i$ is bound prior to $\mathbf{c}_i$.
 - **Required Regression Test:** Adversarial forgery test constructing the $Z_{0,0} = \lambda c_1,\; Z_{0,1} = -\lambda c_0$ payload and asserting verifier rejection on `Kestrel`, `Peregrine`, and `KestrelBin`.
 
 ### CRIT-2: 64-Bit `FastPrng` Truncates All Fiat–Shamir Challenges ($2^{63}$ cl / $2^{32}$ PQ)

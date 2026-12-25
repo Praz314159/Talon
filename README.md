@@ -1,83 +1,126 @@
-# Talon
+<p align="center">
+  <img src="assets/talon-banner.png" alt="Talon — Birds of a Feather Fold Together" width="840">
+</p>
 
-**SIMD-accelerated post-quantum lattice polynomial commitments and Falcon-512 signature aggregation in pure, zero-dependency Rust.**
+Pure-Rust, zero-dependency implementations of **Kestrel** (transparent prime-field lattice polynomial commitments), **Kestrel-Bin** (streaming binary-field commitments over $\mathbb{F}_{2^{162}}$), and **Peregrine** (single-field Falcon-512 signature aggregation), accompanying *Birds of a Feather Fold Together*.
 
-Companion implementation for *Birds of a Feather Fold Together*.
+---
 
 ## Workspace Architecture
 
 ```text
 talon/
 ├── crates/
-│   ├── talon-math/    # SIMD Lattice-ZK math engine (DualNegacyclicNtt128, Crandall 2^64-59
-│   │                  # sumcheck, S648 binary-LUT NTT, AVX-512 KN(32,32) & Bin1(256) projections,
-│   │                  # SHAKE256, Golomb–Rice & canonical bit-packed wire codecs)
-│   ├── kestrel-pcs/   # Kestrel: transparent linear-time prime-field PCS with shared commitments
-│   │                  # and selectable Fanned (fast verify) / Tucked (minimum-size) opening tails
-│   ├── kestrel-bin/   # Kestrel-Bin: O(log M)-RAM streaming binary-field PCS over F_{2^162} & S_648
-│   ├── peregrine/     # Peregrine: single-field Falcon-512 post-quantum consensus signature aggregation
-│   └── talon-bench/   # Unified CLI reproducing all Kestrel, Kestrel-Bin, and Peregrine benchmarks
+│   ├── talon-math/    # SIMD arithmetic core: DualNegacyclicNtt128, Crandall 2^64-59 sumcheck,
+│   │                  # S_648 15-bit RNS NTT, VAES-512 / SHAKE256-x8 matrix expansion,
+│   │                  # CLT-free KN(32,32) & Bin_1(256) projections, canonical wire codecs
+│   ├── kestrel-pcs/   # Kestrel: flat unstructured MSIS PCS with O(1)-memory streaming commits
+│   │                  # and selectable Fanned (fast verify) / Tucked (compact) opening tails
+│   ├── kestrel-bin/   # Kestrel-Bin: split-root S_648 binary-field PCS over F_{2^162}
+│   ├── peregrine/     # Peregrine: single-field Falcon-512 aggregation (Stream-C/P and Epoch)
+│   └── talon-bench/   # Unified benchmark CLI reproducing standalone, binary, and Falcon sweeps
 ```
 
-### Design Principles
-- **Zero third-party dependencies:** Pure Rust `std` plus runtime-dispatched hardware intrinsics (`AVX-512F/DQ/BW/VL/IFMA`, `NEON`). All `unsafe` SIMD kernels are isolated inside `talon-math` behind zero-cost runtime capability tokens; every protocol and CLI crate (`kestrel-pcs`, `kestrel-bin`, `peregrine`, `talon-bench`) enforces `#![forbid(unsafe_code)]`.
-- **One commitment, two Pareto-optimal tails:** `TailMode::Fanned` (direct single-modulus $q_{64}$ tail — fastest prove and millisecond verification) and `TailMode::Tucked` (32-bit `Bin1` + short-inverse + Golomb–Rice tail — minimum linear Module-SIS proof footprint) share **byte-identical `KestrelCommitment`s** (with `Compact36`/`Compact32` retained for ablation studies).
-- **Canonical binary wire codecs:** Every commitment and proof (`KestrelCommitment`, `KestrelProof`, `KestrelBinCommitment`, `KestrelBinProof`, `StreamingProof`, `EpochProof`) implements strict `to_bytes()` / `from_bytes()` with canonical `< p` checks, exact bit-packing, and zero-padding enforcement. Reported proof sizes are exact serialized byte lengths.
-- **Pure library APIs:** Explicit `ProverConfig` thread control, structured `VerifyError` enums, and structured profiling outputs—no hidden environment-variable or `stderr` side effects.
-- **First-class linear homomorphism, fused Stage-0 packing & streaming:** `KestrelCommitment::combine_add` supports homomorphic batching/folding, `plan_fused_stage0` / `open_fused_one_hot_with_seed_ext` packs sparse one-hot + dense auxiliary polynomials into a single proof, and `BinaryWitness::PackedS648` enables zero-transpose streaming over compact `162`-bit binary witnesses.
+### Companion Repositories
+
+| Repository | Role |
+| :--- | :--- |
+| [**Talon**](https://github.com/Praz314159/Talon) *(this repo)* | Core pure-Rust workspace (`talon-math`, `kestrel-pcs`, `kestrel-bin`, `peregrine`, `talon-bench`) |
+| [**talon-lean**](https://github.com/Praz314159/talon-lean) | Zero-axiom Lean 4 + Mathlib mechanization of all modular projection theorems and the linear-MSIS floor |
+| [**jolt-kestrel**](https://github.com/Praz314159/jolt-kestrel) | Drop-in Kestrel PCS adapter for Modular Lattice Jolt (14 RISC-V workloads) |
+
+---
+
+## Design Guarantees
+
+- **Zero third-party dependencies:** All library crates depend solely on Rust `std` and runtime-dispatched hardware intrinsics (`AVX-512F/DQ/BW/VL/IFMA/VAES` on `x86_64`, `NEON` on `aarch64`, with portable scalar fallbacks). All `unsafe` SIMD kernels are isolated inside `talon-math` behind zero-cost runtime capability tokens; every protocol and CLI crate enforces `#![forbid(unsafe_code)]`.
+- **Standard unstructured assumptions only:** Commitments use flat unstructured Module-SIS over $R_q = \mathbb{Z}_q[Y]/(Y^{128}+1)$ ($q = 2^{64}-59$) and `SHAKE256` XOF transcripts (with an opt-in `BLAKE3` prehash path in `peregrine` for hash-parity ablations). Zero Tree-vSIS assumptions, zero offline witness-dependent schedule planners, and zero central-limit projection heuristics.
+- **Decoupled opening tails:** `TailMode::Fanned` (direct $R_q$ opening for speed) and `TailMode::Tucked` (limb-bridged $32$-bit $\bar{R}_{\bar{q}}$ tail with $256$-row $\mathrm{Bin}_1$ resets for minimum wire size) open **byte-identical `KestrelCommitment` roots** without re-committing (`Compact36` and `Compact32` are retained for ablation studies).
+- **Streaming narrow-value memory discipline:** Outer committing runs in $O(1)$ working memory with zero stored commitment key, streaming balanced $2{\times}16$-bit prime limbs, single-pass sparse one-hot lookup tables (`plan_fused_stage0` / `open_fused_one_hot_with_seed_ext`), and native `PackedS648` binary witnesses.
+- **Canonical wire serialization:** Every commitment and proof type implements strict `to_bytes()` / `from_bytes()` checking canonical `< q` limbs, minimal bit widths, optimal Golomb-Rice parameters, bounded unary runs, and zero padding bits. Every proof size reported below is an exact `to_bytes().len()` measurement.
+
+---
 
 ## Quick Start
 
+Requires a current stable Rust toolchain (Edition 2024).
+
 ```bash
-# Run the full test suite (all crates + canonical wire roundtrips + forgery tests)
+# Run the full test suite (all crates, SIMD-vs-scalar parity, canonical codecs, forgery tests)
 RUSTFLAGS="-C target-cpu=native" cargo test --workspace --release
 
-# Run unified benchmarks
+# Standalone prime-field Kestrel (32-bit signed polynomials, Fanned / C36 / C32 / Tucked)
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p talon-bench -- --suite rokoko --max-mu 28
+
+# Streaming binary-field Kestrel-Bin (PackedS648, 2.72B bits at mu=24)
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p talon-bench -- --suite bin --tail tucked --packed --max-mu 24
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p talon-bench -- --suite bin-r1 --tail tucked --packed --max-mu 24
+
+# Single-field Falcon-512 aggregation in Peregrine (N = 256 .. 32,768)
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p talon-bench -- --suite peregrine
 ```
 
-### Benchmark Options
-- `--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all` — select benchmark suite
-- `--tail fanned|tucked|compact36|compact32` — select opening tail mode (defaults to `fanned`; `rokoko` and `peregrine` sweep modes)
-- `--threads N` — pin worker thread count (e.g., `--threads 1` or `--threads 16`)
-- `--packed` — also benchmark native `S648`-packed binary witnesses (`BinaryWitness::PackedS648`)
-- `--profile` — print structured per-phase timing breakdowns
-- `--max-mu N` — cap log witness size for quick local smoke runs
+### Benchmark CLI Options
 
-## Headline Benchmarks (AMD EPYC 9R45 Zen 5 AVX-512, 16 vCPUs, Exact `to_bytes()` Sizes)
+| Flag | Description |
+| :--- | :--- |
+| `--suite <name>` | `pcs`, `pcs-ab`, `rokoko`, `bin`, `bin-r1`, `peregrine`, or `all` |
+| `--tail <mode>` | `fanned` (default), `tucked`, `compact36`, or `compact32` |
+| `--threads <N>` | Pin worker count (e.g., `--threads 1` or `--threads 16`) |
+| `--packed` | Benchmark native `BinaryWitness::PackedS648` streaming layout |
+| `--profile` | Print per-phase timing breakdowns |
+| `--max-mu <N>` | Cap $\log_2$ witness size for quick local smoke runs |
 
-All rows below are measured on the post-audit flat-$\mathsf{MSIS}$ implementation (`SHAKE256` XOF, pre-challenge $\bm u_{z,i}$, direct $\bm y_w$, checked norms, bounded resampling nonces). Security cells report $\mathsf{MSIS}$ Core-SVP bits (classical / PQ; interactive soundness $\le 128\text{b}$).
+---
 
-| System | Workload | Security (cl / PQ) | Proof (wire) | Setup | Commit | Total Prove | Verify (16t / 1t) |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`Kestrel-Tucked`** (`P160`) | $2^{26}$ (32-bit signed, $2{\times}16\text{b}$) | `141.3 / 128.3b` | **`58.34 KiB`** | `11.2 ms` | `105.2 ms` | `404.2 ms` | `11.5 / 92.0 ms` |
-| **`Kestrel-Fanned`** (`P160`) | $2^{26}$ (32-bit signed, $2{\times}16\text{b}$) | `143.1 / 129.8b` | `96.74 KiB` | **`<0.1 ms`** | `106.4 ms` | **`368.7 ms`** | **`7.89 / 42.4 ms`** |
-| **`Kestrel-Tucked`** (`P160`) | $2^{28}$ (32-bit signed, $2{\times}16\text{b}$) | `142.5 / 129.3b` | **`60.01 KiB`** | `5.7 ms` | `512.3 ms` | `1068.0 ms` | `14.7 / 138.7 ms` |
-| **`Kestrel-Tucked`** (`P192`) | $2^{28}$ (32-bit signed, $2{\times}16\text{b}$) | `160.6 / 145.8b` | `63.04 KiB` | `15.8 ms` | `541.9 ms` | `1116.5 ms` | `15.4 / 131.7 ms` |
-| **`Kestrel-Fanned`** (`P160`) | $2^{28}$ (32-bit signed, $2{\times}16\text{b}$) | `148.3 / 134.6b` | `96.88 KiB` | **`<0.1 ms`** | `508.4 ms` | **`1017.9 ms`** | **`9.24 / 65.7 ms`** |
-| **`Kestrel-Tucked`** (`P160`) | $2^{26}$ (8-bit small-norm) | `142.8 / 129.6b` | **`52.35 KiB`** | `5.5 ms` | `36.3 ms` | `144.0 ms` | `8.13 / 55.4 ms` |
-| **`Kestrel-Fanned`** (`P160`) | $2^{26}$ (8-bit small-norm) | `149.5 / 135.7b` | `95.92 KiB` | **`<0.1 ms`** | `36.7 ms` | **`122.6 ms`** | **`6.16 / 28.9 ms`** |
-| **`Kestrel-Tucked`** (`P160`) | $2^{28}$ (8-bit small-norm) | `141.3 / 128.3b` | **`58.12 KiB`** | `11.0 ms` | `134.0 ms` | `465.0 ms` | `15.5 / 104.0 ms` |
-| **`Kestrel-Fanned`** (`P192`) | $2^{28}$ (8-bit small-norm) | `161.2 / 146.3b` | `103.60 KiB` | **`<0.1 ms`** | `131.7 ms` | **`392.2 ms`** | **`7.21 / 61.2 ms`** |
-| **`Kestrel-Bin` v2 3p Tucked** (`PackedS648`) | $2^{24}$ (`2.72B` bits / 340 MB) | `183.6b` Stg-1 / `129.3b` PQ | `89.2 KiB` | — | `112.9 ms` (`3.01 GB/s`) | `617.7 ms` | `30.2 ms` |
-| **`Kestrel-Bin` v2 2p Tucked** (`PackedS648`) | $2^{24}$ (`2.72B` bits / 340 MB) | `114.2b` Stg-1 / `129.3b` PQ | **`86.2 KiB`** | — | `80.6 ms` (`4.21 GB/s`) | `591.0 ms` | `26.5 ms` |
-| **`Kestrel-Bin` R1-2p Tucked** (`PackedS648`, direct) | $2^{24}$ (`2.72B` bits / 340 MB) | `116.3b` Stg-2 PQ (direct Stg-1) | `78.9 KiB` | — | `60.2 ms` (`5.64 GB/s`) | `404.4 ms` | `24.0 ms` |
-| **`Kestrel-Bin` R1-2p Fanned** (`PackedS648`, direct) | $2^{24}$ (`2.72B` bits / 340 MB) | `117.1b` Stg-2 PQ (direct Stg-1) | `111.9 KiB` | — | **`54.0 ms` (`6.29 GB/s`)** | **`335.3 ms`** | `17.5 ms` |
-| **`Peregrine-Tucked`** (`Stream-C`) | `32,768` Falcon-512 sigs | `142.2 / 129.1b` | **`62.72 KiB`** | `17.4 ms` | — | `650.3 ms` (`50.4K/s`) | `12.8 / 92.0 ms` |
-| **`Peregrine-Tucked`** (`Stream-P`) | `32,768` Falcon-512 sigs | `142.2 / 129.1b` | `62.76 KiB` | `17.4 ms` | — | `623.0 ms` (`52.6K/s`) | `15.9 / 111.4 ms` |
-| **`Peregrine-Tucked`** (`Epoch`, 0 raw PKs) | `32,768` Falcon-512 sigs | `141.3 / 128.3b` | `65.60 KiB` | `17.4 ms` | — | `981.9 ms` (`33.4K/s`) | `11.9 / 91.2 ms` |
-| **`Peregrine-Fanned`** (`Stream-C`) | `32,768` Falcon-512 sigs | `142.2 / 129.1b` | `103.00 KiB` | **`0.1 ms`** | — | `624.9 ms` (`52.4K/s`) | `9.16 / 58.3 ms` |
-| **`Peregrine-Fanned`** (`Stream-P`) | `32,768` Falcon-512 sigs | `142.2 / 129.1b` | `102.95 KiB` | **`0.1 ms`** | — | **`608.3 ms` (`53.9K/s`)** | `11.7 / 73.3 ms` |
-| **`Peregrine-Fanned`** (`Epoch`, 0 raw PKs) | `32,768` Falcon-512 sigs | `157.4 / 142.8b` | `103.93 KiB` | **`0.1 ms`** | — | `986.8 ms` (`33.2K/s`) | **`8.65 / 42.4 ms`** |
+## Reference Benchmarks
 
-*All proof sizes above are exact canonical wire byte lengths (`proof.to_bytes().len()`), verified via strict round-trip deserialization.*
+Measured at commit `f302fc5` on a dedicated AWS `m8a.4xlarge` host (AMD EPYC 9R45 Zen 5, 16 vCPUs, AVX-512IFMA/BW/VAES, `RUSTFLAGS="-C target-cpu=native"`). Security columns report $\mathsf{MSIS}$ Core-SVP bits (classical / post-quantum; interactive soundness $\le 128\text{b}$). Peak RSS is measured externally via `/usr/bin/time -v`, and proof sizes are exact canonical wire bytes.
 
-## Contributing, Security & CI
+### Standalone Prime-Field Kestrel (32-bit Signed Polynomials)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md), and the completed internal adversarial audit report in [SECURITY_AUDIT.md](SECURITY_AUDIT.md) (23/23 findings remediated with adversarial regression tests).
+| Variant | Size $M$ | Core-SVP (cl / PQ) | Proof | Setup | Commit (16t) | Total Prove (16t) | Verify (16t / 1t) | Peak RAM |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Kestrel-Fanned** ($\kappa=5$) | $2^{26}$ | `143.7 / 130.4b` | `89.58 KiB` | `0.1 ms` | `48.6 ms` | `165.6 ms` | `6.58 / 39.09 ms` | `0.43 GiB` |
+| **Kestrel-Tucked** ($\kappa=5$) | $2^{26}$ | `142.5 / 129.3b` | `58.01 KiB` | `6.0 ms` | `47.3 ms` | `176.3 ms` | `9.24 / 50.76 ms` | `0.43 GiB` |
+| **Kestrel-Fanned** ($\kappa=6$) | $2^{26}$ | `165.6 / 150.3b` | `94.95 KiB` | `0.1 ms` | `55.4 ms` | `176.1 ms` | `6.48 / 34.98 ms` | `0.43 GiB` |
+| **Kestrel-Tucked** ($\kappa=6$) | $2^{26}$ | `161.2 / 146.3b` | `63.70 KiB` | `5.5 ms` | `51.9 ms` | `188.3 ms` | `8.40 / 47.60 ms` | `0.43 GiB` |
+| **Kestrel-Fanned** ($\kappa=5$) | $2^{28}$ | `141.9 / 128.8b` | `90.18 KiB` | `0.1 ms` | `193.8 ms` | `401.2 ms` | `5.94 / 33.24 ms` | `1.30 GiB` |
+| **Kestrel-Tucked** ($\kappa=5$) | $2^{28}$ | `141.6 / 128.5b` | `59.13 KiB` | `2.7 ms` | `178.1 ms` | `403.8 ms` | `8.68 / 46.95 ms` | `1.30 GiB` |
+| **Kestrel-Fanned** ($\kappa=6$) | $2^{28}$ | `162.1 / 147.1b` | `95.18 KiB` | `0.1 ms` | `192.2 ms` | `400.3 ms` | `6.49 / 42.90 ms` | `1.30 GiB` |
+| **Kestrel-Tucked** ($\kappa=6$) | $2^{28}$ | `161.2 / 146.3b` | `64.88 KiB` | `6.3 ms` | `183.6 ms` | `418.3 ms` | `10.14 / 56.85 ms` | `1.30 GiB` |
+
+### Streaming Binary-Field Kestrel-Bin ($2^{24}$ Elements = 2.72B Bits / 340 MB, `PackedS648`)
+
+| Preset | Extraction Model | Proof | Commit (16t) | Commit Rate | Total Prove (16t) | Verify (16t) | Peak RAM |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(2,3)}$ **Tucked** | `184 / 129b PQ` (universal) | `59.8 KiB` | `82.3 ms` | `4.13 GB/s` | `297.1 ms` | `7.51 ms` | `0.66 GiB` |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(2,2)}$ **Tucked** | `114b PQ` (random witness) | `58.7 KiB` | `60.6 ms` | `5.61 GB/s` | `245.6 ms` | `6.70 ms` | `0.66 GiB` |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(2,2)}$ **Fanned** | `114b PQ` (random witness) | `89.7 KiB` | `61.3 ms` | `5.54 GB/s` | `233.6 ms` | `4.81 ms` | `0.66 GiB` |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(1,3)}$ **Tucked** | `127b PQ` (rank-1 direct) | `59.7 KiB` | `69.6 ms` | `4.88 GB/s` | `241.7 ms` | `6.20 ms` | `0.57 GiB` |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(1,2)}$ **Tucked** | `100b PQ` (rank-1 direct) | `57.1 KiB` | `49.6 ms` | `6.85 GB/s` | `197.9 ms` | `7.05 ms` | `0.57 GiB` |
+| $\mathbf{Kestrel}_{\mathbb{F}_2}^{(1,2)}$ **Fanned** | `100b PQ` (rank-1 direct) | `84.4 KiB` | `49.7 ms` | `6.84 GB/s` | `188.0 ms` | `3.86 ms` | `0.57 GiB` |
+
+### Single-Field Falcon-512 Aggregation in Peregrine ($N = 32{,}768$ Signatures, `0.98 GiB` Peak RAM)
+
+| Mode & Tail | Core-SVP (PQ) | Proof | Setup | Prove (16t) | Throughput | Verify (16t / 1t) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Peregrine-Tucked** (`Stream-C`, `SHAKE256`) | `129.8b` | `61.3 KiB` | `18.7 ms` | `466.2 ms` | `70.3K sig/s` | `11.0 / 74.8 ms` |
+| **Peregrine-Tucked** (`Stream-C`, `BLAKE3`) | `129.8b` | `61.3 KiB` | `18.7 ms` | `464.6 ms` | `70.5K sig/s` | `11.2 / 76.8 ms` |
+| **Peregrine-Tucked** (`Stream-P`) | `129.8b` | `61.4 KiB` | `18.7 ms` | `477.8 ms` | `68.6K sig/s` | `12.9 / 85.7 ms` |
+| **Peregrine-Tucked** (`Epoch`) | `129.6b` | `61.9 KiB` | `18.7 ms` | `482.9 ms` | `67.9K sig/s` | `8.53 / 47.6 ms` |
+| **Peregrine-Fanned** (`Stream-C`) | `130.6b` | `95.0 KiB` | `0.1 ms` | `458.2 ms` | `71.5K sig/s` | `8.70 / 52.5 ms` |
+| **Peregrine-Fanned** (`Stream-P`) | `130.6b` | `95.1 KiB` | `0.1 ms` | `452.0 ms` | `72.5K sig/s` | `10.0 / 63.4 ms` |
+| **Peregrine-Fanned** (`Epoch`) | `130.4b` | `95.5 KiB` | `0.1 ms` | `447.6 ms` | `73.2K sig/s` | `5.88 / 26.1 ms` |
+
+---
+
+## Security, Verification & Contributing
+
+- **Formal verification:** Every modular projection theorem and concrete $2^{-128}$ parameter bound (`Bin_1`, `Bin_1^(2)`, `KN(32,32)`, `KN^(2)`, 128-nonce resampling union bounds, and the linear-MSIS AM-GM floor) is mechanized in Lean 4 with zero `sorry`s and zero custom axioms in [`talon-lean`](https://github.com/Praz314159/talon-lean).
+- **Internal security audit:** See [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) for the line-by-line adversarial audit tracker (23/23 findings remediated with dedicated forgery regression tests), [`SECURITY.md`](SECURITY.md) for disclosure policy, and [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`AGENTS.md`](AGENTS.md) for engineering invariants and CI gates.
+
+---
 
 ## License
 

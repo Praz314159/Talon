@@ -15,7 +15,7 @@ Never relax or defer any of these invariants to chase benchmark speed:
    - Every verifier challenge (field elements, challenge vectors, folding polynomials, batching weights, lift matrices, and projection seeds) MUST be squeezed from a 256-bit cryptographic XOF (`Shake256`, e.g., `Transcript::fork_squeeze`).
    - **FORBIDDEN:** Deriving any cryptographic challenge or projection matrix from a 64-bit PRNG (`FastPrng` / SplitMix64).
 3. **Strict commit-before-challenge ordering & complete transcript binding:**
-   - Every prover object referenced in a folding, sumcheck, or algebraic identity—including commitments $\bm u_i$, column-evaluation commitments $\bm u_{z,i}$ (or clear $Z_i$), projections $\bm y_i$, nonces, lift hints, query points, and claims—MUST be absorbed into the transcript **strictly before** sampling any challenge that depends on or folds it.
+   - Every prover object referenced in a folding, sumcheck, or algebraic identity—including commitments $\mathbf{u}_i$, column-evaluation commitments $\mathbf{u}_{z,i}$ (or clear $Z_i$), projections $\mathbf{y}_i$, nonces, lift hints, query points, and claims—MUST be absorbed into the transcript **strictly before** sampling any challenge that depends on or folds it.
    - Transcript initialization MUST absorb a canonical 32-byte `params_digest` binding CRS seed, security profile, tail mode, and dimensions, plus any external bridge seed.
 4. **Overflow-proof & wraparound-proof norm checks:**
    - Every $\ell_2$ norm accumulation MUST use checked arithmetic (`checked_add`, `checked_mul`) returning `Option<u128>` and rejecting on `None`—**NEVER** wrapping `+=` on `u128` or `.saturating_mul` on a verifier threshold `max_sq`.
