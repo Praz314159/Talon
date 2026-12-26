@@ -588,3 +588,425 @@ fn test_peregrine_compact_i16_blake3_and_partial_bitmask() {
         "tampered bitmask must fail epoch verifier"
     );
 }
+
+#[test]
+fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
+    use crate::fndsa::{
+        FNDSA_PK_BYTES, FNDSA_SIG_BYTES, FNDSA_UNARY_BUDGET, FndsaPublicKeyBytes, FndsaSaltFrame,
+        FndsaSaltMode, FndsaSignatureBytes, decompose_s2_fndsa_digits,
+        generate_honest_fndsa512_corpus, hash_to_point_fndsa_batch, hash_verifying_keys_batch,
+        recover_s1_and_quotient_i16_gl, recover_s1_and_quotient_i16_ifma,
+        stream_fndsa_verifier_h2p_and_pk_dot, stream_hash_to_point_fndsa_dot,
+    };
+    use crate::fndsa_alg::fast_streaming_fndsa_pk_dot_masked;
+    use crate::ntt_ring::forward_i16_gl512_scaled;
+    use fn_dsa::{DomainContext, HASH_ID_RAW, VerifyingKey, VerifyingKey512};
+    use std::collections::HashSet;
+    use talon_math::field::goldilocks::GlNttPlan;
+    use talon_math::field::q64::{Q64_P, Q64Ext};
+    use talon_math::ring::ifma_ntt512::IfmaNttPlan512;
+
+    let ntt = GlNttPlan::new(FALCON_N);
+    let ifma = IfmaNttPlan512::new();
+    let mut prng = FastPrng::from_seed(&[0x7Eu8; 32], 99);
+    for salt_mode in [FndsaSaltMode::Common, FndsaSaltMode::PerRecord] {
+        let corpus = generate_honest_fndsa512_corpus(16, 0xA3E1_5120, salt_mode);
+        let hpks = hash_verifying_keys_batch(&corpus.pks);
+        let salts = match salt_mode {
+            FndsaSaltMode::Common => FndsaSaltFrame::Common(*corpus.sigs[0].salt()),
+            FndsaSaltMode::PerRecord => {
+                FndsaSaltFrame::PerRecord(corpus.sigs.iter().map(|s| *s.salt()).collect())
+            }
+        };
+        let targets = hash_to_point_fndsa_batch(&hpks, &salts, &corpus.messages);
+
+        // Verify fused single-pass verifier `stream_fndsa_verifier_h2p_and_pk_dot` matches
+        // separate `stream_hash_to_point_fndsa_dot` + `fast_streaming_fndsa_pk_dot_masked`!
+        let eq_rcoef: [Q64Ext; FALCON_N] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let u_ring: [Q64Ext; FALCON_N] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let eq_c: Vec<Q64Ext> = (0..16)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq_pk: Vec<Q64Ext> = (0..16)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq_prod: Vec<Q64Ext> = eq_c
+            .iter()
+            .zip(eq_pk.iter())
+            .map(|(a, b)| a.mul(*b))
+            .collect();
+        let ref_c =
+            stream_hash_to_point_fndsa_dot(&hpks, &salts, &corpus.messages, &eq_rcoef, &eq_c);
+        let ref_pk_plain =
+            fast_streaming_fndsa_pk_dot_masked(&corpus.pks, &u_ring, &eq_pk, None).unwrap();
+        let ref_pk_prod =
+            fast_streaming_fndsa_pk_dot_masked(&corpus.pks, &u_ring, &eq_prod, None).unwrap();
+        let (got_c0, got_pk0) = stream_fndsa_verifier_h2p_and_pk_dot(
+            &corpus.pks,
+            &hpks,
+            &salts,
+            &corpus.messages,
+            &eq_rcoef,
+            &eq_c,
+            &u_ring,
+            &eq_pk,
+            false,
+        )
+        .unwrap();
+        assert_eq!((got_c0, got_pk0), (ref_c, ref_pk_plain));
+        let (got_c1, got_pk1) = stream_fndsa_verifier_h2p_and_pk_dot(
+            &corpus.pks,
+            &hpks,
+            &salts,
+            &corpus.messages,
+            &eq_rcoef,
+            &eq_c,
+            &u_ring,
+            &eq_pk,
+            true,
+        )
+        .unwrap();
+        assert_eq!((got_c1, got_pk1), (ref_c, ref_pk_prod));
+
+        // Even under Common salt, FN-DSA v1.2 hashes PK into HashToPoint -> all targets distinct!
+        let unique_targets: HashSet<[i16; FALCON_N]> = targets.iter().copied().collect();
+        assert_eq!(
+            unique_targets.len(),
+            16,
+            "FN-DSA HashToPoint targets must be distinct even in common-salt mode"
+        );
+
+        for i in 0..16 {
+            let vk = VerifyingKey512::decode(corpus.pks[i].as_bytes())
+                .expect("fn-dsa VerifyingKey512 decode failed");
+            assert!(
+                vk.verify(
+                    corpus.sigs[i].as_bytes(),
+                    &DomainContext(b""),
+                    &HASH_ID_RAW,
+                    &corpus.messages[i],
+                ),
+                "fn-dsa reference verify failed at {i}"
+            );
+
+            let h = corpus.pks[i].try_decode_centered().unwrap();
+            let s2 = corpus.sigs[i].try_decode_s2().unwrap();
+            let h_ntt = forward_i16_gl512_scaled(&ntt, &h);
+            let mut s1 = [0i16; FALCON_N];
+            let mut k = [0i16; FALCON_N];
+            let rem_sq =
+                recover_s1_and_quotient_i16_gl(&ntt, &h_ntt, &s2, &targets[i], &mut s1, &mut k)
+                    .expect("fused native verify + quotient recovery failed on valid fn-dsa sig");
+            assert!(rem_sq <= FALCON_BETA_SQ);
+
+            // Differential bit-exactness check: IfmaNttPlan512 recovery vs Goldilocks recovery!
+            let h_ifma = ifma.forward_i16_scaled(&h);
+            let mut s1_ifma = [0i16; FALCON_N];
+            let mut k_ifma = [0i16; FALCON_N];
+            let rem_sq_ifma = recover_s1_and_quotient_i16_ifma(
+                &ifma,
+                &h_ifma,
+                &s2,
+                &targets[i],
+                &mut s1_ifma,
+                &mut k_ifma,
+            )
+            .expect("IFMA recovery failed on valid fn-dsa sig");
+            assert_eq!(rem_sq_ifma, rem_sq);
+            assert_eq!(s1_ifma, s1);
+            assert_eq!(k_ifma, k);
+
+            // Check exact encodability digit reconstruction
+            let mut sg = [0i16; FALCON_N];
+            let mut a0 = [0i16; FALCON_N];
+            let mut a1 = [0i16; FALCON_N];
+            let mut a2 = [0i16; FALCON_N];
+            let mut bud_slack = [0i16; 4];
+            assert!(decompose_s2_fndsa_digits(
+                &s2,
+                &mut sg,
+                &mut a0,
+                &mut a1,
+                &mut a2,
+                &mut bud_slack
+            ));
+            let mut unary_sum = 0i64;
+            for j in 0..FALCON_N {
+                assert!(sg[j] == -1 || sg[j] == 1);
+                assert!((-4..=3).contains(&a0[j]));
+                assert!((-8..=7).contains(&a1[j]));
+                assert!((-8..=7).contains(&a2[j]));
+                let m = (a0[j] as i64) + 8 * (a1[j] as i64) + 128 * (a2[j] as i64) + 1092;
+                assert_eq!((sg[j] as i64) * m, s2[j] as i64);
+                unary_sum += (a2[j] as i64) + 8;
+            }
+            let slack_sq: i64 = bud_slack.iter().map(|&x| (x as i64) * (x as i64)).sum();
+            assert_eq!(unary_sum + slack_sq, FNDSA_UNARY_BUDGET as i64);
+        }
+
+        // Strict codec rejections
+        let mut bad_pk = *corpus.pks[0].as_bytes();
+        bad_pk[0] = 0x0A;
+        assert!(FndsaPublicKeyBytes::parse(&bad_pk).is_err());
+        let mut bad_pk2 = [0u8; FNDSA_PK_BYTES];
+        bad_pk2[0] = 0x09;
+        bad_pk2[1] = 0xFF;
+        bad_pk2[2] = 0xFF; // 14-bit residue 0x3FFF = 16383 >= 12289
+        assert!(FndsaPublicKeyBytes::parse(&bad_pk2).is_err());
+
+        let mut bad_sig = *corpus.sigs[0].as_bytes();
+        bad_sig[0] = 0x3A;
+        assert!(FndsaSignatureBytes::parse(&bad_sig).is_err());
+        let mut bad_sig_pad = *corpus.sigs[0].as_bytes();
+        bad_sig_pad[FNDSA_SIG_BYTES - 1] ^= 0x01; // nonzero trailing padding
+        assert!(FndsaSignatureBytes::parse(&bad_sig_pad).is_err());
+
+        // Encodability rejection on >2047 or >392 unary budget
+        let mut over_mag = [0i16; FALCON_N];
+        over_mag[0] = 2048;
+        let mut sg = [0i16; FALCON_N];
+        let mut a0 = [0i16; FALCON_N];
+        let mut a1 = [0i16; FALCON_N];
+        let mut a2 = [0i16; FALCON_N];
+        let mut bud_slack = [0i16; 4];
+        assert!(!decompose_s2_fndsa_digits(
+            &over_mag,
+            &mut sg,
+            &mut a0,
+            &mut a1,
+            &mut a2,
+            &mut bud_slack
+        ));
+        let over_bud = [128i16; FALCON_N]; // unary sum = 512 > 392, even though ||s2||^2 = 8.4M << beta_F^2!
+        assert!(!decompose_s2_fndsa_digits(
+            &over_bud,
+            &mut sg,
+            &mut a0,
+            &mut a1,
+            &mut a2,
+            &mut bud_slack
+        ));
+    }
+}
+
+#[test]
+fn test_eval_deg5_lagrange_exact() {
+    use crate::fndsa_full::eval_deg5_from_012345;
+    use talon_math::field::q64::Q64Ext;
+
+    // Random degree-5 polynomial: c0 + c1*x + ... + c5*x^5
+    let coeffs = [
+        Q64Ext {
+            c0: 123456789,
+            c1: 987654321,
+        },
+        Q64Ext {
+            c0: 42,
+            c1: 77777777,
+        },
+        Q64Ext {
+            c0: 1_000_000_007,
+            c1: 55555,
+        },
+        Q64Ext {
+            c0: 999_999_937,
+            c1: 111111,
+        },
+        Q64Ext {
+            c0: 314159265,
+            c1: 271828182,
+        },
+        Q64Ext {
+            c0: 88888888,
+            c1: 12121212,
+        },
+    ];
+    let eval_direct = |x: Q64Ext| -> Q64Ext {
+        let mut acc = Q64Ext::ZERO;
+        for &c in coeffs.iter().rev() {
+            acc = acc.mul(x).add(c);
+        }
+        acc
+    };
+    let g: [Q64Ext; 6] = std::array::from_fn(|k| eval_direct(Q64Ext::from_base(k as u64)));
+    for &pt in &[
+        Q64Ext { c0: 0, c1: 0 },
+        Q64Ext { c0: 5, c1: 0 },
+        Q64Ext { c0: 7, c1: 13 },
+        Q64Ext {
+            c0: 0xDEAD_BEEF_CAFE_0001,
+            c1: 0x1234_5678_9ABC_DEF0,
+        },
+    ] {
+        let interp = eval_deg5_from_012345(g[0], g[1], g[2], g[3], g[4], g[5], pt);
+        assert_eq!(interp, eval_direct(pt), "deg-5 Lagrange mismatch");
+    }
+}
+
+#[test]
+fn test_peregrine_fndsa_alg_and_full_end_to_end_and_tamper() {
+    use crate::fndsa::{FndsaSaltMode, generate_honest_fndsa512_corpus};
+    use crate::fndsa_full::{FndsaFullProof, PeregrineFndsa};
+
+    let cfg = ProverConfig::auto();
+    let seed = [0xA5u8; 32];
+
+    // Test both small N=16 (dense Bin1 fallback) and N=256 (deferred Bin1^(2) fast path!)
+    for &(n_sigs, salt_mode) in &[
+        (16usize, FndsaSaltMode::Common),
+        (16usize, FndsaSaltMode::PerRecord),
+        (256usize, FndsaSaltMode::Common),
+    ] {
+        let corpus = generate_honest_fndsa512_corpus(n_sigs, 0xA3E1_5120, salt_mode);
+
+        for tail in [TailMode::Fanned, TailMode::Tucked] {
+            // 1. Peregrine-Alg end-to-end on real fn-dsa bytes
+            let alg = Peregrine::setup(&seed, n_sigs, KestrelProfile::Profile160, tail);
+            let (alg_bytes, alg_p) = alg
+                .prove_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &corpus.sigs, salt_mode, &cfg)
+                .expect("peregrine-alg prove failed");
+            let alg_v = alg
+                .verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &alg_bytes, &cfg)
+                .expect("peregrine-alg verify failed");
+            assert!(alg_p.total_ms > 0.0 && alg_v.total_ms > 0.0);
+
+            // Tamper message -> must fail
+            let mut bad_msgs = corpus.messages.clone();
+            bad_msgs[0][0] ^= 0x01;
+            assert!(
+                alg.verify_fndsa_alg_bytes(&corpus.pks, &bad_msgs, &alg_bytes, &cfg)
+                    .is_err(),
+                "tampered message must fail peregrine-alg"
+            );
+
+            // Tamper proof salt -> must fail
+            let mut bad_alg_bytes = alg_bytes.clone();
+            bad_alg_bytes[6] ^= 0x01;
+            assert!(
+                alg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bad_alg_bytes, &cfg)
+                    .is_err(),
+                "tampered salt must fail peregrine-alg"
+            );
+
+            // Trailing byte -> must fail
+            let mut trailing = alg_bytes.clone();
+            trailing.push(0);
+            assert!(
+                alg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &trailing, &cfg)
+                    .is_err(),
+                "trailing byte must fail peregrine-alg"
+            );
+
+            // 2. Peregrine-FNDSA full exact compressed-encoding end-to-end on real fn-dsa bytes
+            let full = PeregrineFndsa::setup(&seed, n_sigs, KestrelProfile::Profile160, tail);
+            let (full_bytes, full_p) = full
+                .prove_bytes(&corpus.pks, &corpus.messages, &corpus.sigs, salt_mode, &cfg)
+                .expect("peregrine-fndsa prove failed");
+            let full_v = full
+                .verify_bytes(&corpus.pks, &corpus.messages, &full_bytes, &cfg)
+                .expect("peregrine-fndsa verify failed");
+            assert!(full_p.total_ms > 0.0 && full_v.total_ms > 0.0);
+
+            // Tamper message -> must fail
+            assert!(
+                full.verify_bytes(&corpus.pks, &bad_msgs, &full_bytes, &cfg)
+                    .is_err(),
+                "tampered message must fail peregrine-fndsa"
+            );
+
+            // Tamper Stage-1, Stage-2, Stage-3 proof claims -> all must fail!
+            let decoded = FndsaFullProof::from_bytes(&full_bytes, n_sigs, &full.pcs)
+                .expect("FndsaFullProof decode failed");
+            let mut t1 = decoded.clone();
+            t1.stage1.v_a1_lo.c0 ^= 1;
+            assert!(
+                full.verify_bytes(&corpus.pks, &corpus.messages, &t1.to_bytes(), &cfg)
+                    .is_err(),
+                "tampered Stage-1 claim must fail"
+            );
+            let mut t2 = decoded.clone();
+            t2.stage2.v_p0.c0 ^= 1;
+            assert!(
+                full.verify_bytes(&corpus.pks, &corpus.messages, &t2.to_bytes(), &cfg)
+                    .is_err(),
+                "tampered Stage-2 claim must fail"
+            );
+            let mut t3 = decoded.clone();
+            t3.stage3.finals[6].c0 ^= 1; // a2 final claim
+            assert!(
+                full.verify_bytes(&corpus.pks, &corpus.messages, &t3.to_bytes(), &cfg)
+                    .is_err(),
+                "tampered Stage-3 claim must fail"
+            );
+
+            // Tamper public key byte -> must fail
+            let mut bad_pks = corpus.pks.clone();
+            bad_pks[0].0[10] ^= 0x01;
+            assert!(
+                full.verify_bytes(&bad_pks, &corpus.messages, &full_bytes, &cfg)
+                    .is_err(),
+                "tampered PK must fail peregrine-fndsa"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_stream_hash_to_point_fndsa_dot_exact() {
+    use crate::fndsa::{
+        FndsaSaltFrame, FndsaSaltMode, generate_honest_fndsa512_corpus, hash_to_point_fndsa_batch,
+        hash_verifying_keys_batch, stream_hash_to_point_fndsa_dot,
+    };
+    use crate::statement::fast_streaming_i16_dot_masked;
+    use talon_math::field::q64::{Q64Ext, build_eq_table_q64_lsb};
+
+    // Exercise uniform-length x8 groups, mixed-length messages, and long (>150 B) heap fallback.
+    for salt_mode in [FndsaSaltMode::Common, FndsaSaltMode::PerRecord] {
+        let mut corpus = generate_honest_fndsa512_corpus(32, 0xA3E1_5120, salt_mode);
+        corpus.messages[11].extend_from_slice(&[0x42u8; 200]); // > STACK_IN_CAP fallback
+        corpus.messages[19].push(0x99); // non-uniform length inside an 8-lane group
+
+        let hpks = hash_verifying_keys_batch(&corpus.pks);
+        let salts = match salt_mode {
+            FndsaSaltMode::Common => FndsaSaltFrame::Common(*corpus.sigs[0].salt()),
+            FndsaSaltMode::PerRecord => {
+                FndsaSaltFrame::PerRecord(corpus.sigs.iter().map(|s| *s.salt()).collect())
+            }
+        };
+        let r_sig: Vec<Q64Ext> = (0..5)
+            .map(|i| Q64Ext {
+                c0: 0x1000_0001 + i * 7919,
+                c1: 0x2000_0003 + i * 104729,
+            })
+            .collect();
+        let r_coef: Vec<Q64Ext> = (0..9)
+            .map(|i| Q64Ext {
+                c0: 0x3000_0007 + i * 4999,
+                c1: 0x4000_0009 + i * 65537,
+            })
+            .collect();
+        let eq_rsig = build_eq_table_q64_lsb(&r_sig);
+        let eq_rcoef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(&r_coef).try_into().unwrap();
+
+        let targets = hash_to_point_fndsa_batch(&hpks, &salts, &corpus.messages);
+        let expected = fast_streaming_i16_dot_masked(&targets, &eq_rcoef, &eq_rsig, None);
+        let streamed =
+            stream_hash_to_point_fndsa_dot(&hpks, &salts, &corpus.messages, &eq_rcoef, &eq_rsig);
+        assert_eq!(
+            streamed, expected,
+            "stream_hash_to_point_fndsa_dot mismatch for {salt_mode:?}"
+        );
+    }
+}

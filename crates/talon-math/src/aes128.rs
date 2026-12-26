@@ -1,6 +1,6 @@
 //! FIPS-197 AES-128-CTR pseudorandom generator for unstructured flat Module-SIS matrices.
 //!
-//! Provides a bit-exact, cross-architecture cryptographic PRG over $R_q = \Z_q[Y]/(Y^{128}+1)$
+//! Provides a bit-exact, cross-architecture cryptographic PRG over $R_q = \Z_q\[Y\]/(Y^{128}+1)$
 //! ($q = 2^{64} - 59$) with runtime-dispatched hardware acceleration:
 //! - **x86-64 VAES-512** (`_mm512_aesenc_epi128`, 4 AES blocks = 8 `u64` coefficients per ZMM),
 //! - **x86-64 AES-NI** (`_mm_aesenc_si128`, 1 AES block = 2 `u64` coefficients per XMM),

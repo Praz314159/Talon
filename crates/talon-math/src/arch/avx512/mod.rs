@@ -65,11 +65,29 @@ pub fn has_avx512_ifma_vaes() -> bool {
     }
 }
 
+/// Runtime check for AVX-512VBMI2 (`vpcompressw`, AMD Zen 4/5, Intel Ice Lake / Sapphire Rapids+).
+#[inline]
+pub fn has_avx512_vbmi2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        fndsa_simd::has_avx512_vbmi2()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub mod dispatch;
-pub use dispatch::{Avx512BwToken, Avx512IfmaToken, Avx512Q64Token, S648MontParamsRef};
+pub use dispatch::{
+    Avx512BwToken, Avx512IfmaToken, Avx512Q64Token, Avx512Vbmi2Token, FndsaS3Round2PairOut,
+    S648MontParamsRef,
+};
 
 #[cfg(target_arch = "x86_64")]
 pub mod bin1;
+#[cfg(target_arch = "x86_64")]
+pub mod fndsa_simd;
 #[cfg(target_arch = "x86_64")]
 pub mod goldilocks;
 #[cfg(target_arch = "x86_64")]
@@ -82,6 +100,7 @@ pub mod s648;
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
     pub use super::bin1::*;
+    pub use super::fndsa_simd::*;
     pub use super::goldilocks::*;
     pub use super::ifma::*;
     pub use super::q64::*;
@@ -1965,6 +1984,365 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_avx512_fndsa_simd_and_ifma_ntt512_bit_exact() {
+        use crate::ring::ifma_ntt512::{IFMA512_P, IfmaNttPlan512, R512_D, shoup_const_52_p512};
+
+        let mut prng = FastPrng::from_seed(&[0x9Bu8; 32], 512);
+
+        // 1. AVX-512BW 14-bit FN-DSA-512 public-key unpacker bit-exactness + canonical rejection
+        if has_avx512_q64() {
+            let pack_pk = |vals: &[u16; 512]| -> [u8; 896] {
+                let mut buf = [0u8; 896];
+                for blk in 0..128 {
+                    let w: u64 = ((vals[blk * 4] as u64 & 0x3fff) << 42)
+                        | ((vals[blk * 4 + 1] as u64 & 0x3fff) << 28)
+                        | ((vals[blk * 4 + 2] as u64 & 0x3fff) << 14)
+                        | (vals[blk * 4 + 3] as u64 & 0x3fff);
+                    for k in 0..7 {
+                        buf[blk * 7 + k] = ((w >> (48 - 8 * k)) & 0xff) as u8;
+                    }
+                }
+                buf
+            };
+            let edges = [0u16, 1, 6144, 6145, 12287, 12288];
+            let mut vals = [0u16; 512];
+            for (i, v) in vals.iter_mut().enumerate() {
+                *v = if !(24..480).contains(&i) {
+                    edges[i % edges.len()]
+                } else {
+                    (prng.next_u64() % 12289) as u16
+                };
+            }
+            let packed = pack_pk(&vals);
+            let mut got = [0i16; 512];
+            assert!(unsafe { unpack_fndsa512_pk_avx512(&packed, &mut got) });
+            for (i, (&g, &v)) in got.iter().zip(vals.iter()).enumerate() {
+                let exp = if v > 6144 { v as i16 - 12289 } else { v as i16 };
+                assert_eq!(g, exp, "unpack_fndsa512_pk mismatch at {i}");
+            }
+            for &bad_pos in &[0usize, 1, 2, 3, 255, 479, 480, 508, 509, 510, 511] {
+                for &bad_val in &[12289u16, 16383u16] {
+                    let mut bad_vals = vals;
+                    bad_vals[bad_pos] = bad_val;
+                    let bad_packed = pack_pk(&bad_vals);
+                    let mut tmp = [0i16; 512];
+                    assert!(
+                        !unsafe { unpack_fndsa512_pk_avx512(&bad_packed, &mut tmp) },
+                        "failed to reject non-canonical pk coeff {bad_val} at {bad_pos}"
+                    );
+                }
+            }
+        }
+
+        // 2. AVX-512VBMI2 HashToPoint compaction across ALL 65536 u16 values + tail edge cases
+        if super::has_avx512_vbmi2() {
+            let scalar_h2p = |bytes: &[u8]| -> (usize, [i16; 512]) {
+                let mut out = [0i16; 512];
+                let mut filled = 0usize;
+                for pair in bytes.as_chunks::<2>().0 {
+                    let c = u16::from_be_bytes(*pair);
+                    if c < 61_445 {
+                        let r = c % 12_289;
+                        out[filled] = if r > 6_144 {
+                            r as i16 - 12_289
+                        } else {
+                            r as i16
+                        };
+                        filled += 1;
+                        if filled == 512 {
+                            break;
+                        }
+                    }
+                }
+                (filled, out)
+            };
+
+            // Exhaustively test every u16 in 0..=65535 in 512-u16 (1024 B) slices + partial tails!
+            let mut all_be = Vec::with_capacity(65536 * 2);
+            for v in 0u32..=65535 {
+                all_be.extend_from_slice(&(v as u16).to_be_bytes());
+            }
+            for chunk in all_be.chunks(1024) {
+                let (exp_n, exp_out) = scalar_h2p(chunk);
+                let mut got_out = [0i16; 512];
+                let got_n = unsafe { compact_h2p_candidates_falcon512_avx512(chunk, &mut got_out) };
+                assert_eq!(got_n, exp_n, "h2p count mismatch on exhaustive chunk");
+                assert_eq!(got_out[..got_n], exp_out[..exp_n], "h2p coeffs mismatch");
+            }
+            // Test full 1224-byte (9-block SHAKE256) random buffers + unaligned tail lengths
+            for &len in &[62usize, 64, 70, 1224] {
+                let buf: Vec<u8> = (0..len).map(|_| (prng.next_u64() & 0xff) as u8).collect();
+                let (exp_n, exp_out) = scalar_h2p(&buf);
+                let mut got_out = [0i16; 512];
+                let got_n = unsafe { compact_h2p_candidates_falcon512_avx512(&buf, &mut got_out) };
+                assert_eq!(got_n, exp_n, "h2p count mismatch len={len}");
+                assert_eq!(
+                    got_out[..got_n],
+                    exp_out[..exp_n],
+                    "h2p data mismatch len={len}"
+                );
+            }
+        }
+
+        // 3. AVX-512IFMA 50-bit 512-point negacyclic NTT & Shoup/general pointwise kernels
+        if super::has_avx512_ifma() {
+            let plan = IfmaNttPlan512::new();
+            let p = IFMA512_P;
+            let two_p = p << 1;
+
+            let mut a = [0u64; R512_D];
+            let mut b = [0u64; R512_D];
+            let edges = [0u64, 1, 2, p - 2, p - 1, p, two_p - 2, two_p - 1];
+            for i in 0..R512_D {
+                a[i] = if i < 8 {
+                    edges[i] % p
+                } else {
+                    prng.next_u64() % p
+                };
+                b[i] = if i < 8 {
+                    edges[7 - i] % p
+                } else {
+                    prng.next_u64() % p
+                };
+            }
+
+            let mut fwd_avx = a;
+            let mut fwd_sca = a;
+            unsafe { ifma_ntt512_fwd_avx512(&mut fwd_avx, &plan) };
+            plan.forward_scalar(&mut fwd_sca);
+            for i in 0..R512_D {
+                assert!(fwd_avx[i] < two_p);
+                assert_eq!(
+                    fwd_avx[i] % p,
+                    fwd_sca[i] % p,
+                    "ifma_ntt512_fwd mismatch at {i}"
+                );
+            }
+
+            let mut inv_avx = fwd_avx;
+            let mut inv_sca = fwd_sca;
+            unsafe { ifma_ntt512_inv_unscaled_avx512(&mut inv_avx, &plan) };
+            plan.inverse_unscaled_scalar(&mut inv_sca);
+            assert_eq!(inv_avx, inv_sca, "ifma_ntt512_inv_unscaled mismatch");
+
+            let mut scaled = inv_avx;
+            unsafe { ifma_ntt512_scale_n_inv_avx512(&mut scaled, &plan) };
+            assert_eq!(scaled, a, "ifma_ntt512 roundtrip mismatch");
+
+            // Test pointwise_mul_general on extreme inputs up to `2*p - 1`
+            let mut gx = [0u64; R512_D];
+            let mut gy = [0u64; R512_D];
+            for i in 0..R512_D {
+                gx[i] = if i < 64 {
+                    edges[i % 8]
+                } else {
+                    prng.next_u64() % two_p
+                };
+                gy[i] = if i < 64 {
+                    edges[(i / 8) % 8]
+                } else {
+                    prng.next_u64() % two_p
+                };
+            }
+            let mut g_out = [0u64; R512_D];
+            unsafe { ifma_ntt512_mul_general_avx512(&gx, &gy, &mut g_out, &plan) };
+            for i in 0..R512_D {
+                let exp = ((gx[i] as u128 * gy[i] as u128) % (p as u128)) as u64;
+                assert_eq!(g_out[i], exp, "ifma_ntt512_mul_general mismatch at {i}");
+            }
+
+            // Test Shoup mul, mac2, mac4 on inputs up to `2*p - 1`
+            let mut c = [[0u64; R512_D]; 4];
+            let mut cs = [[0u64; R512_D]; 4];
+            let mut x = [[0u64; R512_D]; 4];
+            for q in 0..4 {
+                for i in 0..R512_D {
+                    c[q][i] = if i < 8 {
+                        edges[i] % p
+                    } else {
+                        prng.next_u64() % p
+                    };
+                    cs[q][i] = shoup_const_52_p512(c[q][i]);
+                    x[q][i] = if i < 8 {
+                        edges[7 - i]
+                    } else {
+                        prng.next_u64() % two_p
+                    };
+                }
+            }
+            let mut out1 = [0u64; R512_D];
+            let mut out2 = [0u64; R512_D];
+            let mut out4 = [0u64; R512_D];
+            unsafe {
+                ifma_ntt512_mul_shoup_avx512(&x[0], &c[0], &cs[0], &mut out1, &plan);
+                ifma_ntt512_mac2_shoup_avx512(
+                    &x[0], &c[0], &cs[0], &x[1], &c[1], &cs[1], &mut out2, &plan,
+                );
+                ifma_ntt512_mac4_shoup_avx512(
+                    [&x[0], &x[1], &x[2], &x[3]],
+                    [&c[0], &c[1], &c[2], &c[3]],
+                    [&cs[0], &cs[1], &cs[2], &cs[3]],
+                    &mut out4,
+                    &plan,
+                );
+            }
+            for i in 0..R512_D {
+                assert!(out1[i] < two_p && out2[i] < two_p && out4[i] < two_p);
+                let m0 = ((x[0][i] as u128 * c[0][i] as u128) % p as u128) as u64;
+                let m1 = ((x[1][i] as u128 * c[1][i] as u128) % p as u128) as u64;
+                let m2 = ((x[2][i] as u128 * c[2][i] as u128) % p as u128) as u64;
+                let m3 = ((x[3][i] as u128 * c[3][i] as u128) % p as u128) as u64;
+                assert_eq!(out1[i] % p, m0, "ifma_ntt512_mul_shoup mismatch at {i}");
+                assert_eq!(
+                    out2[i] % p,
+                    (m0 + m1) % p,
+                    "ifma_ntt512_mac2_shoup mismatch at {i}"
+                );
+                assert_eq!(
+                    out4[i] % p,
+                    (m0 + m1 + m2 + m3) % p,
+                    "ifma_ntt512_mac4_shoup mismatch at {i}"
+                );
+            }
+        }
+
+        // 4. AVX-512 Stage-3 Round-2+ 512-coeff pair kernel bit-exactness vs scalar!
+        if has_avx512_q64() {
+            let mut gen_arr = || -> [Q64Ext; 512] {
+                std::array::from_fn(|_| Q64Ext {
+                    c0: prng.next_u64() % Q64_P,
+                    c1: prng.next_u64() % Q64_P,
+                })
+            };
+            let s1_0 = gen_arr();
+            let s1_1 = gen_arr();
+            let k_0 = gen_arr();
+            let k_1 = gen_arr();
+            let sg_0 = gen_arr();
+            let sg_1 = gen_arr();
+            let a0_0 = gen_arr();
+            let a0_1 = gen_arr();
+            let a1_0 = gen_arr();
+            let a1_1 = gen_arr();
+            let a2_0 = gen_arr();
+            let a2_1 = gen_arr();
+            let wr_0 = gen_arr();
+            let wr_1 = gen_arr();
+            let ec2_d0 = gen_arr();
+            let ec2_d1 = gen_arr();
+            let ec2_d2 = gen_arr();
+            let ec2_d3 = gen_arr();
+            let eq_rcoef = gen_arr();
+
+            let got = unsafe {
+                fndsa_s3_round2p_pair_avx512(
+                    &s1_0, &s1_1, &k_0, &k_1, &sg_0, &sg_1, &a0_0, &a0_1, &a1_0, &a1_1, &a2_0,
+                    &a2_1, &wr_0, &wr_1, &ec2_d0, &ec2_d1, &ec2_d2, &ec2_d3, &eq_rcoef,
+                )
+            };
+
+            let mut n0 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut n2 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut n3 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut bud0 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut bud1 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rg0 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rg2 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rg3 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rl0 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rl1 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rb0 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rb2 = crate::field::q64::Q64ExtAcc::ZERO;
+            let mut rb3 = crate::field::q64::Q64ExtAcc::ZERO;
+            let m_shift = Q64Ext::from_base(1_092);
+            for j in 0..512 {
+                let u0 = s1_0[j];
+                let u1 = s1_1[j];
+                let du = u1.sub(u0);
+                let u2 = u1.add(du);
+                let u3 = u2.add(du);
+                let sg0 = sg_0[j];
+                let sg1 = sg_1[j];
+                let dsg = sg1.sub(sg0);
+                let sg2 = sg1.add(dsg);
+                let sg3 = sg2.add(dsg);
+                let x0 = a0_0[j];
+                let x1 = a0_1[j];
+                let dx = x1.sub(x0);
+                let x2 = x1.add(dx);
+                let x3 = x2.add(dx);
+                let y0 = a1_0[j];
+                let y1 = a1_1[j];
+                let dy = y1.sub(y0);
+                let y2 = y1.add(dy);
+                let y3 = y2.add(dy);
+                let z0 = a2_0[j];
+                let z1 = a2_1[j];
+                let dz = z1.sub(z0);
+                let z2 = z1.add(dz);
+                let z3 = z2.add(dz);
+                let m0 = x0
+                    .add(y0.scale_base(8))
+                    .add(z0.scale_base(128))
+                    .add(m_shift);
+                let m1 = x1
+                    .add(y1.scale_base(8))
+                    .add(z1.scale_base(128))
+                    .add(m_shift);
+                let dm = m1.sub(m0);
+                let m2 = m1.add(dm);
+                let m3 = m2.add(dm);
+                n0.add_mul(u0, u0);
+                n0.add_mul(m0, m0);
+                n2.add_mul(u2, u2);
+                n2.add_mul(m2, m2);
+                n3.add_mul(u3, u3);
+                n3.add_mul(m3, m3);
+                bud0.add_assign(z0);
+                bud1.add_assign(z1);
+                rg0.add_mul(ec2_d0[j], x0.mul(x0.add(Q64Ext::ONE)));
+                rg0.add_mul(ec2_d1[j], y0.mul(y0.add(Q64Ext::ONE)));
+                rg0.add_mul(ec2_d2[j], z0.mul(z0.add(Q64Ext::ONE)));
+                rg0.add_mul(ec2_d3[j], sg0.mul(sg0));
+                rg2.add_mul(ec2_d0[j], x2.mul(x2.add(Q64Ext::ONE)));
+                rg2.add_mul(ec2_d1[j], y2.mul(y2.add(Q64Ext::ONE)));
+                rg2.add_mul(ec2_d2[j], z2.mul(z2.add(Q64Ext::ONE)));
+                rg2.add_mul(ec2_d3[j], sg2.mul(sg2));
+                rg3.add_mul(ec2_d0[j], x3.mul(x3.add(Q64Ext::ONE)));
+                rg3.add_mul(ec2_d1[j], y3.mul(y3.add(Q64Ext::ONE)));
+                rg3.add_mul(ec2_d2[j], z3.mul(z3.add(Q64Ext::ONE)));
+                rg3.add_mul(ec2_d3[j], sg3.mul(sg3));
+                rl0.add_mul(eq_rcoef[j], u0.sub(k_0[j].scale_base(12_289)));
+                rl1.add_mul(eq_rcoef[j], u1.sub(k_1[j].scale_base(12_289)));
+                let w0 = wr_0[j];
+                let w1 = wr_1[j];
+                let dw = w1.sub(w0);
+                let w2 = w1.add(dw);
+                let w3 = w2.add(dw);
+                rb0.add_mul(w0, sg0.mul(m0));
+                rb2.add_mul(w2, sg2.mul(m2));
+                rb3.add_mul(w3, sg3.mul(m3));
+            }
+            let exp = super::FndsaS3Round2PairOut {
+                n0: n0.finalize(),
+                n2: n2.finalize(),
+                n3: n3.finalize(),
+                bud0: bud0.finalize(),
+                bud1: bud1.finalize(),
+                rg0: rg0.finalize(),
+                rg2: rg2.finalize(),
+                rg3: rg3.finalize(),
+                rl0: rl0.finalize(),
+                rl1: rl1.finalize(),
+                rb0: rb0.finalize(),
+                rb2: rb2.finalize(),
+                rb3: rb3.finalize(),
+            };
+            assert_eq!(got, exp, "fndsa_s3_round2p_pair_avx512 mismatch");
         }
     }
 }

@@ -201,6 +201,19 @@ impl Q64Ext {
         Self { c0, c1 }
     }
 
+    /// 2-multiply squaring in `F_q[u]/(u^2 - 2)`:
+    /// `m0 = a0 * a1`, `m1 = (a0 + a1) * (a0 + 2*a1)`, `c0 = m1 - 3*m0`, `c1 = 2*m0`.
+    #[inline(always)]
+    pub const fn square(self) -> Self {
+        let m0 = q_mul(self.c0, self.c1);
+        let s1 = q_add(self.c0, self.c1);
+        let s2 = q_add(s1, self.c1);
+        let m1 = q_mul(s1, s2);
+        let c1 = q_add(m0, m0);
+        let c0 = q_sub(m1, q_add(m0, c1));
+        Self { c0, c1 }
+    }
+
     #[inline]
     pub const fn inv(self) -> Self {
         // (a + b u)^{-1} = (a - b u) / (a^2 - 2 b^2)

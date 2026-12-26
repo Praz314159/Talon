@@ -39,6 +39,7 @@ mod tests {
                 assert_eq!(q_mul(a, q_inv(a)), 1);
             }
             let x = Q64Ext { c0: a, c1: b };
+            assert_eq!(x.square(), x.mul(x));
             if !x.is_zero() {
                 assert_eq!(x.mul(x.inv()), Q64Ext::ONE);
             }
