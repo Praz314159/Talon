@@ -8,6 +8,9 @@
 
 use talon_math::field::goldilocks::{GOLDILOCKS_P, GlNttPlan, gl_canon, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{Q64_P, Q64Ext, q_add, q_from_i64, q_neg, q_reduce128};
+use talon_math::ring::ifma_ntt512::{
+    IFMA512_P, IfmaNttPlan512, ifma512_to_centered_i64, shoup_const_52_p512,
+};
 
 use crate::{FALCON_N, FALCON_Q};
 
@@ -373,6 +376,161 @@ pub fn compute_u_ring_q64(
     negacyclic_reverse_q64(&conv)
 }
 
+/// Precomputed 6-limb (`3 × 22`-bit per `c0, c1`) 50-bit IFMA Shoup NTT kernel for a scaled
+/// reversed `eq_rcoef` polynomial over `Q64Ext`.
+///
+/// Exact single-prime integer convolution in `IFMA512_P = 2^50 - 16383` supports summing up to
+/// `4` public-key convolutions simultaneously (`4 * 512 * 6144 * 2^22 = 5.28e13 << 2^49`, >10x
+/// headroom) with ZERO CRT and ZERO intermediate DRAM buffers!
+pub struct EqKernelIfma512 {
+    pub hat: [[u64; FALCON_N]; 6],
+    pub shoup: [[u64; FALCON_N]; 6],
+}
+
+impl EqKernelIfma512 {
+    /// Build a 6-limb 50-bit IFMA Shoup kernel for `scale * negacyclic_reverse_q64(eq_rcoef)`.
+    pub fn new(plan: &IfmaNttPlan512, eq_rcoef: &[Q64Ext; FALCON_N], scale: Q64Ext) -> Self {
+        const MASK22: u64 = (1u64 << 22) - 1;
+        let rev = negacyclic_reverse_q64(eq_rcoef);
+        let mut hat = [[0u64; FALCON_N]; 6];
+        let mut shoup = [[0u64; FALCON_N]; 6];
+        for j in 0..FALCON_N {
+            let v = rev[j].mul(scale);
+            hat[0][j] = v.c0 & MASK22;
+            hat[1][j] = (v.c0 >> 22) & MASK22;
+            hat[2][j] = v.c0 >> 44;
+            hat[3][j] = v.c1 & MASK22;
+            hat[4][j] = (v.c1 >> 22) & MASK22;
+            hat[5][j] = v.c1 >> 44;
+        }
+        for l in 0..6 {
+            plan.forward(&mut hat[l]);
+            for k in 0..FALCON_N {
+                if hat[l][k] >= IFMA512_P {
+                    hat[l][k] -= IFMA512_P;
+                }
+                shoup[l][k] = shoup_const_52_p512(hat[l][k]);
+            }
+        }
+        Self { hat, shoup }
+    }
+}
+
+#[inline(always)]
+fn recombine_3x22_ifma_to_q64(l0: u64, l1: u64, l2: u64) -> u64 {
+    let v0 = q_from_i64(ifma512_to_centered_i64(l0)) as u128;
+    let v1 = q_from_i64(ifma512_to_centered_i64(l1)) as u128;
+    let v2 = q_from_i64(ifma512_to_centered_i64(l2)) as u128;
+    q_reduce128(v0 + (v1 << 22) + (v2 << 44))
+}
+
+#[inline]
+fn finalize_ifma_6limbs_rev_scaled(
+    b: &[[u64; FALCON_N]; 6],
+    scale: Q64Ext,
+    out: &mut [Q64Ext; FALCON_N],
+) {
+    let neg_scale = scale.neg();
+    let v0 = Q64Ext {
+        c0: recombine_3x22_ifma_to_q64(b[0][0], b[1][0], b[2][0]),
+        c1: recombine_3x22_ifma_to_q64(b[3][0], b[4][0], b[5][0]),
+    };
+    out[0] = v0.mul(scale);
+    for a in 1..FALCON_N {
+        let idx = FALCON_N - a;
+        let va = Q64Ext {
+            c0: recombine_3x22_ifma_to_q64(b[0][idx], b[1][idx], b[2][idx]),
+            c1: recombine_3x22_ifma_to_q64(b[3][idx], b[4][idx], b[5][idx]),
+        };
+        out[a] = va.mul(neg_scale);
+    }
+}
+
+/// Compute `out = rev(K * h_i)` using 50-bit AVX-512IFMA 512-pt NTT (`6` unscaled INTTs).
+#[inline]
+pub fn compute_h_tilde_ifma512(
+    plan: &IfmaNttPlan512,
+    h_ntt_scaled: &[u64; FALCON_N],
+    kernel: &EqKernelIfma512,
+    out: &mut [Q64Ext; FALCON_N],
+) {
+    let mut b = [[0u64; FALCON_N]; 6];
+    for l in 0..6 {
+        plan.pointwise_mul_shoup(h_ntt_scaled, &kernel.hat[l], &kernel.shoup[l], &mut b[l]);
+        plan.inverse_unscaled(&mut b[l]);
+    }
+    out[0] = Q64Ext {
+        c0: recombine_3x22_ifma_to_q64(b[0][0], b[1][0], b[2][0]),
+        c1: recombine_3x22_ifma_to_q64(b[3][0], b[4][0], b[5][0]),
+    };
+    for a in 1..FALCON_N {
+        let idx = FALCON_N - a;
+        let c0 = recombine_3x22_ifma_to_q64(b[0][idx], b[1][idx], b[2][idx]);
+        let c1 = recombine_3x22_ifma_to_q64(b[3][idx], b[4][idx], b[5][idx]);
+        out[a] = Q64Ext {
+            c0: q_neg(c0),
+            c1: q_neg(c1),
+        };
+    }
+}
+
+/// Compute L1-resident Round-1 folded ring row:
+/// `out = scale * rev(K0 * h0 + K1 * h1)` in ONE 6-INTT pass (`0` heap allocations!).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_w_ring_pair_ifma512(
+    plan: &IfmaNttPlan512,
+    h0: &[u64; FALCON_N],
+    h1: &[u64; FALCON_N],
+    k0: &EqKernelIfma512,
+    k1: &EqKernelIfma512,
+    scale: Q64Ext,
+    out: &mut [Q64Ext; FALCON_N],
+) {
+    let mut b = [[0u64; FALCON_N]; 6];
+    for l in 0..6 {
+        plan.pointwise_mac2_shoup(
+            h0,
+            &k0.hat[l],
+            &k0.shoup[l],
+            h1,
+            &k1.hat[l],
+            &k1.shoup[l],
+            &mut b[l],
+        );
+        plan.inverse_unscaled(&mut b[l]);
+    }
+    finalize_ifma_6limbs_rev_scaled(&b, scale, out);
+}
+
+/// Compute quarter-size Round-2 folded ring row:
+/// `out = scale * rev(sum_{q=0..4} K_q * h_q)` in ONE 6-INTT pass (`4x` smaller memory!).
+#[inline]
+pub fn compute_w_ring_quad_ifma512(
+    plan: &IfmaNttPlan512,
+    hs: [&[u64; FALCON_N]; 4],
+    ks: [&EqKernelIfma512; 4],
+    scale: Q64Ext,
+    out: &mut [Q64Ext; FALCON_N],
+) {
+    let mut b = [[0u64; FALCON_N]; 6];
+    for l in 0..6 {
+        plan.pointwise_mac4_shoup(
+            hs,
+            [&ks[0].hat[l], &ks[1].hat[l], &ks[2].hat[l], &ks[3].hat[l]],
+            [
+                &ks[0].shoup[l],
+                &ks[1].shoup[l],
+                &ks[2].shoup[l],
+                &ks[3].shoup[l],
+            ],
+            &mut b[l],
+        );
+        plan.inverse_unscaled(&mut b[l]);
+    }
+    finalize_ifma_6limbs_rev_scaled(&b, scale, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +624,98 @@ mod tests {
             dot_ur.finalize(),
             "u_ring mismatch vs <eq_r, h_tilde>"
         );
+    }
+
+    #[test]
+    fn test_ifma512_h_tilde_pair_and_quad_match_gl_exact() {
+        let gl_ntt = GlNttPlan::new(FALCON_N);
+        let ifma = IfmaNttPlan512::new();
+        let mut prng = FastPrng::from_seed(&[0xC3u8; 32], 42);
+
+        let mut hs = [[0i16; FALCON_N]; 4];
+        for q in 0..4 {
+            for j in 0..FALCON_N {
+                hs[q][j] = ((prng.next_u64() % 12289) as i32 - 6144) as i16;
+            }
+        }
+        let mut eq_c = [Q64Ext::ZERO; FALCON_N];
+        for j in 0..FALCON_N {
+            eq_c[j] = Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            };
+        }
+        let scales: [Q64Ext; 4] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let outer = Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        };
+
+        let gl_eq_hat = precompute_eq_coef_limbs_hat(&gl_ntt, &eq_c);
+        let mut ref_ht = [[Q64Ext::ZERO; FALCON_N]; 4];
+        let mut ifma_h_hat = [[0u64; FALCON_N]; 4];
+        for q in 0..4 {
+            let gl_h = forward_i16_gl512_scaled(&gl_ntt, &hs[q]);
+            compute_h_tilde_from_hat(&gl_ntt, &gl_h, &gl_eq_hat, &mut ref_ht[q]);
+            ifma_h_hat[q] = ifma.forward_i16_scaled(&hs[q]);
+        }
+
+        // 1. Single `compute_h_tilde_ifma512`
+        let k_one = EqKernelIfma512::new(&ifma, &eq_c, Q64Ext::ONE);
+        let mut got_single = [Q64Ext::ZERO; FALCON_N];
+        compute_h_tilde_ifma512(&ifma, &ifma_h_hat[0], &k_one, &mut got_single);
+        assert_eq!(got_single, ref_ht[0], "compute_h_tilde_ifma512 mismatch");
+
+        // 2. Pair `compute_w_ring_pair_ifma512`
+        let k0 = EqKernelIfma512::new(&ifma, &eq_c, scales[0]);
+        let k1 = EqKernelIfma512::new(&ifma, &eq_c, scales[1]);
+        let mut got_pair = [Q64Ext::ZERO; FALCON_N];
+        compute_w_ring_pair_ifma512(
+            &ifma,
+            &ifma_h_hat[0],
+            &ifma_h_hat[1],
+            &k0,
+            &k1,
+            outer,
+            &mut got_pair,
+        );
+        for j in 0..FALCON_N {
+            let exp = outer.mul(scales[0].mul(ref_ht[0][j]).add(scales[1].mul(ref_ht[1][j])));
+            assert_eq!(
+                got_pair[j], exp,
+                "compute_w_ring_pair_ifma512 mismatch at {j}"
+            );
+        }
+
+        // 3. Quad `compute_w_ring_quad_ifma512`
+        let k2 = EqKernelIfma512::new(&ifma, &eq_c, scales[2]);
+        let k3 = EqKernelIfma512::new(&ifma, &eq_c, scales[3]);
+        let mut got_quad = [Q64Ext::ZERO; FALCON_N];
+        compute_w_ring_quad_ifma512(
+            &ifma,
+            [
+                &ifma_h_hat[0],
+                &ifma_h_hat[1],
+                &ifma_h_hat[2],
+                &ifma_h_hat[3],
+            ],
+            [&k0, &k1, &k2, &k3],
+            outer,
+            &mut got_quad,
+        );
+        for j in 0..FALCON_N {
+            let mut sum = Q64Ext::ZERO;
+            for q in 0..4 {
+                sum = sum.add(scales[q].mul(ref_ht[q][j]));
+            }
+            assert_eq!(
+                got_quad[j],
+                outer.mul(sum),
+                "compute_w_ring_quad_ifma512 mismatch at {j}"
+            );
+        }
     }
 }

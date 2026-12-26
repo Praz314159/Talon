@@ -63,6 +63,41 @@ pub(crate) fn absorb_u64s(tr: &mut Transcript, label: &[u8], vals: &[u64]) {
     tr.absorb_bytes(label, &buf);
 }
 
+/// Derive MSB-first degree-3 sumcheck challenges from the transcript without requiring
+/// `initial_claim` yet (sound because Fiat-Shamir absorbs only `(g0, g2, g3)`, never `g1`).
+pub fn derive_deg3_challenges_q64(
+    rounds: &[SumcheckRoundDeg3Q64],
+    tr: &mut Transcript,
+    label: &[u8],
+) -> Vec<Q64Ext> {
+    let mut ch = Vec::with_capacity(rounds.len());
+    for rd in rounds {
+        absorb_u64s(
+            tr,
+            label,
+            &[rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1, rd.g3.c0, rd.g3.c1],
+        );
+        ch.push(challenge_q64_ext(tr, label));
+    }
+    ch
+}
+
+/// Evaluate the final degree-3 sumcheck claim given `initial_claim` and `challenges_msb`
+/// previously produced by [`derive_deg3_challenges_q64`].
+pub fn eval_deg3_rounds_claim_q64(
+    rounds: &[SumcheckRoundDeg3Q64],
+    challenges_msb: &[Q64Ext],
+    initial_claim: Q64Ext,
+) -> Q64Ext {
+    debug_assert_eq!(rounds.len(), challenges_msb.len());
+    let mut claim = initial_claim;
+    for (rd, &r) in rounds.iter().zip(challenges_msb.iter()) {
+        let g1 = claim.sub(rd.g0);
+        claim = eval_deg3_from_0123(rd.g0, g1, rd.g2, rd.g3, r);
+    }
+    claim
+}
+
 /// Verify all rounds of a degree-3 sumcheck over `Q64Ext` (MSB-first challenge order!).
 /// Returns `(challenges_msb, final_claim)`.
 pub fn verify_deg3_rounds_q64(
@@ -71,19 +106,8 @@ pub fn verify_deg3_rounds_q64(
     tr: &mut Transcript,
     label: &[u8],
 ) -> (Vec<Q64Ext>, Q64Ext) {
-    let mut claim = initial_claim;
-    let mut ch = Vec::with_capacity(rounds.len());
-    for rd in rounds {
-        let g1 = claim.sub(rd.g0);
-        absorb_u64s(
-            tr,
-            label,
-            &[rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1, rd.g3.c0, rd.g3.c1],
-        );
-        let r = challenge_q64_ext(tr, label);
-        claim = eval_deg3_from_0123(rd.g0, g1, rd.g2, rd.g3, r);
-        ch.push(r);
-    }
+    let ch = derive_deg3_challenges_q64(rounds, tr, label);
+    let claim = eval_deg3_rounds_claim_q64(rounds, &ch, initial_claim);
     (ch, claim)
 }
 

@@ -595,14 +595,20 @@ fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
         FNDSA_PK_BYTES, FNDSA_SIG_BYTES, FNDSA_UNARY_BUDGET, FndsaPublicKeyBytes, FndsaSaltFrame,
         FndsaSaltMode, FndsaSignatureBytes, decompose_s2_fndsa_digits,
         generate_honest_fndsa512_corpus, hash_to_point_fndsa_batch, hash_verifying_keys_batch,
-        recover_s1_and_quotient_i16_gl,
+        recover_s1_and_quotient_i16_gl, recover_s1_and_quotient_i16_ifma,
+        stream_fndsa_verifier_h2p_and_pk_dot, stream_hash_to_point_fndsa_dot,
     };
+    use crate::fndsa_alg::fast_streaming_fndsa_pk_dot_masked;
     use crate::ntt_ring::forward_i16_gl512_scaled;
     use fn_dsa::{DomainContext, HASH_ID_RAW, VerifyingKey, VerifyingKey512};
     use std::collections::HashSet;
     use talon_math::field::goldilocks::GlNttPlan;
+    use talon_math::field::q64::{Q64_P, Q64Ext};
+    use talon_math::ring::ifma_ntt512::IfmaNttPlan512;
 
     let ntt = GlNttPlan::new(FALCON_N);
+    let ifma = IfmaNttPlan512::new();
+    let mut prng = FastPrng::from_seed(&[0x7Eu8; 32], 99);
     for salt_mode in [FndsaSaltMode::Common, FndsaSaltMode::PerRecord] {
         let corpus = generate_honest_fndsa512_corpus(16, 0xA3E1_5120, salt_mode);
         let hpks = hash_verifying_keys_batch(&corpus.pks);
@@ -613,6 +619,66 @@ fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
             }
         };
         let targets = hash_to_point_fndsa_batch(&hpks, &salts, &corpus.messages);
+
+        // Verify fused single-pass verifier `stream_fndsa_verifier_h2p_and_pk_dot` matches
+        // separate `stream_hash_to_point_fndsa_dot` + `fast_streaming_fndsa_pk_dot_masked`!
+        let eq_rcoef: [Q64Ext; FALCON_N] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let u_ring: [Q64Ext; FALCON_N] = std::array::from_fn(|_| Q64Ext {
+            c0: prng.next_u64() % Q64_P,
+            c1: prng.next_u64() % Q64_P,
+        });
+        let eq_c: Vec<Q64Ext> = (0..16)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq_pk: Vec<Q64Ext> = (0..16)
+            .map(|_| Q64Ext {
+                c0: prng.next_u64() % Q64_P,
+                c1: prng.next_u64() % Q64_P,
+            })
+            .collect();
+        let eq_prod: Vec<Q64Ext> = eq_c
+            .iter()
+            .zip(eq_pk.iter())
+            .map(|(a, b)| a.mul(*b))
+            .collect();
+        let ref_c =
+            stream_hash_to_point_fndsa_dot(&hpks, &salts, &corpus.messages, &eq_rcoef, &eq_c);
+        let ref_pk_plain =
+            fast_streaming_fndsa_pk_dot_masked(&corpus.pks, &u_ring, &eq_pk, None).unwrap();
+        let ref_pk_prod =
+            fast_streaming_fndsa_pk_dot_masked(&corpus.pks, &u_ring, &eq_prod, None).unwrap();
+        let (got_c0, got_pk0) = stream_fndsa_verifier_h2p_and_pk_dot(
+            &corpus.pks,
+            &hpks,
+            &salts,
+            &corpus.messages,
+            &eq_rcoef,
+            &eq_c,
+            &u_ring,
+            &eq_pk,
+            false,
+        )
+        .unwrap();
+        assert_eq!((got_c0, got_pk0), (ref_c, ref_pk_plain));
+        let (got_c1, got_pk1) = stream_fndsa_verifier_h2p_and_pk_dot(
+            &corpus.pks,
+            &hpks,
+            &salts,
+            &corpus.messages,
+            &eq_rcoef,
+            &eq_c,
+            &u_ring,
+            &eq_pk,
+            true,
+        )
+        .unwrap();
+        assert_eq!((got_c1, got_pk1), (ref_c, ref_pk_prod));
 
         // Even under Common salt, FN-DSA v1.2 hashes PK into HashToPoint -> all targets distinct!
         let unique_targets: HashSet<[i16; FALCON_N]> = targets.iter().copied().collect();
@@ -644,6 +710,23 @@ fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
                 recover_s1_and_quotient_i16_gl(&ntt, &h_ntt, &s2, &targets[i], &mut s1, &mut k)
                     .expect("fused native verify + quotient recovery failed on valid fn-dsa sig");
             assert!(rem_sq <= FALCON_BETA_SQ);
+
+            // Differential bit-exactness check: IfmaNttPlan512 recovery vs Goldilocks recovery!
+            let h_ifma = ifma.forward_i16_scaled(&h);
+            let mut s1_ifma = [0i16; FALCON_N];
+            let mut k_ifma = [0i16; FALCON_N];
+            let rem_sq_ifma = recover_s1_and_quotient_i16_ifma(
+                &ifma,
+                &h_ifma,
+                &s2,
+                &targets[i],
+                &mut s1_ifma,
+                &mut k_ifma,
+            )
+            .expect("IFMA recovery failed on valid fn-dsa sig");
+            assert_eq!(rem_sq_ifma, rem_sq);
+            assert_eq!(s1_ifma, s1);
+            assert_eq!(k_ifma, k);
 
             // Check exact encodability digit reconstruction
             let mut sg = [0i16; FALCON_N];

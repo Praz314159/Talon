@@ -20,6 +20,7 @@ use kestrel_pcs::{
     KestrelCommitment, KestrelParams, KestrelProof, Q64SisNode, commit_i16, open_i16_with_seed,
     verify_with_seed,
 };
+use talon_math::arch::avx512::Avx512Q64Token;
 use talon_math::config::{ProverConfig, num_threads, par_map_range, par_scope};
 use talon_math::error::WireError;
 use talon_math::field::q64::{
@@ -35,11 +36,12 @@ use crate::error::VerifyError;
 use crate::fndsa::{
     FndsaPublicKeyBytes, FndsaSaltFrame, FndsaSaltMode, FndsaSignatureBytes,
     absorb_fndsa_statement, hash_to_point_fndsa_batch, hash_verifying_keys_batch,
-    recover_s1_and_quotient_i16_gl, stream_hash_to_point_fndsa_dot,
+    recover_s1_and_quotient_i16_ifma, stream_fndsa_verifier_h2p_and_pk_dot,
 };
-use crate::ntt_ring::{compute_u_ring_q64, forward_i16_gl512_scaled};
+use crate::ntt_ring::compute_u_ring_q64;
 use crate::piop::{
-    UnifiedSumcheckProofQ64, eval_masked_eq_q64, prove_unified_piop_q64_i16, verify_deg3_rounds_q64,
+    UnifiedSumcheckProofQ64, derive_deg3_challenges_q64, eval_deg3_rounds_claim_q64,
+    eval_masked_eq_q64, prove_unified_piop_q64_i16,
 };
 use crate::statement::{absorb_quad_finals, compute_unified_final_rhs};
 use crate::wire::{read_unified_sc, write_unified_sc};
@@ -149,6 +151,7 @@ impl FndsaAlgProof {
 ///
 /// Validates EVERY public-key header and all 512 14-bit residues `< 12289` while keeping
 /// decoded 4-row batches L1-resident (`4 KiB` stack scratch, zero `32 MiB` heap buffer).
+#[cfg(test)]
 pub(crate) fn fast_streaming_fndsa_pk_dot_masked(
     pks: &[FndsaPublicKeyBytes],
     u: &[Q64Ext; FALCON_N],
@@ -163,6 +166,7 @@ pub(crate) fn fast_streaming_fndsa_pk_dot_masked(
 
     #[cfg(target_arch = "x86_64")]
     if let Some(avx) = talon_math::arch::avx512::Avx512IfmaToken::try_new() {
+        let avx_q64 = Avx512Q64Token::try_new();
         let plan = talon_math::arch::avx512::x86::Avx512FalconDotPlan::new(u);
         let plan_ref = &plan;
         let all_active = bitmask.is_none_or(|bm| bm.iter().all(|&b| b));
@@ -177,11 +181,13 @@ pub(crate) fn fast_streaming_fndsa_pk_dot_masked(
                         let mut i = s_start;
                         while i + 4 <= s_end {
                             for k in 0..4 {
-                                let Ok(h) = pks[i + k].try_decode_centered() else {
+                                if pks[i + k]
+                                    .try_decode_centered_into(avx_q64, &mut batch[k])
+                                    .is_err()
+                                {
                                     *err_slot = true;
                                     return;
-                                };
-                                batch[k] = h;
+                                }
                             }
                             let vals = plan_ref.dot_i16_x4(avx, &batch);
                             acc.add_mul(eq_sig[i], vals[0]);
@@ -191,20 +197,24 @@ pub(crate) fn fast_streaming_fndsa_pk_dot_masked(
                             i += 4;
                         }
                         while i < s_end {
-                            let Ok(h) = pks[i].try_decode_centered() else {
+                            if pks[i]
+                                .try_decode_centered_into(avx_q64, &mut batch[0])
+                                .is_err()
+                            {
                                 *err_slot = true;
                                 return;
-                            };
-                            let rv = plan_ref.dot_i16(avx, &h);
+                            }
+                            let rv = plan_ref.dot_i16(avx, &batch[0]);
                             acc.add_mul(eq_sig[i], rv);
                             i += 1;
                         }
                     } else {
+                        let mut h = [0i16; FALCON_N];
                         for i in s_start..s_end {
-                            let Ok(h) = pks[i].try_decode_centered() else {
+                            if pks[i].try_decode_centered_into(avx_q64, &mut h).is_err() {
                                 *err_slot = true;
                                 return;
-                            };
+                            }
                             if bitmask.is_some_and(|bm| !bm[i]) {
                                 continue;
                             }
@@ -338,6 +348,7 @@ impl Peregrine {
                 let nt = num_threads().min(self.n_sigs).max(1);
                 let ch = self.n_sigs.div_ceil(nt);
                 let mut errs = vec![false; nt];
+                let avx = Avx512Q64Token::try_new();
                 par_scope(|scope| {
                     for (tid, ((h_ch, s2_ch), err_slot)) in h_polys
                         .chunks_mut(ch)
@@ -349,15 +360,17 @@ impl Peregrine {
                         scope.spawn(move || {
                             for loc in 0..h_ch.len() {
                                 let idx = start + loc;
-                                let Ok(h) = pks[idx].try_decode_centered() else {
+                                if pks[idx]
+                                    .try_decode_centered_into(avx, &mut h_ch[loc])
+                                    .is_err()
+                                {
                                     *err_slot = true;
                                     return;
-                                };
+                                }
                                 let Ok(s2) = sigs[idx].try_decode_s2() else {
                                     *err_slot = true;
                                     return;
                                 };
-                                h_ch[loc] = h;
                                 s2_ch[loc] = s2;
                             }
                         });
@@ -392,10 +405,10 @@ impl Peregrine {
             drop(hpks);
             prof.stmt_hash_ms = t_stmt.elapsed().as_secs_f64() * 1e3;
 
-            // 4. Pre-scaled Goldilocks NTTs of `h_i`.
+            // 4. Pre-scaled 50-bit IFMA NTTs of `h_i`.
             let t_hntt = Instant::now();
-            let h_ntt_scaled: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
-                forward_i16_gl512_scaled(&self.ntt_gl512, &h_polys[i])
+            let h_ntt_ifma: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
+                self.ntt_ifma512.forward_i16_scaled(&h_polys[i])
             });
             drop(h_polys);
             prof.h_ntt_ms = t_hntt.elapsed().as_secs_f64() * 1e3;
@@ -411,8 +424,8 @@ impl Peregrine {
                 let nt = num_threads().min(self.n_sigs).max(1);
                 let ch = self.n_sigs.div_ceil(nt);
                 let mut errs = vec![false; nt];
-                let ntt = &self.ntt_gl512;
-                let h_ref = &h_ntt_scaled;
+                let ntt = &self.ntt_ifma512;
+                let h_ref = &h_ntt_ifma;
                 let s2_ref = &s2_polys;
                 let tgt_ref = &targets;
 
@@ -431,7 +444,7 @@ impl Peregrine {
                             for loc in 0..cnt {
                                 let i = start + loc;
                                 let off = loc * FALCON_N;
-                                let Some(rem_sq) = recover_s1_and_quotient_i16_gl(
+                                let Some(rem_sq) = recover_s1_and_quotient_i16_ifma(
                                     ntt,
                                     &h_ref[i],
                                     &s2_ref[i],
@@ -482,7 +495,7 @@ impl Peregrine {
             absorb_kn_y(b"p5_b1_y0", &y0, &mut tr);
             prof.bin1_ms = t_b1.elapsed().as_secs_f64() * 1e3;
 
-            // 8. Adjoint public-key rotation `H_alpha`.
+            // 8. Adjoint public-key rotation `H_alpha` via 50-bit IFMA NTT.
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
             let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"p5_arcoef", 9);
@@ -496,8 +509,8 @@ impl Peregrine {
             let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
             let eq_rcoef: [Q64Ext; FALCON_N] =
                 build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
-            let h_tilde = self.build_h_tilde(&h_ntt_scaled, &eq_rcoef);
-            drop(h_ntt_scaled);
+            let h_tilde = self.build_h_tilde_ifma(&h_ntt_ifma, &eq_rcoef);
+            drop(h_ntt_ifma);
             prof.h_tilde_ms = t_ht.elapsed().as_secs_f64() * 1e3;
 
             // 9. Unified degree-3 PIOP sumcheck.
@@ -652,15 +665,34 @@ impl Peregrine {
             let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
             let eq_rcoef: [Q64Ext; FALCON_N] =
                 build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let ch_msb = derive_deg3_challenges_q64(&proof.sc_unified.rounds, &mut tr, b"p5_sc");
+            let mut r_lsb = ch_msb.clone();
+            r_lsb.reverse();
+            let r_coef = &r_lsb[..9];
+            let r_sig = &r_lsb[9..];
+            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
+            let eq_r_sig = build_eq_table_q64_lsb(r_sig);
             prof.piop_ver_ms = t_piop.elapsed().as_secs_f64() * 1e3;
 
-            let t_h2p_stream = Instant::now();
-            let ring_rhs_val =
-                stream_hash_to_point_fndsa_dot(&hpks, &proof.salts, messages, &eq_rcoef, &eq_rsig);
+            // 5. Single-pass fused `HashToPoint` + canonical PK unpack & contraction!
+            let t_fused = Instant::now();
+            let (ring_rhs_val, v_htilde) = stream_fndsa_verifier_h2p_and_pk_dot(
+                pks,
+                &hpks,
+                &proof.salts,
+                messages,
+                &eq_rcoef,
+                &eq_rsig,
+                &u_ring,
+                &eq_r_sig,
+                false,
+            )?;
             drop(hpks);
-            prof.h2p_ms += t_h2p_stream.elapsed().as_secs_f64() * 1e3;
+            prof.h2p_ms += t_fused.elapsed().as_secs_f64() * 1e3;
 
-            let t_piop2 = Instant::now();
+            // 6. Final sumcheck & Bin1^(2) check.
+            let t_fin = Instant::now();
             let norm_rhs = Q64Ext::from_base(FALCON_BETA_SQ);
             let mut bin1_rhs = Q64ExtAcc::ZERO;
             for k in 0..BIN1_OUT {
@@ -669,26 +701,8 @@ impl Peregrine {
             let init_claim = norm_rhs
                 .add(gamma_ring.mul(ring_rhs_val))
                 .add(gamma_bin1.mul(bin1_rhs.finalize()));
-
-            let (ch_msb, final_claim) =
-                verify_deg3_rounds_q64(&proof.sc_unified.rounds, init_claim, &mut tr, b"p5_sc");
-            let mut r_lsb = ch_msb;
-            r_lsb.reverse();
-            let r_coef = &r_lsb[..9];
-            let r_sig = &r_lsb[9..];
-
-            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
-            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
-            let eq_r_sig = build_eq_table_q64_lsb(r_sig);
-            prof.piop_ver_ms += t_piop2.elapsed().as_secs_f64() * 1e3;
-
-            // 5. Canonical PK byte decode + streaming contraction `v_htilde`.
-            let t_pk = Instant::now();
-            let v_htilde = fast_streaming_fndsa_pk_dot_masked(pks, &u_ring, &eq_r_sig, None)?;
-            prof.pk_dot_ms = t_pk.elapsed().as_secs_f64() * 1e3;
-
-            // 6. Final sumcheck & Bin1^(2) check.
-            let t_fin = Instant::now();
+            let final_claim =
+                eval_deg3_rounds_claim_q64(&proof.sc_unified.rounds, &ch_msb, init_claim);
             let sc = &proof.sc_unified;
             let en_at_r = eval_masked_eq_q64(&alpha_norm, &bitmask, r_sig);
             let es_at_r = eval_masked_eq_q64(&alpha_rsig, &bitmask, r_sig);

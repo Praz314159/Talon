@@ -4,6 +4,7 @@
 //! - [`r128`]: Exact dual-prime negacyclic convolution over $R_{128} = \Z\[Y\]/(Y^{128} + 1)$ (re-exported from [`crate::field::q64`]).
 
 pub mod ifma_ntt;
+pub mod ifma_ntt512;
 pub mod ntt;
 pub mod r64_q32;
 pub mod r64_q36;

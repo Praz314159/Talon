@@ -8,6 +8,7 @@ use crate::ring::ifma_ntt::{
     HALF_P0P1, HALF_P2, IFMA_CS, IFMA_P0, IFMA_P1, IFMA_P2, INV_P0_MOD_P1, INV_P0P1_MOD_P2,
     IfmaNttPlan128, P0P1_MOD_Q, P0P1P2_MOD_Q,
 };
+use crate::ring::ifma_ntt512::{IfmaNttPlan512, R512_D};
 
 // =========================================================================
 // 11. 50-bit AVX-512IFMA (`vpmadd52`) Register-Resident 128-pt Negacyclic NTT,
@@ -1387,6 +1388,580 @@ pub unsafe fn ifma_crt3_to_q64ext_128_avx512(
             let b2 = _mm512_loadu_si512(c1[2].as_ptr().add(off) as *const __m512i);
             let q1 = ifma_crt3_to_q_x8(b0, b1, b2);
             store8_q64ext_soa(dp.add(off), q0, q1);
+        }
+    }
+}
+
+// =========================================================================
+// 12. 50-bit AVX-512IFMA (`vpmadd52`) 512-Point Negacyclic NTT & Pointwise Kernels
+// =========================================================================
+
+/// 8-wide AVX-512IFMA 512-point negacyclic CT forward NTT (`normal -> bitrev`).
+/// Stages 0..2 run over L1-resident `4 KiB`, then Stages 3..8 run 100% register-resident
+/// across 4 independent 128-element tiles. Output lanes in `[0, 2*p)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_fwd_avx512(a: &mut [u64; R512_D], plan: &IfmaNttPlan512) {
+    unsafe {
+        let two_p = _mm512_set1_epi64((plan.p << 1) as i64);
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let ap = a.as_mut_ptr();
+
+        // Stage 0: len = 256 (32 ZMMs, k = 1)
+        {
+            let w = _mm512_set1_epi64(plan.fwd_w[1] as i64);
+            let ws = _mm512_set1_epi64(plan.fwd_ws[1] as i64);
+            for j in 0..32usize {
+                let pu = ap.add(j * 8) as *mut __m512i;
+                let pv = ap.add((j + 32) * 8) as *mut __m512i;
+                let (un, vn) = ifma_ct_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                _mm512_storeu_si512(pu, un);
+                _mm512_storeu_si512(pv, vn);
+            }
+        }
+        // Stage 1: len = 128 (2 blocks × 16 ZMMs, k = 2..4)
+        for b in 0..2usize {
+            let w = _mm512_set1_epi64(plan.fwd_w[2 + b] as i64);
+            let ws = _mm512_set1_epi64(plan.fwd_ws[2 + b] as i64);
+            let base = b * 32;
+            for j in 0..16usize {
+                let pu = ap.add((base + j) * 8) as *mut __m512i;
+                let pv = ap.add((base + j + 16) * 8) as *mut __m512i;
+                let (un, vn) = ifma_ct_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                _mm512_storeu_si512(pu, un);
+                _mm512_storeu_si512(pv, vn);
+            }
+        }
+        // Stage 2: len = 64 (4 blocks × 8 ZMMs, k = 4..8)
+        for b in 0..4usize {
+            let w = _mm512_set1_epi64(plan.fwd_w[4 + b] as i64);
+            let ws = _mm512_set1_epi64(plan.fwd_ws[4 + b] as i64);
+            let base = b * 16;
+            for j in 0..8usize {
+                let pu = ap.add((base + j) * 8) as *mut __m512i;
+                let pv = ap.add((base + j + 8) * 8) as *mut __m512i;
+                let (un, vn) = ifma_ct_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                _mm512_storeu_si512(pu, un);
+                _mm512_storeu_si512(pv, vn);
+            }
+        }
+
+        // Stages 3..8: 4 independent 128-element register-resident tiles!
+        let idx_u2 = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+        let idx_v2 = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+        let idx_lo2 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let idx_hi2 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let idx_u1 = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_v1 = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let idx_lo1 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        let idx_hi1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+
+        for tile in 0..4usize {
+            let tp = ap.add(tile * 128);
+            let mut v = [_mm512_setzero_si512(); 16];
+            for (i, vi) in v.iter_mut().enumerate() {
+                *vi = _mm512_loadu_si512(tp.add(i * 8) as *const __m512i);
+            }
+            // Stage 3: len = 32
+            for b in 0..2usize {
+                let k = 8 + tile * 2 + b;
+                let w = _mm512_set1_epi64(plan.fwd_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.fwd_ws[k] as i64);
+                let base = b * 8;
+                for i in 0..4usize {
+                    let (un, vn) = ifma_ct_bfly_x8(
+                        v[base + i],
+                        v[base + i + 4],
+                        w,
+                        ws,
+                        two_p,
+                        p_neg52,
+                        mask52,
+                        zero,
+                    );
+                    v[base + i] = un;
+                    v[base + i + 4] = vn;
+                }
+            }
+            // Stage 4: len = 16
+            for b in 0..4usize {
+                let k = 16 + tile * 4 + b;
+                let w = _mm512_set1_epi64(plan.fwd_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.fwd_ws[k] as i64);
+                let base = b * 4;
+                for i in 0..2usize {
+                    let (un, vn) = ifma_ct_bfly_x8(
+                        v[base + i],
+                        v[base + i + 2],
+                        w,
+                        ws,
+                        two_p,
+                        p_neg52,
+                        mask52,
+                        zero,
+                    );
+                    v[base + i] = un;
+                    v[base + i + 2] = vn;
+                }
+            }
+            // Stage 5: len = 8
+            for b in 0..8usize {
+                let k = 32 + tile * 8 + b;
+                let w = _mm512_set1_epi64(plan.fwd_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.fwd_ws[k] as i64);
+                let (un, vn) =
+                    ifma_ct_bfly_x8(v[2 * b], v[2 * b + 1], w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = un;
+                v[2 * b + 1] = vn;
+            }
+            // Stage 6: len = 4
+            let wp4 = plan.fwd_w4.as_ptr().add(tile * 64);
+            let wsp4 = plan.fwd_ws4.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_shuffle_i64x2(v0, v1, 0x44);
+                let xv = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+                let w = _mm512_loadu_si512(wp4.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp4.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_ct_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_shuffle_i64x2(un, vn, 0x44);
+                v[2 * b + 1] = _mm512_shuffle_i64x2(un, vn, 0xEE);
+            }
+            // Stage 7: len = 2
+            let wp2 = plan.fwd_w2.as_ptr().add(tile * 64);
+            let wsp2 = plan.fwd_ws2.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_permutex2var_epi64(v0, idx_u2, v1);
+                let xv = _mm512_permutex2var_epi64(v0, idx_v2, v1);
+                let w = _mm512_loadu_si512(wp2.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp2.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_ct_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_permutex2var_epi64(un, idx_lo2, vn);
+                v[2 * b + 1] = _mm512_permutex2var_epi64(un, idx_hi2, vn);
+            }
+            // Stage 8: len = 1
+            let wp1 = plan.fwd_w1.as_ptr().add(tile * 64);
+            let wsp1 = plan.fwd_ws1.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_permutex2var_epi64(v0, idx_u1, v1);
+                let xv = _mm512_permutex2var_epi64(v0, idx_v1, v1);
+                let w = _mm512_loadu_si512(wp1.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp1.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_ct_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_permutex2var_epi64(un, idx_lo1, vn);
+                v[2 * b + 1] = _mm512_permutex2var_epi64(un, idx_hi1, vn);
+            }
+            for (i, &vi) in v.iter().enumerate() {
+                _mm512_storeu_si512(tp.add(i * 8) as *mut __m512i, vi);
+            }
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA 512-point negacyclic GS unscaled inverse NTT (`bitrev -> normal`).
+/// Output lanes are strictly canonical in `[0, p)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_inv_unscaled_avx512(a: &mut [u64; R512_D], plan: &IfmaNttPlan512) {
+    unsafe {
+        let vp = _mm512_set1_epi64(plan.p as i64);
+        let two_p = _mm512_set1_epi64((plan.p << 1) as i64);
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let ap = a.as_mut_ptr();
+
+        let idx_u1 = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_v1 = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let idx_lo1 = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        let idx_hi1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+        let idx_u2 = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+        let idx_v2 = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+        let idx_lo2 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let idx_hi2 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+
+        // Stages 8..3: 4 independent 128-element register-resident tiles!
+        for tile in 0..4usize {
+            let tp = ap.add(tile * 128);
+            let mut v = [_mm512_setzero_si512(); 16];
+            for (i, vi) in v.iter_mut().enumerate() {
+                *vi = _mm512_loadu_si512(tp.add(i * 8) as *const __m512i);
+            }
+            // Stage 8: len = 1
+            let wp1 = plan.inv_w1.as_ptr().add(tile * 64);
+            let wsp1 = plan.inv_ws1.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_permutex2var_epi64(v0, idx_u1, v1);
+                let xv = _mm512_permutex2var_epi64(v0, idx_v1, v1);
+                let w = _mm512_loadu_si512(wp1.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp1.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_gs_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_permutex2var_epi64(un, idx_lo1, vn);
+                v[2 * b + 1] = _mm512_permutex2var_epi64(un, idx_hi1, vn);
+            }
+            // Stage 7: len = 2
+            let wp2 = plan.inv_w2.as_ptr().add(tile * 64);
+            let wsp2 = plan.inv_ws2.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_permutex2var_epi64(v0, idx_u2, v1);
+                let xv = _mm512_permutex2var_epi64(v0, idx_v2, v1);
+                let w = _mm512_loadu_si512(wp2.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp2.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_gs_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_permutex2var_epi64(un, idx_lo2, vn);
+                v[2 * b + 1] = _mm512_permutex2var_epi64(un, idx_hi2, vn);
+            }
+            // Stage 6: len = 4
+            let wp4 = plan.inv_w4.as_ptr().add(tile * 64);
+            let wsp4 = plan.inv_ws4.as_ptr().add(tile * 64);
+            for b in 0..8usize {
+                let v0 = v[2 * b];
+                let v1 = v[2 * b + 1];
+                let xu = _mm512_shuffle_i64x2(v0, v1, 0x44);
+                let xv = _mm512_shuffle_i64x2(v0, v1, 0xEE);
+                let w = _mm512_loadu_si512(wp4.add(b * 8) as *const __m512i);
+                let ws = _mm512_loadu_si512(wsp4.add(b * 8) as *const __m512i);
+                let (un, vn) = ifma_gs_bfly_x8(xu, xv, w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = _mm512_shuffle_i64x2(un, vn, 0x44);
+                v[2 * b + 1] = _mm512_shuffle_i64x2(un, vn, 0xEE);
+            }
+            // Stage 5: len = 8
+            for b in 0..8usize {
+                let k = 32 + tile * 8 + b;
+                let w = _mm512_set1_epi64(plan.inv_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.inv_ws[k] as i64);
+                let (un, vn) =
+                    ifma_gs_bfly_x8(v[2 * b], v[2 * b + 1], w, ws, two_p, p_neg52, mask52, zero);
+                v[2 * b] = un;
+                v[2 * b + 1] = vn;
+            }
+            // Stage 4: len = 16
+            for b in 0..4usize {
+                let k = 16 + tile * 4 + b;
+                let w = _mm512_set1_epi64(plan.inv_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.inv_ws[k] as i64);
+                let base = b * 4;
+                for i in 0..2usize {
+                    let (un, vn) = ifma_gs_bfly_x8(
+                        v[base + i],
+                        v[base + i + 2],
+                        w,
+                        ws,
+                        two_p,
+                        p_neg52,
+                        mask52,
+                        zero,
+                    );
+                    v[base + i] = un;
+                    v[base + i + 2] = vn;
+                }
+            }
+            // Stage 3: len = 32
+            for b in 0..2usize {
+                let k = 8 + tile * 2 + b;
+                let w = _mm512_set1_epi64(plan.inv_w[k] as i64);
+                let ws = _mm512_set1_epi64(plan.inv_ws[k] as i64);
+                let base = b * 8;
+                for i in 0..4usize {
+                    let (un, vn) = ifma_gs_bfly_x8(
+                        v[base + i],
+                        v[base + i + 4],
+                        w,
+                        ws,
+                        two_p,
+                        p_neg52,
+                        mask52,
+                        zero,
+                    );
+                    v[base + i] = un;
+                    v[base + i + 4] = vn;
+                }
+            }
+            for (i, &vi) in v.iter().enumerate() {
+                _mm512_storeu_si512(tp.add(i * 8) as *mut __m512i, vi);
+            }
+        }
+
+        // Stage 2: len = 64
+        for b in 0..4usize {
+            let w = _mm512_set1_epi64(plan.inv_w[4 + b] as i64);
+            let ws = _mm512_set1_epi64(plan.inv_ws[4 + b] as i64);
+            let base = b * 16;
+            for j in 0..8usize {
+                let pu = ap.add((base + j) * 8) as *mut __m512i;
+                let pv = ap.add((base + j + 8) * 8) as *mut __m512i;
+                let (un, vn) = ifma_gs_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                _mm512_storeu_si512(pu, un);
+                _mm512_storeu_si512(pv, vn);
+            }
+        }
+        // Stage 1: len = 128
+        for b in 0..2usize {
+            let w = _mm512_set1_epi64(plan.inv_w[2 + b] as i64);
+            let ws = _mm512_set1_epi64(plan.inv_ws[2 + b] as i64);
+            let base = b * 32;
+            for j in 0..16usize {
+                let pu = ap.add((base + j) * 8) as *mut __m512i;
+                let pv = ap.add((base + j + 16) * 8) as *mut __m512i;
+                let (un, vn) = ifma_gs_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                _mm512_storeu_si512(pu, un);
+                _mm512_storeu_si512(pv, vn);
+            }
+        }
+        // Stage 0: len = 256 + final canonical clamp `[0, p)` merged into store!
+        {
+            let w = _mm512_set1_epi64(plan.inv_w[1] as i64);
+            let ws = _mm512_set1_epi64(plan.inv_ws[1] as i64);
+            for j in 0..32usize {
+                let pu = ap.add(j * 8) as *mut __m512i;
+                let pv = ap.add((j + 32) * 8) as *mut __m512i;
+                let (un, vn) = ifma_gs_bfly_x8(
+                    _mm512_loadu_si512(pu),
+                    _mm512_loadu_si512(pv),
+                    w,
+                    ws,
+                    two_p,
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                let uc = _mm512_min_epu64(un, _mm512_sub_epi64(un, vp));
+                let vc = _mm512_min_epu64(vn, _mm512_sub_epi64(vn, vp));
+                _mm512_storeu_si512(pu, uc);
+                _mm512_storeu_si512(pv, vc);
+            }
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA `a[k] = (a[k] * n_inv) mod p` canonicalized to `[0, p)`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_scale_n_inv_avx512(a: &mut [u64; R512_D], plan: &IfmaNttPlan512) {
+    unsafe {
+        let vp = _mm512_set1_epi64(plan.p as i64);
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let w = _mm512_set1_epi64(plan.n_inv as i64);
+        let ws = _mm512_set1_epi64(plan.n_inv_s as i64);
+        let ap = a.as_mut_ptr();
+        for j in 0..64usize {
+            let p_j = ap.add(j * 8) as *mut __m512i;
+            let x = _mm512_loadu_si512(p_j);
+            let t = ifma_shoup_mul_x8(x, w, ws, p_neg52, mask52, zero);
+            let c = _mm512_min_epu64(t, _mm512_sub_epi64(t, vp));
+            _mm512_storeu_si512(p_j, c);
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA Shoup pointwise multiply `out[k] = a[k] * b[k] mod 2*p`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_mul_shoup_avx512(
+    a: &[u64; R512_D],
+    b: &[u64; R512_D],
+    bs: &[u64; R512_D],
+    out: &mut [u64; R512_D],
+    plan: &IfmaNttPlan512,
+) {
+    unsafe {
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pbs = bs.as_ptr();
+        let po = out.as_mut_ptr();
+        for j in 0..64usize {
+            let off = j * 8;
+            let va = _mm512_loadu_si512(pa.add(off) as *const __m512i);
+            let vb = _mm512_loadu_si512(pb.add(off) as *const __m512i);
+            let vbs = _mm512_loadu_si512(pbs.add(off) as *const __m512i);
+            let r = ifma_shoup_mul_x8(va, vb, vbs, p_neg52, mask52, zero);
+            _mm512_storeu_si512(po.add(off) as *mut __m512i, r);
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA 2-term Shoup pointwise MAC `out[k] = (a0*b0 + a1*b1) mod 2*p`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ifma_ntt512_mac2_shoup_avx512(
+    a0: &[u64; R512_D],
+    b0: &[u64; R512_D],
+    bs0: &[u64; R512_D],
+    a1: &[u64; R512_D],
+    b1: &[u64; R512_D],
+    bs1: &[u64; R512_D],
+    out: &mut [u64; R512_D],
+    plan: &IfmaNttPlan512,
+) {
+    unsafe {
+        let two_p = _mm512_set1_epi64((plan.p << 1) as i64);
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let po = out.as_mut_ptr();
+        for j in 0..64usize {
+            let off = j * 8;
+            let t0 = ifma_shoup_mul_x8(
+                _mm512_loadu_si512(a0.as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(b0.as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(bs0.as_ptr().add(off) as *const __m512i),
+                p_neg52,
+                mask52,
+                zero,
+            );
+            let t1 = ifma_shoup_mul_x8(
+                _mm512_loadu_si512(a1.as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(b1.as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(bs1.as_ptr().add(off) as *const __m512i),
+                p_neg52,
+                mask52,
+                zero,
+            );
+            let s = _mm512_add_epi64(t0, t1);
+            let r = _mm512_min_epu64(s, _mm512_sub_epi64(s, two_p));
+            _mm512_storeu_si512(po.add(off) as *mut __m512i, r);
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA 4-term Shoup pointwise MAC `out[k] = sum_{q=0..4} a_q*b_q mod 2*p`.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_mac4_shoup_avx512(
+    a: [&[u64; R512_D]; 4],
+    b: [&[u64; R512_D]; 4],
+    bs: [&[u64; R512_D]; 4],
+    out: &mut [u64; R512_D],
+    plan: &IfmaNttPlan512,
+) {
+    unsafe {
+        let two_p = _mm512_set1_epi64((plan.p << 1) as i64);
+        let p_neg52 = _mm512_set1_epi64(plan.p_neg52 as i64);
+        let mask52 = _mm512_set1_epi64(((1u64 << 52) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let po = out.as_mut_ptr();
+        for j in 0..64usize {
+            let off = j * 8;
+            let mut acc = ifma_shoup_mul_x8(
+                _mm512_loadu_si512(a[0].as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(b[0].as_ptr().add(off) as *const __m512i),
+                _mm512_loadu_si512(bs[0].as_ptr().add(off) as *const __m512i),
+                p_neg52,
+                mask52,
+                zero,
+            );
+            for q in 1..4usize {
+                let t = ifma_shoup_mul_x8(
+                    _mm512_loadu_si512(a[q].as_ptr().add(off) as *const __m512i),
+                    _mm512_loadu_si512(b[q].as_ptr().add(off) as *const __m512i),
+                    _mm512_loadu_si512(bs[q].as_ptr().add(off) as *const __m512i),
+                    p_neg52,
+                    mask52,
+                    zero,
+                );
+                let s = _mm512_add_epi64(acc, t);
+                acc = _mm512_min_epu64(s, _mm512_sub_epi64(s, two_p));
+            }
+            _mm512_storeu_si512(po.add(off) as *mut __m512i, acc);
+        }
+    }
+}
+
+/// 8-wide AVX-512IFMA general Crandall `p = 2^50 - 16383` pointwise multiply `a[k] * b[k] mod p`
+/// (`a[k], b[k] < 2*p < 2^51`, canonical output in `[0, p)`).
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma,avx512vl")]
+pub unsafe fn ifma_ntt512_mul_general_avx512(
+    a: &[u64; R512_D],
+    b: &[u64; R512_D],
+    out: &mut [u64; R512_D],
+    plan: &IfmaNttPlan512,
+) {
+    unsafe {
+        const C: u64 = 16_383;
+        let vp = _mm512_set1_epi64(plan.p as i64);
+        let v_c = _mm512_set1_epi64(C as i64);
+        let v_4c = _mm512_set1_epi64((4 * C) as i64);
+        let mask50 = _mm512_set1_epi64(((1u64 << 50) - 1) as i64);
+        let zero = _mm512_setzero_si512();
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let po = out.as_mut_ptr();
+        for j in 0..64usize {
+            let off = j * 8;
+            let va = _mm512_loadu_si512(pa.add(off) as *const __m512i);
+            let vb = _mm512_loadu_si512(pb.add(off) as *const __m512i);
+            let lo = _mm512_madd52lo_epu64(zero, va, vb);
+            let hi = _mm512_madd52hi_epu64(zero, va, vb);
+            // `lo + hi * 2^52 == (lo & MASK50) + (lo >> 50)*C + hi*(4*C) (mod p)`
+            // All shifted factors are `< 2^32`, so 1-uop `vpmuludq` (`_mm512_mul_epu32`) is exact!
+            let lo50 = _mm512_and_si512(lo, mask50);
+            let lo_top = _mm512_mul_epu32(_mm512_srli_epi64(lo, 50), v_c);
+            let m_lo = _mm512_madd52lo_epu64(zero, hi, v_4c);
+            let m_hi = _mm512_mul_epu32(_mm512_madd52hi_epu64(zero, hi, v_4c), v_4c);
+            let s = _mm512_add_epi64(_mm512_add_epi64(lo50, lo_top), _mm512_add_epi64(m_lo, m_hi));
+            // `s < 6 * 2^50`, so 1 Crandall fold lands strictly in `[0, 2*p)`!
+            let r = _mm512_add_epi64(
+                _mm512_and_si512(s, mask50),
+                _mm512_mul_epu32(_mm512_srli_epi64(s, 50), v_c),
+            );
+            let rc = _mm512_min_epu64(r, _mm512_sub_epi64(r, vp));
+            _mm512_storeu_si512(po.add(off) as *mut __m512i, rc);
         }
     }
 }
