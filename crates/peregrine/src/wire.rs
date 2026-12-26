@@ -14,7 +14,7 @@ const MAGIC_EPOCH_V5: [u8; 4] = *b"PG5E";
 const MAGIC_STREAM_V5: [u8; 4] = *b"PG5S";
 const WIRE_VERSION: u8 = 2;
 
-fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
+pub(crate) fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
     w.write_u8(sc.rounds.len() as u8);
     for rd in &sc.rounds {
         rd.g0.write_to(w);
@@ -27,7 +27,7 @@ fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
     sc.final_e.write_to(w);
 }
 
-fn read_unified_sc(
+pub(crate) fn read_unified_sc(
     r: &mut ByteReader<'_>,
     expected_rounds: usize,
 ) -> Result<UnifiedSumcheckProofQ64, WireError> {

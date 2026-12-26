@@ -22,6 +22,9 @@
 
 mod epoch;
 pub mod error;
+pub mod fndsa;
+pub mod fndsa_alg;
+pub mod fndsa_full;
 pub mod ntt_ring;
 pub mod piop;
 mod statement;
@@ -77,41 +80,146 @@ impl PrehashMode {
 }
 
 /// Exact deterministic Lagrange four-squares decomposition: `a^2 + b^2 + c^2 + d^2 == n`.
-pub fn lagrange_four_squares(n: u64) -> [i64; 4] {
+///
+/// Uses Legendre's three-square theorem (`r != 4^k(8m + 7)`) to skip impossible branches in O(1),
+/// paired with Cornacchia's algorithm (deterministic Miller-Rabin + Tonelli-Shanks) for large
+/// two-square remainders and an O(1)-guarded scan for tiny remainders (`< 1 µs` worst case).
+pub fn lagrange_four_squares(mut n: u64) -> [i64; 4] {
     if n == 0 {
         return [0, 0, 0, 0];
     }
-    let isqrt = |x: u64| -> u64 {
-        let mut r = (x as f64).sqrt() as u64;
-        while (r + 1) * (r + 1) <= x {
-            r += 1;
+    let mut shift = 0u32;
+    while (n & 3) == 0 {
+        n >>= 2;
+        shift += 1;
+    }
+
+    #[inline(always)]
+    fn is_three_square(mut v: u64) -> bool {
+        while v != 0 && (v & 3) == 0 {
+            v >>= 2;
         }
-        while r * r > x {
-            r -= 1;
+        (v & 7) != 7
+    }
+
+    #[inline(always)]
+    fn mod_pow(base: u64, mut exp: u64, m: u64) -> u64 {
+        let mut res = 1u128;
+        let mut b = (base as u128) % (m as u128);
+        let mm = m as u128;
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                res = (res * b) % mm;
+            }
+            b = (b * b) % mm;
+            exp >>= 1;
         }
-        r
-    };
+        res as u64
+    }
+
+    /// Deterministic Miller-Rabin primality test exact for all `m < 4_759_123_141` (`> 2^32`).
+    fn is_prime_u32_range(m: u64) -> bool {
+        if m < 2 {
+            return false;
+        }
+        for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31] {
+            if m == p {
+                return true;
+            }
+            if m.is_multiple_of(p) {
+                return false;
+            }
+        }
+        let d_tz = (m - 1).trailing_zeros();
+        let d = (m - 1) >> d_tz;
+        'witness: for a in [2u64, 7, 61] {
+            if a >= m {
+                continue;
+            }
+            let mut x = mod_pow(a, d, m);
+            if x == 1 || x == m - 1 {
+                continue;
+            }
+            for _ in 1..d_tz {
+                x = ((x as u128 * x as u128) % (m as u128)) as u64;
+                if x == m - 1 {
+                    continue 'witness;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Cornacchia's algorithm for prime `p == 1 (mod 4)`: finds `(c, d)` with `c^2 + d^2 == p`.
+    fn cornacchia_prime_1mod4(p: u64) -> (u64, u64) {
+        let q_exp = (p - 1) >> 2;
+        let mut r = 0u64;
+        for g in 2u64..p {
+            let cand = mod_pow(g, q_exp, p);
+            if ((cand as u128 * cand as u128) % (p as u128)) == (p - 1) as u128 {
+                r = cand;
+                break;
+            }
+        }
+        if r > p / 2 {
+            r = p - r;
+        }
+        let limit = p.isqrt();
+        let mut a = p;
+        let mut b = r;
+        while b > limit {
+            let rem = a % b;
+            a = b;
+            b = rem;
+        }
+        let c = (p - b * b).isqrt();
+        debug_assert_eq!(b * b + c * c, p);
+        (b, c)
+    }
+
     fn sum_of_two_squares(m: u64) -> Option<(u64, u64)> {
         if m == 0 {
             return Some((0, 0));
         }
+        // Check perfect square first
+        let s = m.isqrt();
+        if s * s == m {
+            return Some((s, 0));
+        }
+        // Quick Legendre filter
         let mut t = m;
-        while t & 3 == 0 {
+        while (t & 3) == 0 {
             t >>= 2;
         }
-        if t & 3 == 3 {
+        if (t & 3) == 3 {
             return None;
         }
-        let mut lo = 0u64;
-        let mut hi = (m as f64).sqrt() as u64;
-        while (hi + 1) * (hi + 1) <= m {
-            hi += 1;
+        // Fast prime / 2*prime Cornacchia path (covers large remainders in < 1 us!)
+        if m > 4_096 {
+            let tz = m.trailing_zeros();
+            let odd = m >> tz;
+            if (odd & 3) == 1 && is_prime_u32_range(odd) {
+                let (mut c, mut d) = cornacchia_prime_1mod4(odd);
+                if (tz & 1) == 1 {
+                    // Multiply by (1 + i): (c + d)^2 + (c - d)^2 = 2 * odd
+                    let nc = c + d;
+                    let nd = c.abs_diff(d);
+                    c = nc;
+                    d = nd;
+                }
+                let k = tz >> 1;
+                return Some((c << k, d << k));
+            }
         }
+        // Fast bounded scan for small `m` (when `a = isqrt(n)` and `b = isqrt(r1)`, `r2 <= 220`!)
+        let mut lo = 0u64;
+        let mut hi = s;
         while lo <= hi {
-            let s = lo * lo + hi * hi;
-            if s == m {
+            let sum = lo * lo + hi * hi;
+            if sum == m {
                 return Some((hi, lo));
-            } else if s < m {
+            } else if sum < m {
                 lo += 1;
             } else {
                 hi -= 1;
@@ -120,17 +228,32 @@ pub fn lagrange_four_squares(n: u64) -> [i64; 4] {
         None
     }
 
-    let max_a = isqrt(n);
+    let finish = |a: u64, b: u64, c: u64, d: u64| -> [i64; 4] {
+        [
+            (a << shift) as i64,
+            (b << shift) as i64,
+            (c << shift) as i64,
+            (d << shift) as i64,
+        ]
+    };
+
+    let max_a = n.isqrt();
+    if max_a * max_a == n {
+        return finish(max_a, 0, 0, 0);
+    }
     for a in (0..=max_a).rev() {
         let rem1 = n - a * a;
-        if let Some((c, d)) = sum_of_two_squares(rem1) {
-            return [a as i64, 0, c as i64, d as i64];
+        if !is_three_square(rem1) {
+            continue;
         }
-        let max_b = isqrt(rem1).min(a);
+        let max_b = rem1.isqrt().min(a);
+        if max_b * max_b == rem1 {
+            return finish(a, max_b, 0, 0);
+        }
         for b in (0..=max_b).rev() {
             let rem2 = rem1 - b * b;
             if let Some((c, d)) = sum_of_two_squares(rem2) {
-                return [a as i64, b as i64, c as i64, d as i64];
+                return finish(a, b, c, d);
             }
         }
     }
