@@ -29,6 +29,7 @@ use kestrel_pcs::{
     KestrelCommitment, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode, TailMode,
     commit_i16, open_i16_with_seed, verify_with_seed,
 };
+use talon_math::arch::avx512::Avx512Q64Token;
 use talon_math::config::{ProverConfig, num_threads, par_map_range, par_scope};
 use talon_math::error::WireError;
 use talon_math::field::goldilocks::GlNttPlan;
@@ -38,6 +39,9 @@ use talon_math::field::q64::{
 };
 use talon_math::projections::bin1::{BIN1_OUT, Bin1Proj2Level};
 use talon_math::projections::kane_nelson::absorb_kn_y;
+use talon_math::ring::ifma_ntt512::{
+    IfmaNttPlan512, ifma512_from_small_i64, ifma512_to_centered_i64,
+};
 use talon_math::transcript::{Shake256, Transcript};
 use talon_math::wire::{ByteReader, ByteWriter};
 
@@ -45,16 +49,17 @@ use crate::error::VerifyError;
 use crate::fndsa::{
     FNDSA_UNARY_BUDGET, FndsaPublicKeyBytes, FndsaSaltFrame, FndsaSaltMode, FndsaSignatureBytes,
     absorb_fndsa_statement, decompose_s2_fndsa_digits, hash_to_point_fndsa_batch,
-    hash_verifying_keys_batch, recover_s1_and_quotient_i16_gl, stream_hash_to_point_fndsa_dot,
+    hash_verifying_keys_batch, recover_s1_and_quotient_i16_ifma,
+    stream_fndsa_verifier_h2p_and_pk_dot,
 };
-use crate::fndsa_alg::{
-    FndsaProveProfile, FndsaVerifyProfile, extract_salt_frame, fast_streaming_fndsa_pk_dot_masked,
-};
+use crate::fndsa_alg::{FndsaProveProfile, FndsaVerifyProfile, extract_salt_frame};
 use crate::ntt_ring::{
-    compute_h_tilde_from_hat, compute_u_ring_q64, forward_i16_gl512_scaled,
-    precompute_eq_coef_limbs_hat,
+    EqKernelIfma512, compute_u_ring_q64, compute_w_ring_pair_ifma512, compute_w_ring_quad_ifma512,
 };
-use crate::piop::{SumcheckRoundDeg3Q64, absorb_u64s, eval_deg3_from_0123, verify_deg3_rounds_q64};
+use crate::piop::{
+    SumcheckRoundDeg3Q64, absorb_u64s, derive_deg3_challenges_q64, eval_deg3_from_0123,
+    eval_deg3_rounds_claim_q64, verify_deg3_rounds_q64,
+};
 use crate::{
     FALCON_BETA_SQ, FALCON_N, FALCON_Q, PrehashMode, check_bin1_2l_norm, is_canon_q64_ext,
     lagrange_four_squares,
@@ -218,51 +223,51 @@ impl DepressedDeg4Q64 {
         }
     }
 
-    /// Evaluate `(A0, A2, A3, A4)` of `f(y0 + t*d)` in `8` `Q64Ext` muls.
+    /// Evaluate `(A0, A2, A3, A4)` of `f(y0 + t*d)` using 2-mul `Q64Ext::square()`.
     #[inline(always)]
     fn taylor_0234(&self, y0: Q64Ext, d: Q64Ext) -> [Q64Ext; 4] {
-        let y2 = y0.mul(y0);
-        let d2 = d.mul(d);
+        let y2 = y0.square();
+        let d2 = d.square();
         let a0 = y2.mul(y2.add(self.b2)).add(self.b1.mul(y0)).add(self.b0);
         let a2 = y2.scale_base(6).add(self.b2).mul(d2);
         let a3 = y0.scale_base(4).mul(d).mul(d2);
-        let a4 = d2.mul(d2);
+        let a4 = d2.square();
         [a0, a2, a3, a4]
     }
 
-    /// Evaluate `(A2, A3, A4)` of `f(y0 + t*d)` given precomputed `c2 = 6*y0^2 + b2` (`4` muls!).
+    /// Evaluate `(A2, A3, A4)` of `f(y0 + t*d)` given precomputed `c2 = 6*y0^2 + b2`.
     #[inline(always)]
     fn taylor_234_from_c2(y0: Q64Ext, c2: Q64Ext, d: Q64Ext) -> [Q64Ext; 3] {
-        let d2 = d.mul(d);
+        let d2 = d.square();
         let a2 = c2.mul(d2);
         let a3 = y0.scale_base(4).mul(d).mul(d2);
-        let a4 = d2.mul(d2);
+        let a4 = d2.square();
         [a2, a3, a4]
     }
 }
 
-/// Exact depressed `Q8(y + 5) = y^4 - 42*y^2 - 64*y + 105` (`7` `Q64Ext` muls for `(A0,A2,A3,A4)`!).
+/// Exact depressed `Q8(y + 5) = y^4 - 42*y^2 - 64*y + 105` using 2-mul `Q64Ext::square()`.
 #[inline(always)]
 fn taylor_q8_depressed_0234(y0: Q64Ext, d: Q64Ext) -> [Q64Ext; 4] {
-    let y2 = y0.mul(y0);
-    let d2 = d.mul(d);
+    let y2 = y0.square();
+    let d2 = d.square();
     let a0 = y2
         .mul(y2.sub(Q64Ext::from_base(42)))
         .sub(y0.scale_base(64))
         .add(Q64Ext::from_base(105));
     let a2 = y2.scale_base(6).sub(Q64Ext::from_base(42)).mul(d2);
     let a3 = y0.scale_base(4).mul(d).mul(d2);
-    let a4 = d2.mul(d2);
+    let a4 = d2.square();
     [a0, a2, a3, a4]
 }
 
-/// Evaluate `(A2, A3, A4)` of depressed `Q8(y0 + t*d)` given precomputed `c2 = 6*y0^2 - 42` (`4` muls!).
+/// Evaluate `(A2, A3, A4)` of depressed `Q8(y0 + t*d)` given precomputed `c2 = 6*y0^2 - 42`.
 #[inline(always)]
 fn taylor_q8_depressed_234(y0: Q64Ext, c2: Q64Ext, d: Q64Ext) -> [Q64Ext; 3] {
-    let d2 = d.mul(d);
+    let d2 = d.square();
     let a2 = c2.mul(d2);
     let a3 = y0.scale_base(4).mul(d).mul(d2);
-    let a4 = d2.mul(d2);
+    let a4 = d2.square();
     [a2, a3, a4]
 }
 
@@ -2524,18 +2529,23 @@ fn prove_stage2_range_leaf(
 
 /// Prove Stage 3 (unified 7-block deg-3 relation + deferred 7-block `Bin1^(2)`) over `log_n + 9`
 /// MSB-first rounds with:
+/// - Zero full-size `w_ring` materialization (`0 B` in Round 0, L1-resident `16 KiB` IFMA pairs
+///   in Round 1, quarter-size `w_ring^(2)` in Round 2 via 4-way 50-bit IFMA Shoup MAC!),
+/// - Zero-NTT Round-0 `rb0` via exact Falcon identity `s1 + h*s2 - q*k == target_c`,
 /// - Shared `r2_sig` for `range + sign + norm + budget` (eliminating `eq_norm`!),
 /// - Pre-scaled `ec2_d[0..4]` L1 tables (`0` `deltas` multiplies inside the `j` loop!),
-/// - Direct-from-`i16` LUTs for `(sigma, a0, a1, a2)` through Round 1 (saving `512 MiB` DRAM and
-///   skipping `t = 0` digit-product muls!),
-/// - Compact `8`-slot `E` during signature rounds and fused multi-array folding!
+/// - Direct-from-`i16` LUTs for `(sigma, a0, a1, a2)` through Round 1 (saving `512 MiB` DRAM),
+/// - 8-wide AVX-512 Round-2+ inner kernel (`fndsa_s3_round2p_pair`) + fused multi-array folds!
 #[allow(clippy::too_many_arguments)]
 fn prove_stage3_unified_k7(
     n_sigs: usize,
     w_i16: &[i16],
-    mut w_ring: Vec<Q64Ext>,
+    ntt_ifma: &IfmaNttPlan512,
+    h_ntt_ifma: Vec<[u64; FALCON_N]>,
+    targets: Vec<[i16; FALCON_N]>,
     r2_lsb: &[Q64Ext],
-    mut eq_rsig_g: Vec<Q64Ext>,
+    alpha_rsig: &[Q64Ext],
+    gamma_ring: Q64Ext,
     eq_rcoef: &[Q64Ext; FALCON_N],
     deltas: &[Q64Ext; 4], // [delta_0, delta_1, delta_2, delta_sig]
     gamma_bud: Q64Ext,
@@ -2559,6 +2569,10 @@ fn prove_stage3_unified_k7(
 
     let eq_r2_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(&r2_lsb[..9]).try_into().unwrap();
     let mut eq_r2_sig = build_eq_table_q64_lsb(&r2_lsb[9..]);
+    let mut eq_rsig_g = build_eq_table_q64_lsb(alpha_rsig);
+    for v in &mut eq_rsig_g {
+        *v = v.mul(gamma_ring);
+    }
 
     // Pre-scaled `ec2_d[t][j] = deltas[t] * eq_r2_coef[j]` (`32 KiB` L1D -> 0 `deltas` muls in inner loop!)
     let ec2_d: [[Q64Ext; FALCON_N]; 4] =
@@ -2579,7 +2593,7 @@ fn prove_stage3_unified_k7(
     let m_shift_q = Q64Ext::from_base(M_CONST_SHIFT);
 
     // =========================================================================
-    // ROUND 0 (Register-resident branchless 3-mul `(p0, p1, c2)` `rg` + 2-dot `rl`!)
+    // ROUND 0 (Zero `w_ring` table: exact `target_c` for `t=0`, 6 L1 IFMA NTTs for `t=2,3`!)
     // =========================================================================
     let half_sigs = n_sigs / 2;
     let nt0 = num_threads().min(half_sigs).max(1);
@@ -2589,7 +2603,8 @@ fn prove_stage3_unified_k7(
     {
         let eq_r2_s = eq_r2_sig.as_slice();
         let eq_rs_s = eq_rsig_g.as_slice();
-        let wr_s = w_ring.as_slice();
+        let h_ntt_s = h_ntt_ifma.as_slice();
+        let tgt_s = targets.as_slice();
         let dense_ref = bin1.dense.as_ref();
         let ec2_ref = &eq_r2_coef;
         let d0p = &d0_p;
@@ -2611,6 +2626,22 @@ fn prove_stage3_unified_k7(
                     let mut g0_acc = Q64ExtAcc::ZERO;
                     let mut g2_acc = Q64ExtAcc::ZERO;
                     let mut g3_acc = Q64ExtAcc::ZERO;
+                    let mut p2_hat = [0u64; FALCON_N];
+                    let mut p3_hat = [0u64; FALCON_N];
+                    let mut prod = [0u64; FALCON_N];
+
+                    let conv_dot = |h_hat: &[u64; FALCON_N],
+                                    p_hat: &[u64; FALCON_N],
+                                    prod: &mut [u64; FALCON_N]|
+                     -> Q64Ext {
+                        ntt_ifma.pointwise_mul_general(h_hat, p_hat, prod);
+                        ntt_ifma.inverse_unscaled(prod);
+                        let mut acc = Q64ExtAcc::ZERO;
+                        for j in 0..FALCON_N {
+                            acc.add_scaled_i64(eq_rcoef[j], ifma512_to_centered_i64(prod[j]));
+                        }
+                        acc.finalize()
+                    };
 
                     for i in s_start..s_end {
                         let i2 = i + half_sigs;
@@ -2641,10 +2672,8 @@ fn prove_stage3_unified_k7(
 
                         let mut rl0 = Q64ExtAcc::ZERO;
                         let mut rl1 = Q64ExtAcc::ZERO;
-
-                        let mut rb0 = Q64ExtAcc::ZERO;
-                        let mut rb2 = Q64ExtAcc::ZERO;
-                        let mut rb3 = Q64ExtAcc::ZERO;
+                        let mut c0_dot = Q64ExtAcc::ZERO;
+                        let tgt_i = &tgt_s[i];
 
                         for j in 0..FALCON_N {
                             let s1_0 = s1_i16[b0 + j] as i64;
@@ -2705,15 +2734,10 @@ fn prove_stage3_unified_k7(
                             let ecr = eq_rcoef[j];
                             rl0.add_scaled_i64(ecr, s1_0 - FALCON_Q * k0);
                             rl1.add_scaled_i64(ecr, s1_1 - FALCON_Q * k1);
+                            c0_dot.add_scaled_i64(ecr, tgt_i[j] as i64);
 
-                            let wr0 = wr_s[b0 + j];
-                            let wr1 = wr_s[b1 + j];
-                            let dwr = wr1.sub(wr0);
-                            let wr2 = wr1.add(dwr);
-                            let wr3 = wr2.add(dwr);
-                            rb0.add_scaled_i64(wr0, sg0 * m0);
-                            rb2.add_scaled_i64(wr2, sg2 * m2);
-                            rb3.add_scaled_i64(wr3, sg3 * m3);
+                            p2_hat[j] = ifma512_from_small_i64(sg2 * m2);
+                            p3_hat[j] = ifma512_from_small_i64(sg3 * m3);
                         }
 
                         let dbud = bud1_i - bud0_i;
@@ -2764,18 +2788,29 @@ fn prove_stage3_unified_k7(
                         g2_acc.add_mul(er2, comb2);
                         g3_acc.add_mul(er3, comb3);
 
+                        // Exact `t=0` ring identity: `es0 * rl0 + rb0 == es0 * <eq_rcoef, c_i>` (0 NTTs!)
+                        g0_acc.add_mul(es0, c0_dot.finalize());
+
                         let rl0_v = rl0.finalize();
                         let rl1_v = rl1.finalize();
                         let drl = rl1_v.sub(rl0_v);
                         let rl2_v = rl1_v.add(drl);
                         let rl3_v = rl2_v.add(drl);
-                        g0_acc.add_mul(es0, rl0_v);
                         g2_acc.add_mul(es2, rl2_v);
                         g3_acc.add_mul(es3, rl3_v);
 
-                        g0_acc.add_assign(rb0.finalize());
-                        g2_acc.add_assign(rb2.finalize());
-                        g3_acc.add_assign(rb3.finalize());
+                        // Exact L1-resident IFMA NTT `rb2`, `rb3` (`0` full-size `w_ring` DRAM!)
+                        ntt_ifma.forward(&mut p2_hat);
+                        ntt_ifma.forward(&mut p3_hat);
+                        let d_i_p2 = conv_dot(&h_ntt_s[i], &p2_hat, &mut prod);
+                        let d_i2_p2 = conv_dot(&h_ntt_s[i2], &p2_hat, &mut prod);
+                        let d_i_p3 = conv_dot(&h_ntt_s[i], &p3_hat, &mut prod);
+                        let d_i2_p3 = conv_dot(&h_ntt_s[i2], &p3_hat, &mut prod);
+                        let two_es1 = es1.add(es1);
+                        let rb2 = two_es1.mul(d_i2_p2).sub(es0.mul(d_i_p2));
+                        let rb3 = es1.scale_base(3).mul(d_i2_p3).sub(es0.add(es0).mul(d_i_p3));
+                        g2_acc.add_assign(rb2);
+                        g3_acc.add_assign(rb3);
 
                         if let Some(d_arr) = dense_ref {
                             let blks: [&[i16]; NUM_WIT_BLOCKS] =
@@ -2806,6 +2841,7 @@ fn prove_stage3_unified_k7(
             }
         });
     }
+    drop(targets);
 
     let mut g0_t = Q64ExtAcc::ZERO;
     let mut g2_t = Q64ExtAcc::ZERO;
@@ -2829,9 +2865,7 @@ fn prove_stage3_unified_k7(
     rounds.push(SumcheckRoundDeg3Q64 { g0, g2, g3 });
     ch_msb.push(r0);
 
-    // Fold Round 0: ONLY fold `w_ring`, `eq_r2_sig`, `eq_rsig_g`, and `bin1`!
-    // ALL 7 witness blocks remain in compact `i16` through Round 1 (ZERO 768 MiB Round-0 alloc!)
-    fold_q64_in_place(&mut w_ring, r0);
+    // Fold Round 0: ONLY fold tiny `eq_r2_sig`, `eq_rsig_g`, and `bin1` (ZERO `w_ring` fold!).
     fold_q64_in_place(&mut eq_r2_sig, r0);
     fold_q64_in_place(&mut eq_rsig_g, r0);
     if bin1.dense.is_none() {
@@ -2843,17 +2877,23 @@ fn prove_stage3_unified_k7(
     }
 
     // =========================================================================
-    // ROUND 1: ALL 7 blocks directly from compact `i16`!
-    // - `n` + `bud`: pure `i64` arithmetic (0 `Q64Ext` muls!)
-    // - `rg`: branchless 3-mul `(p0, p1, c2)` via `43 KiB` LUTs (down from 20 muls + 4 branches!)
-    // - `rl`: 4 `add_scaled_i64` (linear -> `t=2,3` outside loop!)
-    // - `rb`: 9 `add_scaled_i64` (`0` `Q64Ext::mul`!)
+    // ROUND 1: ALL 7 blocks directly from compact `i16` + L1-resident `wr0, wr1`!
     // =========================================================================
     let one_m_r0 = Q64Ext::ONE.sub(r0);
-    let c_aa = one_m_r0.mul(one_m_r0);
+    let rho0 = alpha_rsig[log_n - 1];
+    let c0_r0 = one_m_r0.mul(Q64Ext::ONE.sub(rho0));
+    let c1_r0 = r0.mul(rho0);
+    let k0_r1 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c0_r0);
+    let k1_r1 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c1_r0);
+    let mut e_rest1 = build_eq_table_q64_lsb(&alpha_rsig[..log_n - 1]);
+    for v in &mut e_rest1 {
+        *v = v.mul(gamma_ring);
+    }
+
+    let c_aa = one_m_r0.square();
     let c_ab_half = r0.mul(one_m_r0);
     let c_ab = c_ab_half.add(c_ab_half);
-    let c_bb = r0.mul(r0);
+    let c_bb = r0.square();
 
     let mut sig_lut = [Q64Ext::ZERO; 4];
     let mut sg_dp = [Q64Ext::ZERO; 4];
@@ -2933,7 +2973,10 @@ fn prove_stage3_unified_k7(
     {
         let eq_r2_s = eq_r2_sig.as_slice();
         let eq_rs_s = eq_rsig_g.as_slice();
-        let wr_s = w_ring.as_slice();
+        let h_ntt_s = h_ntt_ifma.as_slice();
+        let er1_s = e_rest1.as_slice();
+        let k0_ref = &k0_r1;
+        let k1_ref = &k1_r1;
         let dense_ref = bin1.dense.as_ref();
         let ec2_ref = &eq_r2_coef;
         let sg_dp_r = &sg_dp;
@@ -2959,6 +3002,8 @@ fn prove_stage3_unified_k7(
                     let mut g0_acc = Q64ExtAcc::ZERO;
                     let mut g2_acc = Q64ExtAcc::ZERO;
                     let mut g3_acc = Q64ExtAcc::ZERO;
+                    let mut wr0_buf = [Q64Ext::ZERO; FALCON_N];
+                    let mut wr1_buf = [Q64Ext::ZERO; FALCON_N];
 
                     for i in s_start..s_end {
                         let i2 = i + q_sigs;
@@ -2978,6 +3023,26 @@ fn prove_stage3_unified_k7(
                         let b01 = i2 * FALCON_N;
                         let b10 = (i + 2 * q_sigs) * FALCON_N;
                         let b11 = (i + 3 * q_sigs) * FALCON_N;
+
+                        // Compute L1-resident `wr0, wr1` (`16 KiB`) on the fly via 50-bit IFMA!
+                        compute_w_ring_pair_ifma512(
+                            ntt_ifma,
+                            &h_ntt_s[i],
+                            &h_ntt_s[i + 2 * q_sigs],
+                            k0_ref,
+                            k1_ref,
+                            er1_s[i],
+                            &mut wr0_buf,
+                        );
+                        compute_w_ring_pair_ifma512(
+                            ntt_ifma,
+                            &h_ntt_s[i2],
+                            &h_ntt_s[i + 3 * q_sigs],
+                            k0_ref,
+                            k1_ref,
+                            er1_s[i2],
+                            &mut wr1_buf,
+                        );
 
                         // Pure `i64` accumulators for norm & budget (`0` `Q64Ext` muls in `j` loop!)
                         let mut naa = [0i64; 3]; // t = 0, 2, 3
@@ -3111,8 +3176,8 @@ fn prove_stage3_unified_k7(
                             rl_b1.add_scaled_i64(ecr, s11 - FALCON_Q * k11);
 
                             // `rb`: `wr * ((1-r0)^2 sg_a*M_a + r0(1-r0)(sg_a*M_b + sg_b*M_a) + r0^2 sg_b*M_b)`
-                            let wr0 = wr_s[b00 + j];
-                            let wr1 = wr_s[b01 + j];
+                            let wr0 = wr0_buf[j];
+                            let wr1 = wr1_buf[j];
                             let dwr = wr1.sub(wr0);
                             let wr2 = wr1.add(dwr);
                             let wr3 = wr2.add(dwr);
@@ -3326,8 +3391,9 @@ fn prove_stage3_unified_k7(
     rounds.push(SumcheckRoundDeg3Q64 { g0, g2, g3 });
     ch_msb.push(r1);
 
-    // Fold `w_ring` to QUARTER-SIZE FIRST before materializing quarter-size witness blocks!
-    fold_q64_in_place(&mut w_ring, r1);
+    // Fold `eq_r2_sig`, `eq_rsig_g`, and `bin1`, then build ONLY QUARTER-SIZE `w_ring^(2)` (`67 MB`!)
+    // via 4-way 50-bit IFMA Shoup MAC and immediately `drop(h_ntt_ifma)` (`-134 MiB`) BEFORE
+    // materializing the 6 quarter-size witness blocks!
     fold_q64_in_place(&mut eq_r2_sig, r1);
     fold_q64_in_place(&mut eq_rsig_g, r1);
     if bin1.dense.is_none() {
@@ -3338,8 +3404,57 @@ fn prove_stage3_unified_k7(
         }
     }
 
-    // Quarter-size materialization of ALL 7 blocks directly from `i16` (`0` muls for `sig,a0,a1,a2`!)
     let one_m_r1 = Q64Ext::ONE.sub(r1);
+    let q_m = q_sigs * FALCON_N;
+    let mut w_ring = vec![Q64Ext::ZERO; q_m];
+    {
+        let rho1 = alpha_rsig[log_n - 2];
+        let d0_r1 = one_m_r1.mul(Q64Ext::ONE.sub(rho1));
+        let d1_r1 = r1.mul(rho1);
+        let k00 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c0_r0.mul(d0_r1));
+        let k01 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c0_r0.mul(d1_r1));
+        let k10 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c1_r0.mul(d0_r1));
+        let k11 = EqKernelIfma512::new(ntt_ifma, eq_rcoef, c1_r0.mul(d1_r1));
+        let mut e_rest2 = build_eq_table_q64_lsb(&alpha_rsig[..log_n - 2]);
+        for v in &mut e_rest2 {
+            *v = v.mul(gamma_ring);
+        }
+        let nt = num_threads().min(q_sigs).max(1);
+        let ch = q_sigs.div_ceil(nt);
+        let h_ntt_s = h_ntt_ifma.as_slice();
+        let er2_s = e_rest2.as_slice();
+        let ks = [&k00, &k01, &k10, &k11];
+        par_scope(|scope| {
+            for (tid, dst_ch) in w_ring.chunks_mut(ch * FALCON_N).enumerate() {
+                let start = tid * ch;
+                let cnt = dst_ch.len() / FALCON_N;
+                scope.spawn(move || {
+                    for loc in 0..cnt {
+                        let i = start + loc;
+                        let dst: &mut [Q64Ext; FALCON_N] = (&mut dst_ch
+                            [loc * FALCON_N..(loc + 1) * FALCON_N])
+                            .try_into()
+                            .unwrap();
+                        compute_w_ring_quad_ifma512(
+                            ntt_ifma,
+                            [
+                                &h_ntt_s[i],
+                                &h_ntt_s[i + q_sigs],
+                                &h_ntt_s[i + 2 * q_sigs],
+                                &h_ntt_s[i + 3 * q_sigs],
+                            ],
+                            ks,
+                            er2_s[i],
+                            dst,
+                        );
+                    }
+                });
+            }
+        });
+    }
+    drop(h_ntt_ifma);
+
+    // Quarter-size materialization of ALL 7 blocks directly from `i16` (`0` muls for `sig,a0,a1,a2`!)
     let w00 = one_m_r0.mul(one_m_r1);
     let w01 = one_m_r0.mul(r1);
     let w10 = r0.mul(one_m_r1);
@@ -3352,7 +3467,6 @@ fn prove_stage3_unified_k7(
     let a16_a: [Q64Ext; 256] = std::array::from_fn(|k| one_m_r1.mul(a16_lut[k]));
     let a16_b: [Q64Ext; 256] = std::array::from_fn(|k| r1.mul(a16_lut[k]));
 
-    let q_m = q_sigs * FALCON_N;
     let mut s1 = vec![Q64Ext::ZERO; q_m];
     let mut kv = vec![Q64Ext::ZERO; q_m];
     let mut sigv = vec![Q64Ext::ZERO; q_m];
@@ -3479,6 +3593,7 @@ fn prove_stage3_unified_k7(
             let ec2_d1 = &ec2_d[1];
             let ec2_d2 = &ec2_d[2];
             let ec2_d3 = &ec2_d[3];
+            let avx_q64 = Avx512Q64Token::try_new();
 
             par_scope(|scope| {
                 for (tid, slot) in parts.iter_mut().enumerate() {
@@ -3507,118 +3622,170 @@ fn prove_stage3_unified_k7(
 
                             let b0 = i * FALCON_N;
                             let b1 = i2 * FALCON_N;
-                            let mut n0 = Q64ExtAcc::ZERO;
-                            let mut n2 = Q64ExtAcc::ZERO;
-                            let mut n3 = Q64ExtAcc::ZERO;
-                            let mut bud0 = Q64ExtAcc::ZERO;
-                            let mut bud1 = Q64ExtAcc::ZERO;
-                            let mut rg0 = Q64ExtAcc::ZERO;
-                            let mut rg2 = Q64ExtAcc::ZERO;
-                            let mut rg3 = Q64ExtAcc::ZERO;
-                            let mut rl0 = Q64ExtAcc::ZERO;
-                            let mut rl1 = Q64ExtAcc::ZERO;
-                            let mut rb0 = Q64ExtAcc::ZERO;
-                            let mut rb2 = Q64ExtAcc::ZERO;
-                            let mut rb3 = Q64ExtAcc::ZERO;
+                            let (
+                                mut n0_v,
+                                mut n2_v,
+                                mut n3_v,
+                                b0_v,
+                                b1_v,
+                                rg0_v,
+                                rg2_v,
+                                rg3_v,
+                                rl0_v,
+                                rl1_v,
+                                rb0_v,
+                                rb2_v,
+                                rb3_v,
+                            ) = if let Some(avx_tok) = avx_q64 {
+                                let p = avx_tok.fndsa_s3_round2p_pair(
+                                    s1_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    s1_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    k_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    k_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    sg_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    sg_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    a0_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    a0_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    a1_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    a1_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    a2_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    a2_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    wr_s[b0..b0 + FALCON_N].try_into().unwrap(),
+                                    wr_s[b1..b1 + FALCON_N].try_into().unwrap(),
+                                    ec2_d0,
+                                    ec2_d1,
+                                    ec2_d2,
+                                    ec2_d3,
+                                    eq_rcoef,
+                                );
+                                (
+                                    p.n0, p.n2, p.n3, p.bud0, p.bud1, p.rg0, p.rg2, p.rg3, p.rl0,
+                                    p.rl1, p.rb0, p.rb2, p.rb3,
+                                )
+                            } else {
+                                let mut n0 = Q64ExtAcc::ZERO;
+                                let mut n2 = Q64ExtAcc::ZERO;
+                                let mut n3 = Q64ExtAcc::ZERO;
+                                let mut bud0 = Q64ExtAcc::ZERO;
+                                let mut bud1 = Q64ExtAcc::ZERO;
+                                let mut rg0 = Q64ExtAcc::ZERO;
+                                let mut rg2 = Q64ExtAcc::ZERO;
+                                let mut rg3 = Q64ExtAcc::ZERO;
+                                let mut rl0 = Q64ExtAcc::ZERO;
+                                let mut rl1 = Q64ExtAcc::ZERO;
+                                let mut rb0 = Q64ExtAcc::ZERO;
+                                let mut rb2 = Q64ExtAcc::ZERO;
+                                let mut rb3 = Q64ExtAcc::ZERO;
 
-                            for j in 0..FALCON_N {
-                                let u0 = s1_s[b0 + j];
-                                let u1 = s1_s[b1 + j];
-                                let du = u1.sub(u0);
-                                let u2 = u1.add(du);
-                                let u3 = u2.add(du);
+                                for j in 0..FALCON_N {
+                                    let u0 = s1_s[b0 + j];
+                                    let u1 = s1_s[b1 + j];
+                                    let du = u1.sub(u0);
+                                    let u2 = u1.add(du);
+                                    let u3 = u2.add(du);
 
-                                let k0 = k_s[b0 + j];
-                                let k1 = k_s[b1 + j];
+                                    let k0 = k_s[b0 + j];
+                                    let k1 = k_s[b1 + j];
 
-                                let sg0 = sg_s[b0 + j];
-                                let sg1 = sg_s[b1 + j];
-                                let dsg = sg1.sub(sg0);
-                                let sg2 = sg1.add(dsg);
-                                let sg3 = sg2.add(dsg);
+                                    let sg0 = sg_s[b0 + j];
+                                    let sg1 = sg_s[b1 + j];
+                                    let dsg = sg1.sub(sg0);
+                                    let sg2 = sg1.add(dsg);
+                                    let sg3 = sg2.add(dsg);
 
-                                let x0 = a0_s[b0 + j];
-                                let x1 = a0_s[b1 + j];
-                                let dx = x1.sub(x0);
-                                let x2 = x1.add(dx);
-                                let x3 = x2.add(dx);
+                                    let x0 = a0_s[b0 + j];
+                                    let x1 = a0_s[b1 + j];
+                                    let dx = x1.sub(x0);
+                                    let x2 = x1.add(dx);
+                                    let x3 = x2.add(dx);
 
-                                let y0 = a1_s[b0 + j];
-                                let y1 = a1_s[b1 + j];
-                                let dy = y1.sub(y0);
-                                let y2 = y1.add(dy);
-                                let y3 = y2.add(dy);
+                                    let y0 = a1_s[b0 + j];
+                                    let y1 = a1_s[b1 + j];
+                                    let dy = y1.sub(y0);
+                                    let y2 = y1.add(dy);
+                                    let y3 = y2.add(dy);
 
-                                let z0 = a2_s[b0 + j];
-                                let z1 = a2_s[b1 + j];
-                                let dz = z1.sub(z0);
-                                let z2 = z1.add(dz);
-                                let z3 = z2.add(dz);
+                                    let z0 = a2_s[b0 + j];
+                                    let z1 = a2_s[b1 + j];
+                                    let dz = z1.sub(z0);
+                                    let z2 = z1.add(dz);
+                                    let z3 = z2.add(dz);
 
-                                let m0 = x0
-                                    .add(y0.scale_base(8))
-                                    .add(z0.scale_base(128))
-                                    .add(m_shift_q);
-                                let m1 = x1
-                                    .add(y1.scale_base(8))
-                                    .add(z1.scale_base(128))
-                                    .add(m_shift_q);
-                                let dm = m1.sub(m0);
-                                let m2 = m1.add(dm);
-                                let m3 = m2.add(dm);
+                                    let m0 = x0
+                                        .add(y0.scale_base(8))
+                                        .add(z0.scale_base(128))
+                                        .add(m_shift_q);
+                                    let m1 = x1
+                                        .add(y1.scale_base(8))
+                                        .add(z1.scale_base(128))
+                                        .add(m_shift_q);
+                                    let dm = m1.sub(m0);
+                                    let m2 = m1.add(dm);
+                                    let m3 = m2.add(dm);
 
-                                n0.add_mul(u0, u0);
-                                n0.add_mul(m0, m0);
-                                n2.add_mul(u2, u2);
-                                n2.add_mul(m2, m2);
-                                n3.add_mul(u3, u3);
-                                n3.add_mul(m3, m3);
+                                    n0.add_assign(u0.square());
+                                    n0.add_assign(m0.square());
+                                    n2.add_assign(u2.square());
+                                    n2.add_assign(m2.square());
+                                    n3.add_assign(u3.square());
+                                    n3.add_assign(m3.square());
 
-                                bud0.add_assign(z0);
-                                bud1.add_assign(z1);
+                                    bud0.add_assign(z0);
+                                    bud1.add_assign(z1);
 
-                                let d0 = ec2_d0[j];
-                                let d1 = ec2_d1[j];
-                                let d2 = ec2_d2[j];
-                                let d3 = ec2_d3[j];
-                                rg0.add_mul(d0, x0.mul(x0.add(Q64Ext::ONE)));
-                                rg0.add_mul(d1, y0.mul(y0.add(Q64Ext::ONE)));
-                                rg0.add_mul(d2, z0.mul(z0.add(Q64Ext::ONE)));
-                                rg0.add_mul(d3, sg0.mul(sg0));
+                                    let d0 = ec2_d0[j];
+                                    let d1 = ec2_d1[j];
+                                    let d2 = ec2_d2[j];
+                                    let d3 = ec2_d3[j];
+                                    rg0.add_mul(d0, x0.square().add(x0));
+                                    rg0.add_mul(d1, y0.square().add(y0));
+                                    rg0.add_mul(d2, z0.square().add(z0));
+                                    rg0.add_mul(d3, sg0.square());
 
-                                rg2.add_mul(d0, x2.mul(x2.add(Q64Ext::ONE)));
-                                rg2.add_mul(d1, y2.mul(y2.add(Q64Ext::ONE)));
-                                rg2.add_mul(d2, z2.mul(z2.add(Q64Ext::ONE)));
-                                rg2.add_mul(d3, sg2.mul(sg2));
+                                    rg2.add_mul(d0, x2.square().add(x2));
+                                    rg2.add_mul(d1, y2.square().add(y2));
+                                    rg2.add_mul(d2, z2.square().add(z2));
+                                    rg2.add_mul(d3, sg2.square());
 
-                                rg3.add_mul(d0, x3.mul(x3.add(Q64Ext::ONE)));
-                                rg3.add_mul(d1, y3.mul(y3.add(Q64Ext::ONE)));
-                                rg3.add_mul(d2, z3.mul(z3.add(Q64Ext::ONE)));
-                                rg3.add_mul(d3, sg3.mul(sg3));
+                                    rg3.add_mul(d0, x3.square().add(x3));
+                                    rg3.add_mul(d1, y3.square().add(y3));
+                                    rg3.add_mul(d2, z3.square().add(z3));
+                                    rg3.add_mul(d3, sg3.square());
 
-                                let ecr = eq_rcoef[j];
-                                rl0.add_mul(ecr, u0.sub(k0.scale_base(FALCON_Q as u64)));
-                                rl1.add_mul(ecr, u1.sub(k1.scale_base(FALCON_Q as u64)));
+                                    let ecr = eq_rcoef[j];
+                                    rl0.add_mul(ecr, u0.sub(k0.scale_base(FALCON_Q as u64)));
+                                    rl1.add_mul(ecr, u1.sub(k1.scale_base(FALCON_Q as u64)));
 
-                                let wr0 = wr_s[b0 + j];
-                                let wr1 = wr_s[b1 + j];
-                                let dwr = wr1.sub(wr0);
-                                let wr2 = wr1.add(dwr);
-                                let wr3 = wr2.add(dwr);
-                                rb0.add_mul(wr0, sg0.mul(m0));
-                                rb2.add_mul(wr2, sg2.mul(m2));
-                                rb3.add_mul(wr3, sg3.mul(m3));
-                            }
+                                    let wr0 = wr_s[b0 + j];
+                                    let wr1 = wr_s[b1 + j];
+                                    let dwr = wr1.sub(wr0);
+                                    let wr2 = wr1.add(dwr);
+                                    let wr3 = wr2.add(dwr);
+                                    rb0.add_mul(wr0, sg0.mul(m0));
+                                    rb2.add_mul(wr2, sg2.mul(m2));
+                                    rb3.add_mul(wr3, sg3.mul(m3));
+                                }
+                                (
+                                    n0.finalize(),
+                                    n2.finalize(),
+                                    n3.finalize(),
+                                    bud0.finalize(),
+                                    bud1.finalize(),
+                                    rg0.finalize(),
+                                    rg2.finalize(),
+                                    rg3.finalize(),
+                                    rl0.finalize(),
+                                    rl1.finalize(),
+                                    rb0.finalize(),
+                                    rb2.finalize(),
+                                    rb3.finalize(),
+                                )
+                            };
 
-                            let b0_v = bud0.finalize();
-                            let b1_v = bud1.finalize();
                             let db = b1_v.sub(b0_v);
-                            let mut bud0_f = Q64ExtAcc::ZERO;
-                            let mut bud2_f = Q64ExtAcc::ZERO;
-                            let mut bud3_f = Q64ExtAcc::ZERO;
-                            bud0_f.add_assign(b0_v);
-                            bud2_f.add_assign(b1_v.add(db));
-                            bud3_f.add_assign(b1_v.add(db).add(db));
+                            let mut bud0_f = b0_v;
+                            let mut bud2_f = b1_v.add(db);
+                            let mut bud3_f = bud2_f.add(db);
 
                             let eb0 = i * 8;
                             let eb1 = i2 * 8;
@@ -3628,9 +3795,9 @@ fn prove_stage3_unified_k7(
                                 let de = e1.sub(e0);
                                 let e2 = e1.add(de);
                                 let e3 = e2.add(de);
-                                n0.add_mul(e0, e0);
-                                n2.add_mul(e2, e2);
-                                n3.add_mul(e3, e3);
+                                n0_v = n0_v.add(e0.square());
+                                n2_v = n2_v.add(e2.square());
+                                n3_v = n3_v.add(e3.square());
                             }
                             for j in 4..8 {
                                 let e0 = e_s[eb0 + j];
@@ -3638,32 +3805,15 @@ fn prove_stage3_unified_k7(
                                 let de = e1.sub(e0);
                                 let e2 = e1.add(de);
                                 let e3 = e2.add(de);
-                                bud0_f.add_mul(e0, e0);
-                                bud2_f.add_mul(e2, e2);
-                                bud3_f.add_mul(e3, e3);
+                                bud0_f = bud0_f.add(e0.square());
+                                bud2_f = bud2_f.add(e2.square());
+                                bud3_f = bud3_f.add(e3.square());
                             }
 
-                            g0_acc.add_mul(
-                                er0,
-                                n0.finalize()
-                                    .add(gamma_bud.mul(bud0_f.finalize()))
-                                    .add(rg0.finalize()),
-                            );
-                            g2_acc.add_mul(
-                                er2,
-                                n2.finalize()
-                                    .add(gamma_bud.mul(bud2_f.finalize()))
-                                    .add(rg2.finalize()),
-                            );
-                            g3_acc.add_mul(
-                                er3,
-                                n3.finalize()
-                                    .add(gamma_bud.mul(bud3_f.finalize()))
-                                    .add(rg3.finalize()),
-                            );
+                            g0_acc.add_mul(er0, n0_v.add(gamma_bud.mul(bud0_f)).add(rg0_v));
+                            g2_acc.add_mul(er2, n2_v.add(gamma_bud.mul(bud2_f)).add(rg2_v));
+                            g3_acc.add_mul(er3, n3_v.add(gamma_bud.mul(bud3_f)).add(rg3_v));
 
-                            let rl0_v = rl0.finalize();
-                            let rl1_v = rl1.finalize();
                             let drl = rl1_v.sub(rl0_v);
                             let rl2_v = rl1_v.add(drl);
                             let rl3_v = rl2_v.add(drl);
@@ -3671,9 +3821,9 @@ fn prove_stage3_unified_k7(
                             g2_acc.add_mul(es2, rl2_v);
                             g3_acc.add_mul(es3, rl3_v);
 
-                            g0_acc.add_assign(rb0.finalize());
-                            g2_acc.add_assign(rb2.finalize());
-                            g3_acc.add_assign(rb3.finalize());
+                            g0_acc.add_assign(rb0_v);
+                            g2_acc.add_assign(rb2_v);
+                            g3_acc.add_assign(rb3_v);
 
                             if let Some(d_arr) = dense_ref {
                                 for j in 0..FALCON_N {
@@ -3998,6 +4148,7 @@ pub struct PeregrineFndsa {
     pub beta_0: u128,
     pub prehash_mode: PrehashMode,
     pub ntt_gl512: GlNttPlan,
+    pub ntt_ifma512: IfmaNttPlan512,
     pub pcs: KestrelParams,
 }
 
@@ -4058,6 +4209,7 @@ impl PeregrineFndsa {
             beta_0,
             prehash_mode: PrehashMode::Shake256,
             ntt_gl512: GlNttPlan::new(FALCON_N),
+            ntt_ifma512: IfmaNttPlan512::new(),
             pcs,
         }
     }
@@ -4074,40 +4226,6 @@ impl PeregrineFndsa {
         sh.absorb(&self.pcs.params_digest());
         let mut out = [0u8; 32];
         sh.squeeze(&mut out);
-        out
-    }
-
-    /// Build pre-scaled adjoint public-key table `w_ring[i, j] = eq_rsig_g[i] * h_alpha[i, j]`.
-    fn build_w_ring(
-        &self,
-        h_ntt_scaled: &[[u64; FALCON_N]],
-        eq_rcoef: &[Q64Ext; FALCON_N],
-        eq_rsig_g: &[Q64Ext],
-    ) -> Vec<Q64Ext> {
-        let eq_hat = precompute_eq_coef_limbs_hat(&self.ntt_gl512, eq_rcoef);
-        let m_sig = self.n_sigs * FALCON_N;
-        let mut out = vec![Q64Ext::ZERO; m_sig];
-        let nt = num_threads().min(self.n_sigs).max(1);
-        let ch = self.n_sigs.div_ceil(nt);
-        let ntt = &self.ntt_gl512;
-        par_scope(|scope| {
-            for (tid, dst_ch) in out.chunks_mut(ch * FALCON_N).enumerate() {
-                let start = tid * ch;
-                let cnt = dst_ch.len() / FALCON_N;
-                scope.spawn(move || {
-                    let mut tmp = [Q64Ext::ZERO; FALCON_N];
-                    for loc in 0..cnt {
-                        let i = start + loc;
-                        let scale = eq_rsig_g[i];
-                        compute_h_tilde_from_hat(ntt, &h_ntt_scaled[i], &eq_hat, &mut tmp);
-                        let off = loc * FALCON_N;
-                        for j in 0..FALCON_N {
-                            dst_ch[off + j] = tmp[j].mul(scale);
-                        }
-                    }
-                });
-            }
-        });
         out
     }
 
@@ -4144,6 +4262,7 @@ impl PeregrineFndsa {
                 let nt = num_threads().min(self.n_sigs).max(1);
                 let ch = self.n_sigs.div_ceil(nt);
                 let mut errs = vec![false; nt];
+                let avx = Avx512Q64Token::try_new();
                 par_scope(|scope| {
                     for (tid, ((h_ch, s2_ch), err_slot)) in h_polys
                         .chunks_mut(ch)
@@ -4155,15 +4274,17 @@ impl PeregrineFndsa {
                         scope.spawn(move || {
                             for loc in 0..h_ch.len() {
                                 let idx = start + loc;
-                                let Ok(h) = pks[idx].try_decode_centered() else {
+                                if pks[idx]
+                                    .try_decode_centered_into(avx, &mut h_ch[loc])
+                                    .is_err()
+                                {
                                     *err_slot = true;
                                     return;
-                                };
+                                }
                                 let Ok(s2) = sigs[idx].try_decode_s2() else {
                                     *err_slot = true;
                                     return;
                                 };
-                                h_ch[loc] = h;
                                 s2_ch[loc] = s2;
                             }
                         });
@@ -4198,10 +4319,10 @@ impl PeregrineFndsa {
             drop(hpks);
             prof.stmt_hash_ms = t_stmt.elapsed().as_secs_f64() * 1e3;
 
-            // 4. Pre-scaled Goldilocks NTTs of `h_i`.
+            // 4. Pre-scaled 50-bit IFMA NTTs of `h_i`.
             let t_hntt = Instant::now();
-            let h_ntt_scaled: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
-                forward_i16_gl512_scaled(&self.ntt_gl512, &h_polys[i])
+            let h_ntt_ifma: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
+                self.ntt_ifma512.forward_i16_scaled(&h_polys[i])
             });
             drop(h_polys);
             prof.h_ntt_ms = t_hntt.elapsed().as_secs_f64() * 1e3;
@@ -4220,8 +4341,8 @@ impl PeregrineFndsa {
                 let nt = num_threads().min(self.n_sigs).max(1);
                 let ch = self.n_sigs.div_ceil(nt);
                 let mut errs = vec![false; nt];
-                let ntt = &self.ntt_gl512;
-                let h_ref = &h_ntt_scaled;
+                let ntt = &self.ntt_ifma512;
+                let h_ref = &h_ntt_ifma;
                 let s2_ref = &s2_polys;
                 let tgt_ref = &targets;
 
@@ -4244,7 +4365,7 @@ impl PeregrineFndsa {
                             for loc in 0..cnt {
                                 let i = start + loc;
                                 let off = loc * FALCON_N;
-                                let Some(rem_sq) = recover_s1_and_quotient_i16_gl(
+                                let Some(rem_sq) = recover_s1_and_quotient_i16_ifma(
                                     ntt,
                                     &h_ref[i],
                                     &s2_ref[i],
@@ -4285,7 +4406,6 @@ impl PeregrineFndsa {
                 }
             }
             drop(s2_polys);
-            drop(targets);
             prof.witness_ms = t_wit.elapsed().as_secs_f64() * 1e3;
 
             // 6. Kestrel commit on `7 * m_sig` active scalars inside `8 * m_sig` hypercube.
@@ -4369,7 +4489,7 @@ impl PeregrineFndsa {
                 ],
             );
 
-            // 10. Stage 3 challenges (sharing `r2_sig` for norm+budget!) + `w_ring` + unified deg-3.
+            // 10. Stage 3 challenges + unified deg-3 with ZERO full-size `w_ring` materialization!
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"pf_arsig", self.log_n);
             let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"pf_arcoef", 9);
             let eta_vec = challenge_q64_ext_vec(&mut tr, b"pf_eta", BIN1_OUT);
@@ -4380,24 +4500,20 @@ impl PeregrineFndsa {
             let gamma_ring = challenge_q64_ext(&mut tr, b"pf_gring");
             let gamma_bin1 = challenge_q64_ext(&mut tr, b"pf_gbin1");
 
-            let t_ht = Instant::now();
-            let mut eq_rsig_g = build_eq_table_q64_lsb(&alpha_rsig);
-            for v in &mut eq_rsig_g {
-                *v = v.mul(gamma_ring);
-            }
             let eq_rcoef: [Q64Ext; FALCON_N] =
                 build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
-            let w_ring = self.build_w_ring(&h_ntt_scaled, &eq_rcoef, &eq_rsig_g);
-            drop(h_ntt_scaled);
-            prof.h_tilde_ms = t_ht.elapsed().as_secs_f64() * 1e3;
+            prof.h_tilde_ms = 0.0;
 
             let t_s3 = Instant::now();
             let (stage3, r3_lsb) = prove_stage3_unified_k7(
                 self.n_sigs,
                 &w,
-                w_ring,
+                &self.ntt_ifma512,
+                h_ntt_ifma,
+                targets,
                 &r2_lsb,
-                eq_rsig_g,
+                &alpha_rsig,
+                gamma_ring,
                 &eq_rcoef,
                 &deltas,
                 gamma_bud,
@@ -4631,15 +4747,35 @@ impl PeregrineFndsa {
             let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
             let eq_rcoef: [Q64Ext; FALCON_N] =
                 build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let ch3_msb = derive_deg3_challenges_q64(&proof.stage3.rounds, &mut tr, b"pf_s3");
+            let mut r3_lsb = ch3_msb.clone();
+            r3_lsb.reverse();
+            let r3_coef = &r3_lsb[..9];
+            let r3_sig = &r3_lsb[9..];
+            let eq_r3_coef: [Q64Ext; FALCON_N] =
+                build_eq_table_q64_lsb(r3_coef).try_into().unwrap();
+            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r3_coef);
+            let eq_r3_sig = build_eq_table_q64_lsb(r3_sig);
             prof.piop_ver_ms = t_piop.elapsed().as_secs_f64() * 1e3;
 
-            let t_h2p_stream = Instant::now();
-            let ring_rhs_val =
-                stream_hash_to_point_fndsa_dot(&hpks, &proof.salts, messages, &eq_rcoef, &eq_rsig);
+            // 5. Single-pass fused `HashToPoint` + canonical PK unpack & contraction!
+            let t_fused = Instant::now();
+            let (ring_rhs_val, v_wring) = stream_fndsa_verifier_h2p_and_pk_dot(
+                pks,
+                &hpks,
+                &proof.salts,
+                messages,
+                &eq_rcoef,
+                &eq_rsig,
+                &u_ring,
+                &eq_r3_sig,
+                true,
+            )?;
             drop(hpks);
-            prof.h2p_ms += t_h2p_stream.elapsed().as_secs_f64() * 1e3;
+            prof.h2p_ms += t_fused.elapsed().as_secs_f64() * 1e3;
 
-            let t_piop2 = Instant::now();
+            // 6. Final Stage-3 & 7-block Bin1^(2) check.
+            let t_fin = Instant::now();
             let range_rhs = deltas[0]
                 .mul(proof.stage2.v_p0)
                 .add(deltas[1].mul(proof.stage2.v_p1))
@@ -4655,31 +4791,7 @@ impl PeregrineFndsa {
                 .add(norm_bud_rhs)
                 .add(gamma_ring.mul(ring_rhs_val))
                 .add(gamma_bin1.mul(bin1_rhs.finalize()));
-
-            let (mut r3_lsb, fin_s3) =
-                verify_deg3_rounds_q64(&proof.stage3.rounds, init_s3, &mut tr, b"pf_s3");
-            r3_lsb.reverse();
-            let r3_coef = &r3_lsb[..9];
-            let r3_sig = &r3_lsb[9..];
-
-            let eq_r3_coef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(r3_coef).try_into().unwrap();
-            let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r3_coef);
-            let eq_r3_sig = build_eq_table_q64_lsb(r3_sig);
-            let eq_prod_sig: Vec<Q64Ext> = eq_r3_sig
-                .iter()
-                .zip(eq_rsig.iter())
-                .map(|(a, b)| a.mul(*b))
-                .collect();
-            prof.piop_ver_ms += t_piop2.elapsed().as_secs_f64() * 1e3;
-
-            // 5. Canonical PK byte decode + streaming contraction `v_wring`.
-            let t_pk = Instant::now();
-            let v_wring = fast_streaming_fndsa_pk_dot_masked(pks, &u_ring, &eq_prod_sig, None)?;
-            prof.pk_dot_ms = t_pk.elapsed().as_secs_f64() * 1e3;
-
-            // 6. Final Stage-3 & 7-block Bin1^(2) check.
-            let t_fin = Instant::now();
+            let fin_s3 = eval_deg3_rounds_claim_q64(&proof.stage3.rounds, &ch3_msb, init_s3);
             let [fs1, fk, fe, fsg, fa0, fa1, fa2] = proof.stage3.finals;
             let eq_r2_r3 = eval_eq_q64_lsb(&r2_lsb, &r3_lsb);
             let en_at_r3 = eval_eq_q64_lsb(&r2_lsb[9..], r3_sig);

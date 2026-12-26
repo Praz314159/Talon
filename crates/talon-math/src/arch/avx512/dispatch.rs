@@ -529,6 +529,115 @@ impl Avx512Q64Token {
             match self._never {}
         }
     }
+    #[inline]
+    pub fn unpack_fndsa512_pk(self, payload: &[u8; 896], out: &mut [i16; 512]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::unpack_fndsa512_pk_avx512(payload, out)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (payload, out);
+            match self._never {}
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fndsa_s3_round2p_pair(
+        self,
+        s1_0: &[Q64Ext; 512],
+        s1_1: &[Q64Ext; 512],
+        k_0: &[Q64Ext; 512],
+        k_1: &[Q64Ext; 512],
+        sg_0: &[Q64Ext; 512],
+        sg_1: &[Q64Ext; 512],
+        a0_0: &[Q64Ext; 512],
+        a0_1: &[Q64Ext; 512],
+        a1_0: &[Q64Ext; 512],
+        a1_1: &[Q64Ext; 512],
+        a2_0: &[Q64Ext; 512],
+        a2_1: &[Q64Ext; 512],
+        wr_0: &[Q64Ext; 512],
+        wr_1: &[Q64Ext; 512],
+        ec2_d0: &[Q64Ext; 512],
+        ec2_d1: &[Q64Ext; 512],
+        ec2_d2: &[Q64Ext; 512],
+        ec2_d3: &[Q64Ext; 512],
+        eq_rcoef: &[Q64Ext; 512],
+    ) -> FndsaS3Round2PairOut {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::fndsa_s3_round2p_pair_avx512(
+                s1_0, s1_1, k_0, k_1, sg_0, sg_1, a0_0, a0_1, a1_0, a1_1, a2_0, a2_1, wr_0, wr_1,
+                ec2_d0, ec2_d1, ec2_d2, ec2_d3, eq_rcoef,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                s1_0, s1_1, k_0, k_1, sg_0, sg_1, a0_0, a0_1, a1_0, a1_1, a2_0, a2_1, wr_0, wr_1,
+                ec2_d0, ec2_d1, ec2_d2, ec2_d3, eq_rcoef,
+            );
+            match self._never {}
+        }
+    }
+}
+
+/// Output accumulators for one 512-coefficient pair in `Peregrine-FNDSA` Stage-3 Round 2+.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FndsaS3Round2PairOut {
+    pub n0: Q64Ext,
+    pub n2: Q64Ext,
+    pub n3: Q64Ext,
+    pub bud0: Q64Ext,
+    pub bud1: Q64Ext,
+    pub rg0: Q64Ext,
+    pub rg2: Q64Ext,
+    pub rg3: Q64Ext,
+    pub rl0: Q64Ext,
+    pub rl1: Q64Ext,
+    pub rb0: Q64Ext,
+    pub rb2: Q64Ext,
+    pub rb3: Q64Ext,
+}
+
+/// Zero-sized capability token proving at runtime that AVX-512BW + VL + VBMI2 (`vpcompressw`) are supported.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx512Vbmi2Token {
+    #[cfg(target_arch = "x86_64")]
+    _priv: (),
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: core::convert::Infallible,
+}
+
+impl Avx512Vbmi2Token {
+    /// Acquire the capability token if the host CPU supports AVX-512F/BW/VL + VBMI2.
+    #[inline]
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if super::has_avx512_vbmi2() {
+                return Some(Self { _priv: () });
+            }
+        }
+        None
+    }
+
+    /// Branchless `HashToPoint` candidate rejection compaction + centered `mod 12289` for Falcon-512.
+    #[inline]
+    pub fn compact_h2p_candidates_falcon512(self, xof_bytes: &[u8], out: &mut [i16; 512]) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::compact_h2p_candidates_falcon512_avx512(xof_bytes, out)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (xof_bytes, out);
+            match self._never {}
+        }
+    }
 }
 
 /// Zero-sized capability token proving at runtime that AVX-512F/DQ/IFMA/VL are supported.

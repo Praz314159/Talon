@@ -11,10 +11,14 @@
 //!   Note: because `SHAKE256(pk_bytes, 64)` enters `HashToPoint`, a common salt still produces
 //!   distinct per-record targets across distinct public keys.
 
+use talon_math::arch::avx512::{Avx512Q64Token, Avx512Vbmi2Token};
 use talon_math::config::{num_threads, par_scope};
 use talon_math::error::WireError;
 use talon_math::field::goldilocks::{GOLDILOCKS_P, GlNttPlan, gl_from_i64, gl_mul_nc};
 use talon_math::field::q64::{Q64Ext, Q64ExtAcc, q_reduce128};
+use talon_math::ring::ifma_ntt512::{
+    IfmaNttPlan512, ifma512_from_small_i64, ifma512_to_centered_i64,
+};
 use talon_math::transcript::{Shake256, Transcript};
 use talon_math::wire::{ByteReader, ByteWriter};
 
@@ -162,15 +166,28 @@ impl FndsaPublicKeyBytes {
         &self.0
     }
 
-    /// Validate and decode all 512 coefficients into centered `[-6144, 6144]`.
-    pub fn try_decode_centered(&self) -> Result<[i16; FALCON_N], VerifyError> {
+    /// Validate and decode all 512 coefficients directly into `out` (centered in `[-6144, 6144]`),
+    /// using AVX-512BW 14-bit SIMD unpacking when `avx` is `Some`.
+    #[inline]
+    pub fn try_decode_centered_into(
+        &self,
+        avx: Option<Avx512Q64Token>,
+        out: &mut [i16; FALCON_N],
+    ) -> Result<(), VerifyError> {
         if self.0[0] != FNDSA_PK_HEADER {
             return Err(VerifyError::VerificationFailed(
                 "fndsa: public key header mismatch (expected 0x09)",
             ));
         }
-        let payload = &self.0[1..];
-        let mut h = [0i16; FALCON_N];
+        let payload: &[u8; 896] = self.0[1..].try_into().expect("896-byte pk payload");
+        if let Some(tok) = avx {
+            if tok.unpack_fndsa512_pk(payload, out) {
+                return Ok(());
+            }
+            return Err(VerifyError::VerificationFailed(
+                "fndsa: non-canonical public key coefficient >= 12289",
+            ));
+        }
         for blk in 0..(FALCON_N / 4) {
             let off = blk * 7;
             let w: u64 = ((payload[off] as u64) << 48)
@@ -194,9 +211,17 @@ impl FndsaPublicKeyBytes {
                         "fndsa: non-canonical public key coefficient >= 12289",
                     ));
                 }
-                h[base + k] = center_u16(r);
+                out[base + k] = center_u16(r);
             }
         }
+        Ok(())
+    }
+
+    /// Validate and decode all 512 coefficients into centered `[-6144, 6144]`.
+    #[inline]
+    pub fn try_decode_centered(&self) -> Result<[i16; FALCON_N], VerifyError> {
+        let mut h = [0i16; FALCON_N];
+        self.try_decode_centered_into(Avx512Q64Token::try_new(), &mut h)?;
         Ok(h)
     }
 
@@ -397,6 +422,49 @@ pub fn recover_s1_and_quotient_i16_gl(
     Some(FALCON_BETA_SQ - sq)
 }
 
+/// Fused 50-bit AVX-512IFMA (`IfmaNttPlan512`) native Falcon-512 verification + `s1` recovery +
+/// exact integer quotient `k` (bit-exact with [`recover_s1_and_quotient_i16_gl`]).
+#[inline]
+pub fn recover_s1_and_quotient_i16_ifma(
+    ntt: &IfmaNttPlan512,
+    h_ntt_scaled: &[u64; FALCON_N],
+    s2: &[i16; FALCON_N],
+    target_c: &[i16; FALCON_N],
+    s1_out: &mut [i16],
+    k_out: &mut [i16],
+) -> Option<u64> {
+    let mut s2_hat = [0u64; FALCON_N];
+    for j in 0..FALCON_N {
+        s2_hat[j] = ifma512_from_small_i64(s2[j] as i64);
+    }
+    ntt.forward(&mut s2_hat);
+    let mut prod_hat = [0u64; FALCON_N];
+    ntt.pointwise_mul_general(h_ntt_scaled, &s2_hat, &mut prod_hat);
+    ntt.inverse_unscaled(&mut prod_hat);
+
+    let mut sq: u64 = 0;
+    for j in 0..FALCON_N {
+        let prod = ifma512_to_centered_i64(prod_hat[j]);
+        let diff = (target_c[j] as i64) - prod;
+        let rem = diff.rem_euclid(FALCON_Q);
+        let s1_j = if rem > 6_144 { rem - FALCON_Q } else { rem };
+        let num = s1_j + prod - (target_c[j] as i64);
+        let k_j = exact_div_12289(num)?;
+        if !(i16::MIN as i64..=i16::MAX as i64).contains(&k_j) {
+            return None;
+        }
+        s1_out[j] = s1_j as i16;
+        k_out[j] = k_j as i16;
+        let a = s1_j;
+        let b = s2[j] as i64;
+        sq += (a * a + b * b) as u64;
+        if sq > FALCON_BETA_SQ {
+            return None;
+        }
+    }
+    Some(FALCON_BETA_SQ - sq)
+}
+
 /// Decompose a valid compressed-encodable `s2` polynomial into Aerie/FN-DSA balanced digits:
 /// - `sigma[j] in {-1, +1}` (using `+1` when `s2[j] == 0`)
 /// - `a0[j] in [-4, 3]` (low 3 bits of `|s2[j]|`, shifted by `-4`)
@@ -558,7 +626,8 @@ pub fn hash_to_point_fndsa_batch<M: AsRef<[u8]> + Sync>(
     const X8_SQUEEZE_BYTES: usize = 9 * 136; // 1224 B -> 612 big-endian u16 candidates (+11 sigma)
     let nt = num_threads().min(n).max(1);
     let ch = n.div_ceil(nt);
-    let avx = talon_math::arch::avx512::Avx512Q64Token::try_new();
+    let avx = Avx512Q64Token::try_new();
+    let vbmi2 = Avx512Vbmi2Token::try_new();
 
     par_scope(|scope| {
         for (tid, dst_ch) in targets.chunks_mut(ch).enumerate() {
@@ -600,26 +669,15 @@ pub fn hash_to_point_fndsa_batch<M: AsRef<[u8]> + Sync>(
                                 avx_tok.shake256_x8_squeeze(ins, &mut outs);
                             }
                             for k in 0..8 {
-                                let mut filled = 0usize;
-                                let dst = &mut dst_ch[i + k];
-                                for pair in out_bufs[k].as_chunks::<2>().0 {
-                                    let cand = u16::from_be_bytes(*pair);
-                                    if cand < H2P_ACCEPT_BOUND {
-                                        dst[filled] = center_u16(cand % (FALCON_Q as u16));
-                                        filled += 1;
-                                        if filled == FALCON_N {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if filled < FALCON_N {
-                                    let idx = start + i + k;
-                                    *dst = hash_to_point_fndsa_one(
-                                        &hpks[idx],
-                                        salts.salt_for(idx),
-                                        messages[idx].as_ref(),
-                                    );
-                                }
+                                let idx = start + i + k;
+                                parse_h2p_from_xof_bytes(
+                                    &out_bufs[k],
+                                    &hpks[idx],
+                                    salts.salt_for(idx),
+                                    messages[idx].as_ref(),
+                                    vbmi2,
+                                    &mut dst_ch[i + k],
+                                );
                             }
                             i += 8;
                             continue;
@@ -680,16 +738,23 @@ fn parse_h2p_from_xof_bytes(
     hpk: &[u8; FNDSA_HPK_BYTES],
     salt: &[u8; FNDSA_SALT_BYTES],
     message: &[u8],
+    vbmi2: Option<Avx512Vbmi2Token>,
     dst: &mut [i16; FALCON_N],
 ) {
-    let mut filled = 0usize;
-    for pair in buf.as_chunks::<2>().0 {
-        let cand = u16::from_be_bytes(*pair);
-        if cand < H2P_ACCEPT_BOUND {
-            dst[filled] = center_u16(cand % (FALCON_Q as u16));
-            filled += 1;
-            if filled == FALCON_N {
-                return;
+    if let Some(tok) = vbmi2 {
+        if tok.compact_h2p_candidates_falcon512(buf, dst) == FALCON_N {
+            return;
+        }
+    } else {
+        let mut filled = 0usize;
+        for pair in buf.as_chunks::<2>().0 {
+            let cand = u16::from_be_bytes(*pair);
+            if cand < H2P_ACCEPT_BOUND {
+                dst[filled] = center_u16(cand % (FALCON_Q as u16));
+                filled += 1;
+                if filled == FALCON_N {
+                    return;
+                }
             }
         }
     }
@@ -724,7 +789,8 @@ pub fn stream_hash_to_point_fndsa_dot<M: AsRef<[u8]> + Sync>(
     let nt = num_threads().min(n).max(1);
     let ch = n.div_ceil(nt);
     let mut parts = vec![Q64ExtAcc::ZERO; nt];
-    let avx_q64 = talon_math::arch::avx512::Avx512Q64Token::try_new();
+    let avx_q64 = Avx512Q64Token::try_new();
+    let vbmi2 = Avx512Vbmi2Token::try_new();
 
     #[cfg(target_arch = "x86_64")]
     let ifma_plan = talon_math::arch::avx512::Avx512IfmaToken::try_new().map(|tok| {
@@ -822,6 +888,7 @@ pub fn stream_hash_to_point_fndsa_dot<M: AsRef<[u8]> + Sync>(
                                     &hpks[idx],
                                     salts.salt_for(idx),
                                     messages[idx].as_ref(),
+                                    vbmi2,
                                     &mut rows[k],
                                 );
                             }
@@ -892,6 +959,302 @@ pub fn stream_hash_to_point_fndsa_dot<M: AsRef<[u8]> + Sync>(
         tot.add_assign(p.finalize());
     }
     tot.finalize()
+}
+
+/// Single-pass zero-allocation fused verifier contraction computing BOTH:
+/// 1. `c_dot = sum_i eq_c_sig[i] * <eq_rcoef, HashToPoint(salt_i || hpk_i || 0x0000 || msg_i)>`
+/// 2. `pk_dot = sum_i w_pk[i] * <u_ring, decode_canonical(pks[i])>`
+///    where `w_pk[i] = eq_pk_sig[i] * eq_c_sig[i]` if `multiply_pk_by_eq_c` else `eq_pk_sig[i]`,
+///
+/// inside ONE parallel barrier with AVX-512VBMI2 `HashToPoint` compaction, AVX-512BW 14-bit PK
+/// unpacking, and AVX-512IFMA `dot_i16_x4`.
+///
+/// Validates EVERY public-key header and all 512 14-bit residues `< 12289` and returns
+/// `(c_dot, pk_dot)` bit-exact with calling `stream_hash_to_point_fndsa_dot` +
+/// `fast_streaming_fndsa_pk_dot_masked` separately.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_fndsa_verifier_h2p_and_pk_dot<M: AsRef<[u8]> + Sync>(
+    pks: &[FndsaPublicKeyBytes],
+    hpks: &[[u8; FNDSA_HPK_BYTES]],
+    salts: &FndsaSaltFrame,
+    messages: &[M],
+    eq_rcoef: &[Q64Ext; FALCON_N],
+    eq_c_sig: &[Q64Ext],
+    u_ring: &[Q64Ext; FALCON_N],
+    eq_pk_sig: &[Q64Ext],
+    multiply_pk_by_eq_c: bool,
+) -> Result<(Q64Ext, Q64Ext), VerifyError> {
+    let n = pks.len();
+    assert_eq!(hpks.len(), n);
+    assert_eq!(messages.len(), n);
+    assert_eq!(eq_c_sig.len(), n);
+    assert_eq!(eq_pk_sig.len(), n);
+    if let FndsaSaltFrame::PerRecord(v) = salts {
+        assert_eq!(v.len(), n);
+    }
+    if n == 0 {
+        return Ok((Q64Ext::ZERO, Q64Ext::ZERO));
+    }
+
+    const X8_SQUEEZE_BYTES: usize = 9 * 136;
+    const STACK_IN_CAP: usize = 256;
+    let nt = num_threads().min(n).max(1);
+    let ch = n.div_ceil(nt);
+    let mut parts = vec![(Q64ExtAcc::ZERO, Q64ExtAcc::ZERO); nt];
+    let mut errs = vec![false; nt];
+    let avx_q64 = Avx512Q64Token::try_new();
+    let vbmi2 = Avx512Vbmi2Token::try_new();
+
+    #[cfg(target_arch = "x86_64")]
+    let ifma_plans = talon_math::arch::avx512::Avx512IfmaToken::try_new().map(|tok| {
+        (
+            tok,
+            talon_math::arch::avx512::x86::Avx512FalconDotPlan::new(eq_rcoef),
+            talon_math::arch::avx512::x86::Avx512FalconDotPlan::new(u_ring),
+        )
+    });
+    let uc_neg: [Q64Ext; FALCON_N] = std::array::from_fn(|b| eq_rcoef[b].neg());
+    let upk_neg: [Q64Ext; FALCON_N] = std::array::from_fn(|b| u_ring[b].neg());
+
+    par_scope(|scope| {
+        let uc_p = eq_rcoef;
+        let uc_n = &uc_neg;
+        let upk_p = u_ring;
+        let upk_n = &upk_neg;
+        #[cfg(target_arch = "x86_64")]
+        let ifma_ref = ifma_plans.as_ref();
+
+        for (tid, (slot, err_slot)) in parts.iter_mut().zip(errs.iter_mut()).enumerate() {
+            let s_start = tid * ch;
+            let s_end = (s_start + ch).min(n);
+            if s_start >= s_end {
+                continue;
+            }
+            scope.spawn(move || {
+                let mut acc_c = Q64ExtAcc::ZERO;
+                let mut acc_pk = Q64ExtAcc::ZERO;
+                let mut i = s_start;
+                let pk_w = |idx: usize| -> Q64Ext {
+                    if multiply_pk_by_eq_c {
+                        eq_pk_sig[idx].mul(eq_c_sig[idx])
+                    } else {
+                        eq_pk_sig[idx]
+                    }
+                };
+
+                if let Some(avx_tok) = avx_q64 {
+                    let mut stack_in = [[0u8; STACK_IN_CAP]; 8];
+                    let mut heap_in: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::new());
+                    let mut out_bufs = [[0u8; X8_SQUEEZE_BYTES]; 8];
+                    let mut rows = [[0i16; FALCON_N]; 8];
+
+                    while i + 8 <= s_end {
+                        let mlen0 = messages[i].as_ref().len();
+                        let uniform_len = (1..8).all(|k| messages[i + k].as_ref().len() == mlen0);
+                        if uniform_len {
+                            let total_in = FNDSA_SALT_BYTES + FNDSA_HPK_BYTES + 2 + mlen0;
+                            if total_in <= STACK_IN_CAP {
+                                for k in 0..8 {
+                                    let idx = i + k;
+                                    let buf = &mut stack_in[k];
+                                    buf[..FNDSA_SALT_BYTES].copy_from_slice(salts.salt_for(idx));
+                                    buf[FNDSA_SALT_BYTES..FNDSA_SALT_BYTES + FNDSA_HPK_BYTES]
+                                        .copy_from_slice(&hpks[idx]);
+                                    let p = FNDSA_SALT_BYTES + FNDSA_HPK_BYTES;
+                                    buf[p] = 0;
+                                    buf[p + 1] = 0;
+                                    buf[p + 2..total_in].copy_from_slice(messages[idx].as_ref());
+                                }
+                                let ins: [&[u8]; 8] =
+                                    std::array::from_fn(|k| &stack_in[k][..total_in]);
+                                let (b0, rest) = out_bufs.split_at_mut(1);
+                                let (b1, rest) = rest.split_at_mut(1);
+                                let (b2, rest) = rest.split_at_mut(1);
+                                let (b3, rest) = rest.split_at_mut(1);
+                                let (b4, rest) = rest.split_at_mut(1);
+                                let (b5, rest) = rest.split_at_mut(1);
+                                let (b6, b7) = rest.split_at_mut(1);
+                                let mut outs: [&mut [u8]; 8] = [
+                                    &mut b0[0], &mut b1[0], &mut b2[0], &mut b3[0], &mut b4[0],
+                                    &mut b5[0], &mut b6[0], &mut b7[0],
+                                ];
+                                avx_tok.shake256_x8_squeeze(ins, &mut outs);
+                            } else {
+                                for k in 0..8 {
+                                    let idx = i + k;
+                                    let b = &mut heap_in[k];
+                                    b.clear();
+                                    b.reserve(total_in);
+                                    b.extend_from_slice(salts.salt_for(idx));
+                                    b.extend_from_slice(&hpks[idx]);
+                                    b.extend_from_slice(&[0u8, 0u8]);
+                                    b.extend_from_slice(messages[idx].as_ref());
+                                }
+                                let ins: [&[u8]; 8] =
+                                    std::array::from_fn(|k| heap_in[k].as_slice());
+                                let (b0, rest) = out_bufs.split_at_mut(1);
+                                let (b1, rest) = rest.split_at_mut(1);
+                                let (b2, rest) = rest.split_at_mut(1);
+                                let (b3, rest) = rest.split_at_mut(1);
+                                let (b4, rest) = rest.split_at_mut(1);
+                                let (b5, rest) = rest.split_at_mut(1);
+                                let (b6, b7) = rest.split_at_mut(1);
+                                let mut outs: [&mut [u8]; 8] = [
+                                    &mut b0[0], &mut b1[0], &mut b2[0], &mut b3[0], &mut b4[0],
+                                    &mut b5[0], &mut b6[0], &mut b7[0],
+                                ];
+                                avx_tok.shake256_x8_squeeze(ins, &mut outs);
+                            }
+
+                            // 1) Compact 8 HashToPoint targets + contract against `eq_rcoef`
+                            for k in 0..8 {
+                                let idx = i + k;
+                                parse_h2p_from_xof_bytes(
+                                    &out_bufs[k],
+                                    &hpks[idx],
+                                    salts.salt_for(idx),
+                                    messages[idx].as_ref(),
+                                    vbmi2,
+                                    &mut rows[k],
+                                );
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if let Some((ifma, plan_c, plan_pk)) = ifma_ref {
+                                let (lo4, hi4) = rows.split_at(4);
+                                let r0: &[[i16; FALCON_N]; 4] = lo4.try_into().unwrap();
+                                let r1: &[[i16; FALCON_N]; 4] = hi4.try_into().unwrap();
+                                let c0 = plan_c.dot_i16_x4(*ifma, r0);
+                                let c1 = plan_c.dot_i16_x4(*ifma, r1);
+                                for k in 0..4 {
+                                    acc_c.add_mul(eq_c_sig[i + k], c0[k]);
+                                    acc_c.add_mul(eq_c_sig[i + 4 + k], c1[k]);
+                                }
+                                // 2) Reuse L1 `rows` to unpack 8 canonical PKs + contract against `u_ring`
+                                for k in 0..8 {
+                                    if pks[i + k]
+                                        .try_decode_centered_into(Some(avx_tok), &mut rows[k])
+                                        .is_err()
+                                    {
+                                        *err_slot = true;
+                                        return;
+                                    }
+                                }
+                                let (lo4, hi4) = rows.split_at(4);
+                                let p0: &[[i16; FALCON_N]; 4] = lo4.try_into().unwrap();
+                                let p1: &[[i16; FALCON_N]; 4] = hi4.try_into().unwrap();
+                                let v0 = plan_pk.dot_i16_x4(*ifma, p0);
+                                let v1 = plan_pk.dot_i16_x4(*ifma, p1);
+                                for k in 0..4 {
+                                    acc_pk.add_mul(pk_w(i + k), v0[k]);
+                                    acc_pk.add_mul(pk_w(i + 4 + k), v1[k]);
+                                }
+                                i += 8;
+                                continue;
+                            }
+
+                            for k in 0..8 {
+                                let rv = dot_i16_q64_portable(&rows[k], uc_p, uc_n);
+                                acc_c.add_mul(eq_c_sig[i + k], rv);
+                                if pks[i + k]
+                                    .try_decode_centered_into(Some(avx_tok), &mut rows[k])
+                                    .is_err()
+                                {
+                                    *err_slot = true;
+                                    return;
+                                }
+                                let pv = dot_i16_q64_portable(&rows[k], upk_p, upk_n);
+                                acc_pk.add_mul(pk_w(i + k), pv);
+                            }
+                            i += 8;
+                            continue;
+                        }
+
+                        let c_row = hash_to_point_fndsa_one(
+                            &hpks[i],
+                            salts.salt_for(i),
+                            messages[i].as_ref(),
+                        );
+                        let mut h_row = [0i16; FALCON_N];
+                        if pks[i]
+                            .try_decode_centered_into(Some(avx_tok), &mut h_row)
+                            .is_err()
+                        {
+                            *err_slot = true;
+                            return;
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        let (cv, pv) = if let Some((ifma, plan_c, plan_pk)) = ifma_ref {
+                            (
+                                plan_c.dot_i16(*ifma, &c_row),
+                                plan_pk.dot_i16(*ifma, &h_row),
+                            )
+                        } else {
+                            (
+                                dot_i16_q64_portable(&c_row, uc_p, uc_n),
+                                dot_i16_q64_portable(&h_row, upk_p, upk_n),
+                            )
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let (cv, pv) = (
+                            dot_i16_q64_portable(&c_row, uc_p, uc_n),
+                            dot_i16_q64_portable(&h_row, upk_p, upk_n),
+                        );
+                        acc_c.add_mul(eq_c_sig[i], cv);
+                        acc_pk.add_mul(pk_w(i), pv);
+                        i += 1;
+                    }
+                }
+
+                let mut h_row = [0i16; FALCON_N];
+                while i < s_end {
+                    let c_row =
+                        hash_to_point_fndsa_one(&hpks[i], salts.salt_for(i), messages[i].as_ref());
+                    if pks[i]
+                        .try_decode_centered_into(avx_q64, &mut h_row)
+                        .is_err()
+                    {
+                        *err_slot = true;
+                        return;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    let (cv, pv) = if let Some((ifma, plan_c, plan_pk)) = ifma_ref {
+                        (
+                            plan_c.dot_i16(*ifma, &c_row),
+                            plan_pk.dot_i16(*ifma, &h_row),
+                        )
+                    } else {
+                        (
+                            dot_i16_q64_portable(&c_row, uc_p, uc_n),
+                            dot_i16_q64_portable(&h_row, upk_p, upk_n),
+                        )
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let (cv, pv) = (
+                        dot_i16_q64_portable(&c_row, uc_p, uc_n),
+                        dot_i16_q64_portable(&h_row, upk_p, upk_n),
+                    );
+                    acc_c.add_mul(eq_c_sig[i], cv);
+                    acc_pk.add_mul(pk_w(i), pv);
+                    i += 1;
+                }
+
+                *slot = (acc_c, acc_pk);
+            });
+        }
+    });
+
+    if errs.into_iter().any(|e| e) {
+        return Err(VerifyError::VerificationFailed(
+            "fndsa: invalid canonical public key in verifier batch",
+        ));
+    }
+    let mut tot_c = Q64ExtAcc::ZERO;
+    let mut tot_pk = Q64ExtAcc::ZERO;
+    for (ac, apk) in parts {
+        tot_c.add_assign(ac.finalize());
+        tot_pk.add_assign(apk.finalize());
+    }
+    Ok((tot_c.finalize(), tot_pk.finalize()))
 }
 
 /// Parallel binding of the full FN-DSA public statement `(N, salt_mode, bitmask, hpk_i, salt_i, msg_i)`

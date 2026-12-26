@@ -42,13 +42,14 @@ use talon_math::field::goldilocks::GlNttPlan;
 use talon_math::field::q64::{Q64_P, Q64Ext, SumcheckRoundDeg2Q64};
 use talon_math::projections::bin1::BIN1_2L_NORM_SQ_NUM;
 use talon_math::projections::kane_nelson::checked_l2_norm_sq_i64;
+use talon_math::ring::ifma_ntt512::IfmaNttPlan512;
 use talon_math::ring::ntt::NttPlan;
 use talon_math::transcript::Shake256;
 
 pub use error::VerifyError;
 use ntt_ring::{
-    compute_falcon_quotient_from_i64_gl, compute_falcon_quotient_i16_gl, compute_h_tilde_from_hat,
-    precompute_eq_coef_limbs_hat,
+    EqKernelIfma512, compute_falcon_quotient_from_i64_gl, compute_falcon_quotient_i16_gl,
+    compute_h_tilde_from_hat, compute_h_tilde_ifma512, precompute_eq_coef_limbs_hat,
 };
 use piop::UnifiedSumcheckProofQ64;
 
@@ -423,6 +424,7 @@ pub struct Peregrine {
     pub beta_0: u128,
     pub prehash_mode: PrehashMode,
     pub ntt_gl512: GlNttPlan,
+    pub ntt_ifma512: IfmaNttPlan512,
     pub pcs_streaming: KestrelParams,
     pub pcs_epoch: KestrelParams,
 }
@@ -508,6 +510,7 @@ impl Peregrine {
             beta_0,
             prehash_mode: PrehashMode::Shake256,
             ntt_gl512: GlNttPlan::new(FALCON_N),
+            ntt_ifma512: IfmaNttPlan512::new(),
             pcs_streaming,
             pcs_epoch,
         }
@@ -732,6 +735,38 @@ impl Peregrine {
                             .try_into()
                             .unwrap();
                         compute_h_tilde_from_hat(ntt, &h_ntt_scaled[i], &eq_hat, dst);
+                    }
+                });
+            }
+        });
+        h_tilde
+    }
+
+    /// Compute `h_tilde[0..n_sigs * 512]` in parallel using 50-bit AVX-512IFMA `IfmaNttPlan512`.
+    pub(crate) fn build_h_tilde_ifma(
+        &self,
+        h_ntt_ifma: &[[u64; FALCON_N]],
+        eq_rcoef: &[Q64Ext; FALCON_N],
+    ) -> Vec<Q64Ext> {
+        let kernel = EqKernelIfma512::new(&self.ntt_ifma512, eq_rcoef, Q64Ext::ONE);
+        let m_sig = self.n_sigs * FALCON_N;
+        let mut h_tilde = vec![Q64Ext::ZERO; m_sig];
+        let nt = num_threads().min(self.n_sigs).max(1);
+        let ch = self.n_sigs.div_ceil(nt);
+        let ntt = &self.ntt_ifma512;
+        par_scope(|scope| {
+            let k_ref = &kernel;
+            for (tid, dst_ch) in h_tilde.chunks_mut(ch * FALCON_N).enumerate() {
+                let start = tid * ch;
+                let cnt = dst_ch.len() / FALCON_N;
+                scope.spawn(move || {
+                    for loc in 0..cnt {
+                        let i = start + loc;
+                        let dst: &mut [Q64Ext; FALCON_N] = (&mut dst_ch
+                            [loc * FALCON_N..(loc + 1) * FALCON_N])
+                            .try_into()
+                            .unwrap();
+                        compute_h_tilde_ifma512(ntt, &h_ntt_ifma[i], k_ref, dst);
                     }
                 });
             }
