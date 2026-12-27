@@ -1,5 +1,5 @@
 //! 50-bit Crandall AVX-512IFMA (`vpmadd52`) 648-point cyclotomic NTT over
-//! $S_{648} = \Z[Y]/(Y^{648} - Y^{324} + 1)$ and exact factor-free $S_{648}$ trace-adjoint!
+//! $S_{648} = \Z\[Y\]/(Y^{648} - Y^{324} + 1)$ and exact factor-free $S_{648}$ trace-adjoint!
 //!
 //! Primes congruent to $1 \pmod{1944}$ in $(2^{49}, 2^{50})$:
 //! - `IFMA_S648_P0 = 2^50 - 4287`  (`±5.63e14` single-prime exact integer capacity!)
