@@ -1,6 +1,6 @@
 //! AVX-512F / AVX-512DQ / AVX-512IFMA kernels for:
 //! 1. L1-resident `Bin1Proj256` verifier transpose-eval (`avx512_bin1_eval_block_dots_l1` & nibble)
-//!    using 8-wide AVX-512 `mix64` hashing and 32 KiB 4-LUT half-passes.
+//!    using VAES-512 / AES-NI AES-256-CTR mask expansion and 32 KiB 4-LUT half-passes.
 //! 2. 8-lane Mersenne-$q_{32}$ (`2^31 - 1`) `Q32Ext8` batch accumulation (`avx512_acc_q32_ext8_poly`).
 //! 3. 512-element Falcon `i16` dot product over `Q64Ext` via AVX-512IFMA (`Avx512FalconDotPlan`).
 //! 4. 8-way parallel AVX-512 FIPS-202 SHAKE256 (`shake256_x8_32`, using `vpternlogq` + `vprolvq`).
@@ -10,70 +10,87 @@
 use std::arch::x86_64::*;
 
 use crate::field::q64::{Q64Ext, q_reduce128};
+use crate::projections::bin1::Bin1StreamKey;
 use crate::ring::r64_q32::{Q32_C, Q32_OMEGA16, Q32_P64, Q32Ext8, q32_mul};
 
 #[inline]
-#[target_feature(enable = "avx512f,avx512dq")]
-unsafe fn avx512_mix64_8x(mut z: __m512i) -> __m512i {
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn avx512_eval_byte_word_l1(
+    wi: usize,
+    len: usize,
+    wds: &[u64],
+    luts: &[[[i64; 4]; 256]],
+    acc: &mut [[i64; 4]],
+) {
     unsafe {
-        let c1 = _mm512_set1_epi64(0xBF58_476D_1CE4_E5B9u64 as i64);
-        let c2 = _mm512_set1_epi64(0x94D0_49BB_1331_11EBu64 as i64);
-        z = _mm512_mullo_epi64(_mm512_xor_si512(z, _mm512_srli_epi64(z, 30)), c1);
-        z = _mm512_mullo_epi64(_mm512_xor_si512(z, _mm512_srli_epi64(z, 27)), c2);
-        _mm512_xor_si512(z, _mm512_srli_epi64(z, 31))
-    }
-}
+        // Half-pass A: 4 byte-LUTs (32 KiB, 100% L1D resident!)
+        let l0 = luts[wi * 8].as_ptr();
+        let l1 = luts[wi * 8 + 1].as_ptr();
+        let l2 = luts[wi * 8 + 2].as_ptr();
+        let l3 = luts[wi * 8 + 3].as_ptr();
+        for j in 0..len {
+            let wd = *wds.get_unchecked(j);
+            let v0 = _mm256_loadu_si256(l0.add((wd & 0xFF) as usize) as *const __m256i);
+            let v1 = _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
+            let v2 = _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
+            let v3 = _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
+            let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
+            let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
+            let cur = _mm256_loadu_si256(dst);
+            _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
+        }
 
-#[inline(always)]
-fn scalar_mix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+        // Half-pass B: next 4 byte-LUTs (32 KiB, 100% L1D resident!)
+        let l4 = luts[wi * 8 + 4].as_ptr();
+        let l5 = luts[wi * 8 + 5].as_ptr();
+        let l6 = luts[wi * 8 + 6].as_ptr();
+        let l7 = luts[wi * 8 + 7].as_ptr();
+        for j in 0..len {
+            let wd = *wds.get_unchecked(j);
+            let v4 = _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
+            let v5 = _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
+            let v6 = _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
+            let v7 = _mm256_loadu_si256(l7.add((wd >> 56) as usize) as *const __m256i);
+            let sum = _mm256_add_epi64(_mm256_add_epi64(v4, v5), _mm256_add_epi64(v6, v7));
+            let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
+            let cur = _mm256_loadu_si256(dst);
+            _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
+        }
+    }
 }
 
 #[inline]
-#[target_feature(enable = "avx512f,avx512dq")]
-unsafe fn fill_wds_avx512(k0: u64, w_off: u64, start: usize, len: usize, wds: &mut [u64]) {
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn avx512_eval_nibble_word_l1(
+    wi: usize,
+    len: usize,
+    wds: &[u64],
+    luts: &[[[i64; 4]; 16]],
+    acc: &mut [[i64; 4]],
+) {
     unsafe {
-        let v_gold = _mm512_set1_epi64(0x9E37_79B9_7F4A_7C15u64 as i64);
-        let v_k0 = _mm512_set1_epi64(k0 as i64);
-        let v_woff = _mm512_set1_epi64(w_off as i64);
-        let v_step8 = _mm512_set1_epi64(8);
-        let mut vx = _mm512_set_epi64(
-            (start + 7) as i64,
-            (start + 6) as i64,
-            (start + 5) as i64,
-            (start + 4) as i64,
-            (start + 3) as i64,
-            (start + 2) as i64,
-            (start + 1) as i64,
-            start as i64,
-        );
-        let mut j = 0usize;
-        while j + 8 <= len {
-            let cur = _mm512_add_epi64(
-                _mm512_xor_si512(_mm512_mullo_epi64(vx, v_gold), v_k0),
-                v_woff,
-            );
-            let wd = avx512_mix64_8x(cur);
-            _mm512_storeu_si512(wds.as_mut_ptr().add(j) as *mut __m512i, wd);
-            vx = _mm512_add_epi64(vx, v_step8);
-            j += 8;
+        let base = wi * 16;
+        for j in 0..len {
+            let mut wd = *wds.get_unchecked(j);
+            let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
+            let mut cur = _mm256_loadu_si256(dst);
+            let mut n = 0usize;
+            while n < 16 {
+                let p0 = luts.get_unchecked(base + n).as_ptr();
+                let p1 = luts.get_unchecked(base + n + 1).as_ptr();
+                let p2 = luts.get_unchecked(base + n + 2).as_ptr();
+                let p3 = luts.get_unchecked(base + n + 3).as_ptr();
+                let v0 = _mm256_loadu_si256(p0.add((wd & 0xF) as usize) as *const __m256i);
+                let v1 = _mm256_loadu_si256(p1.add(((wd >> 4) & 0xF) as usize) as *const __m256i);
+                let v2 = _mm256_loadu_si256(p2.add(((wd >> 8) & 0xF) as usize) as *const __m256i);
+                let v3 = _mm256_loadu_si256(p3.add(((wd >> 12) & 0xF) as usize) as *const __m256i);
+                let s = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
+                cur = _mm256_add_epi64(cur, s);
+                wd >>= 16;
+                n += 4;
+            }
+            _mm256_storeu_si256(dst, cur);
         }
-        while j < len {
-            let x = (start + j) as u64;
-            let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-            wds[j] = scalar_mix64(cur);
-            j += 1;
-        }
-    }
-}
-
-/// Public 8-wide AVX-512 `Bin1Proj256` word generator for precomputing shared `p1` hash words once.
-#[target_feature(enable = "avx512f,avx512dq")]
-pub unsafe fn avx512_bin1_fill_wds(k0: u64, w_off: u64, start: usize, len: usize, wds: &mut [u64]) {
-    unsafe {
-        fill_wds_avx512(k0, w_off, start, len, wds);
     }
 }
 
@@ -91,38 +108,7 @@ pub unsafe fn avx512_bin1_eval_block_dots_l1_from_wds(
             *slot = [0; 4];
         }
         for wi in 0..8 {
-            let wd_sl = wds[wi];
-            let l0 = luts[wi * 8].as_ptr();
-            let l1 = luts[wi * 8 + 1].as_ptr();
-            let l2 = luts[wi * 8 + 2].as_ptr();
-            let l3 = luts[wi * 8 + 3].as_ptr();
-            for j in 0..len {
-                let wd = *wd_sl.get_unchecked(j);
-                let v0 = _mm256_loadu_si256(l0.add((wd & 0xFF) as usize) as *const __m256i);
-                let v1 = _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
-                let v2 = _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
-                let v3 = _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
-                let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
-                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
-                let cur = _mm256_loadu_si256(dst);
-                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
-            }
-
-            let l4 = luts[wi * 8 + 4].as_ptr();
-            let l5 = luts[wi * 8 + 5].as_ptr();
-            let l6 = luts[wi * 8 + 6].as_ptr();
-            let l7 = luts[wi * 8 + 7].as_ptr();
-            for j in 0..len {
-                let wd = *wd_sl.get_unchecked(j);
-                let v4 = _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
-                let v5 = _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
-                let v6 = _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
-                let v7 = _mm256_loadu_si256(l7.add((wd >> 56) as usize) as *const __m256i);
-                let sum = _mm256_add_epi64(_mm256_add_epi64(v4, v5), _mm256_add_epi64(v6, v7));
-                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
-                let cur = _mm256_loadu_si256(dst);
-                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
-            }
+            avx512_eval_byte_word_l1(wi, len, wds[wi], luts, acc);
         }
     }
 }
@@ -130,8 +116,7 @@ pub unsafe fn avx512_bin1_eval_block_dots_l1_from_wds(
 /// AVX-512 + 32 KiB L1-fit 4-LUT half-pass block evaluation of `(J^T eta)[start..start+len]` (`len <= 1024`).
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn avx512_bin1_eval_block_dots_l1(
-    k0: u64,
-    k1: u64,
+    key: &Bin1StreamKey,
     start: usize,
     len: usize,
     luts: &[[[i64; 4]; 256]],
@@ -142,54 +127,20 @@ pub unsafe fn avx512_bin1_eval_block_dots_l1(
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
-        let step = k1 | 1;
-        let mut wds = [0u64; 1024];
-        for wi in 0..8 {
-            let w_off = (wi as u64).wrapping_mul(step);
-            fill_wds_avx512(k0, w_off, start, len, &mut wds[..len]);
-
-            // Half-pass A: 4 byte-LUTs (32 KiB, 100% L1D resident!)
-            let l0 = luts[wi * 8].as_ptr();
-            let l1 = luts[wi * 8 + 1].as_ptr();
-            let l2 = luts[wi * 8 + 2].as_ptr();
-            let l3 = luts[wi * 8 + 3].as_ptr();
-            for j in 0..len {
-                let wd = *wds.get_unchecked(j);
-                let v0 = _mm256_loadu_si256(l0.add((wd & 0xFF) as usize) as *const __m256i);
-                let v1 = _mm256_loadu_si256(l1.add(((wd >> 8) & 0xFF) as usize) as *const __m256i);
-                let v2 = _mm256_loadu_si256(l2.add(((wd >> 16) & 0xFF) as usize) as *const __m256i);
-                let v3 = _mm256_loadu_si256(l3.add(((wd >> 24) & 0xFF) as usize) as *const __m256i);
-                let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
-                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
-                let cur = _mm256_loadu_si256(dst);
-                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
-            }
-
-            // Half-pass B: next 4 byte-LUTs (32 KiB, 100% L1D resident!)
-            let l4 = luts[wi * 8 + 4].as_ptr();
-            let l5 = luts[wi * 8 + 5].as_ptr();
-            let l6 = luts[wi * 8 + 6].as_ptr();
-            let l7 = luts[wi * 8 + 7].as_ptr();
-            for j in 0..len {
-                let wd = *wds.get_unchecked(j);
-                let v4 = _mm256_loadu_si256(l4.add(((wd >> 32) & 0xFF) as usize) as *const __m256i);
-                let v5 = _mm256_loadu_si256(l5.add(((wd >> 40) & 0xFF) as usize) as *const __m256i);
-                let v6 = _mm256_loadu_si256(l6.add(((wd >> 48) & 0xFF) as usize) as *const __m256i);
-                let v7 = _mm256_loadu_si256(l7.add((wd >> 56) as usize) as *const __m256i);
-                let sum = _mm256_add_epi64(_mm256_add_epi64(v4, v5), _mm256_add_epi64(v6, v7));
-                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
-                let cur = _mm256_loadu_si256(dst);
-                _mm256_storeu_si256(dst, _mm256_add_epi64(cur, sum));
-            }
+        let mut wds0 = [0u64; 1024];
+        let mut wds1 = [0u64; 1024];
+        for pair in 0..4 {
+            key.fill_word_pair(pair, start, len, &mut wds0[..len], &mut wds1[..len]);
+            avx512_eval_byte_word_l1(2 * pair, len, &wds0[..len], luts, acc);
+            avx512_eval_byte_word_l1(2 * pair + 1, len, &wds1[..len], luts, acc);
         }
     }
 }
 
-/// AVX-512 nibble-LUT block evaluation (`8 KiB` working set per word, 8-wide `mix64` + 256-bit adds).
+/// AVX-512 nibble-LUT block evaluation (`8 KiB` working set per word, AES-256-CTR + 256-bit adds).
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn avx512_bin1_eval_block_dots_nibble_l1(
-    k0: u64,
-    k1: u64,
+    key: &Bin1StreamKey,
     start: usize,
     len: usize,
     luts: &[[[i64; 4]; 16]],
@@ -200,36 +151,12 @@ pub unsafe fn avx512_bin1_eval_block_dots_nibble_l1(
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
-        let step = k1 | 1;
-        let mut wds = [0u64; 1024];
-        for wi in 0..8 {
-            let w_off = (wi as u64).wrapping_mul(step);
-            fill_wds_avx512(k0, w_off, start, len, &mut wds[..len]);
-            let base = wi * 16;
-            for j in 0..len {
-                let mut wd = *wds.get_unchecked(j);
-                let dst = acc.as_mut_ptr().add(j) as *mut __m256i;
-                let mut cur = _mm256_loadu_si256(dst);
-                let mut n = 0usize;
-                while n < 16 {
-                    let p0 = luts.get_unchecked(base + n).as_ptr();
-                    let p1 = luts.get_unchecked(base + n + 1).as_ptr();
-                    let p2 = luts.get_unchecked(base + n + 2).as_ptr();
-                    let p3 = luts.get_unchecked(base + n + 3).as_ptr();
-                    let v0 = _mm256_loadu_si256(p0.add((wd & 0xF) as usize) as *const __m256i);
-                    let v1 =
-                        _mm256_loadu_si256(p1.add(((wd >> 4) & 0xF) as usize) as *const __m256i);
-                    let v2 =
-                        _mm256_loadu_si256(p2.add(((wd >> 8) & 0xF) as usize) as *const __m256i);
-                    let v3 =
-                        _mm256_loadu_si256(p3.add(((wd >> 12) & 0xF) as usize) as *const __m256i);
-                    let s = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
-                    cur = _mm256_add_epi64(cur, s);
-                    wd >>= 16;
-                    n += 4;
-                }
-                _mm256_storeu_si256(dst, cur);
-            }
+        let mut wds0 = [0u64; 1024];
+        let mut wds1 = [0u64; 1024];
+        for pair in 0..4 {
+            key.fill_word_pair(pair, start, len, &mut wds0[..len], &mut wds1[..len]);
+            avx512_eval_nibble_word_l1(2 * pair, len, &wds0[..len], luts, acc);
+            avx512_eval_nibble_word_l1(2 * pair + 1, len, &wds1[..len], luts, acc);
         }
     }
 }
@@ -694,16 +621,57 @@ pub unsafe fn shake256_x8_squeeze(inputs: [&[u8]; 8], outputs: &mut [&mut [u8]; 
     }
 }
 
+/// Helper: fill 8 × `cur_len` 32-bit add/sub bitmasks from AES-256-CTR word pairs using BMI2 `_pext_u64`.
+#[inline]
+#[target_feature(enable = "bmi2")]
+unsafe fn fill_bin1_pext_masks(
+    key: &Bin1StreamKey,
+    start: usize,
+    cur_len: usize,
+    wds0: &mut [u64],
+    wds1: &mut [u64],
+    add_m: &mut [[u32; 255]; 8],
+    sub_m: &mut [[u32; 255]; 8],
+) {
+    unsafe {
+        for pair in 0..4 {
+            key.fill_word_pair(
+                pair,
+                start,
+                cur_len,
+                &mut wds0[..cur_len],
+                &mut wds1[..cur_len],
+            );
+            let am0 = &mut add_m[2 * pair];
+            let sm0 = &mut sub_m[2 * pair];
+            let am1 = &mut add_m[2 * pair + 1];
+            let sm1 = &mut sub_m[2 * pair + 1];
+            for j in 0..cur_len {
+                let wd0 = *wds0.get_unchecked(j);
+                let lo0 = _pext_u64(wd0, 0x5555_5555_5555_5555);
+                let hi0 = _pext_u64(wd0, 0xAAAA_AAAA_AAAA_AAAA);
+                *am0.get_unchecked_mut(j) = (lo0 & !hi0) as u32;
+                *sm0.get_unchecked_mut(j) = (hi0 & !lo0) as u32;
+
+                let wd1 = *wds1.get_unchecked(j);
+                let lo1 = _pext_u64(wd1, 0x5555_5555_5555_5555);
+                let hi1 = _pext_u64(wd1, 0xAAAA_AAAA_AAAA_AAAA);
+                *am1.get_unchecked_mut(j) = (lo1 & !hi1) as u32;
+                *sm1.get_unchecked_mut(j) = (hi1 & !lo1) as u32;
+            }
+        }
+    }
+}
+
 /// AVX-512BW + BMI2 batched `Bin1Proj256` forward projection `out[b] += J * blocks[b]` for
 /// 1..=8 slices of equal length `len` starting at column index `start`.
 ///
-/// Shares 8-wide `avx512_mix64_8x` + `_pext_u64` mask generation across all blocks in the group,
+/// Shares hardware AES-256-CTR + `_pext_u64` mask generation across all blocks in the group,
 /// keeping all 256 row accumulators in ZMM registers (`8 × i16` for `|w| <= 128`, `16 × i32` for
 /// `|w| <= 8_388_607`, exact masked `i64` fallback for larger entries) with zero overflow!
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,bmi2")]
 pub unsafe fn avx512_bin1_apply_blocks(
-    k0: u64,
-    k1: u64,
+    key: &Bin1StreamKey,
     start: usize,
     blocks: &[&[i64]],
     out: &mut [[i64; 256]],
@@ -714,8 +682,8 @@ pub unsafe fn avx512_bin1_apply_blocks(
         return;
     }
     const TILE: usize = 255;
-    let step = k1 | 1;
-    let mut wds = [0u64; TILE];
+    let mut wds0 = [0u64; TILE];
+    let mut wds1 = [0u64; TILE];
     let mut add_m = [[0u32; TILE]; 8];
     let mut sub_m = [[0u32; TILE]; 8];
 
@@ -724,19 +692,15 @@ pub unsafe fn avx512_bin1_apply_blocks(
         while off < len {
             let cur_len = TILE.min(len - off);
             // 1. Generate all 8 × cur_len 32-bit add/sub bitmasks ONCE for all blocks in the group!
-            for wi in 0..8 {
-                let w_off = (wi as u64).wrapping_mul(step);
-                fill_wds_avx512(k0, w_off, start + off, cur_len, &mut wds[..cur_len]);
-                let am = &mut add_m[wi];
-                let sm = &mut sub_m[wi];
-                for j in 0..cur_len {
-                    let wd = *wds.get_unchecked(j);
-                    let lo = _pext_u64(wd, 0x5555_5555_5555_5555);
-                    let hi = _pext_u64(wd, 0xAAAA_AAAA_AAAA_AAAA);
-                    *am.get_unchecked_mut(j) = (lo & !hi) as u32;
-                    *sm.get_unchecked_mut(j) = (hi & !lo) as u32;
-                }
-            }
+            fill_bin1_pext_masks(
+                key,
+                start + off,
+                cur_len,
+                &mut wds0,
+                &mut wds1,
+                &mut add_m,
+                &mut sub_m,
+            );
 
             // 2. Accumulate each block in ZMM registers, selecting i16 / i32 / i64 by exact `or_mag`.
             for (b_idx, blk) in blocks.iter().enumerate() {
@@ -865,8 +829,7 @@ pub unsafe fn avx512_bin1_apply_blocks(
 /// compact `&[&[i16]]` witness slices (zero widening to `i64`!).
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,bmi2")]
 pub unsafe fn avx512_bin1_apply_blocks_i16(
-    k0: u64,
-    k1: u64,
+    key: &Bin1StreamKey,
     start: usize,
     blocks: &[&[i16]],
     out: &mut [[i64; 256]],
@@ -877,8 +840,8 @@ pub unsafe fn avx512_bin1_apply_blocks_i16(
         return;
     }
     const TILE: usize = 255;
-    let step = k1 | 1;
-    let mut wds = [0u64; TILE];
+    let mut wds0 = [0u64; TILE];
+    let mut wds1 = [0u64; TILE];
     let mut add_m = [[0u32; TILE]; 8];
     let mut sub_m = [[0u32; TILE]; 8];
 
@@ -886,19 +849,15 @@ pub unsafe fn avx512_bin1_apply_blocks_i16(
         let mut off = 0usize;
         while off < len {
             let cur_len = TILE.min(len - off);
-            for wi in 0..8 {
-                let w_off = (wi as u64).wrapping_mul(step);
-                fill_wds_avx512(k0, w_off, start + off, cur_len, &mut wds[..cur_len]);
-                let am = &mut add_m[wi];
-                let sm = &mut sub_m[wi];
-                for j in 0..cur_len {
-                    let wd = *wds.get_unchecked(j);
-                    let lo = _pext_u64(wd, 0x5555_5555_5555_5555);
-                    let hi = _pext_u64(wd, 0xAAAA_AAAA_AAAA_AAAA);
-                    *am.get_unchecked_mut(j) = (lo & !hi) as u32;
-                    *sm.get_unchecked_mut(j) = (hi & !lo) as u32;
-                }
-            }
+            fill_bin1_pext_masks(
+                key,
+                start + off,
+                cur_len,
+                &mut wds0,
+                &mut wds1,
+                &mut add_m,
+                &mut sub_m,
+            );
 
             for (b_idx, blk) in blocks.iter().enumerate() {
                 let sl = &blk[off..off + cur_len];
@@ -992,8 +951,7 @@ pub unsafe fn avx512_bin1_apply_blocks_i16(
 /// compact `&[&[i8]]` witness slices (guaranteed `<= 128`, pure 8-ZMM `i16` path, zero widening!).
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,bmi2")]
 pub unsafe fn avx512_bin1_apply_blocks_i8(
-    k0: u64,
-    k1: u64,
+    key: &Bin1StreamKey,
     start: usize,
     blocks: &[&[i8]],
     out: &mut [[i64; 256]],
@@ -1004,8 +962,8 @@ pub unsafe fn avx512_bin1_apply_blocks_i8(
         return;
     }
     const TILE: usize = 255;
-    let step = k1 | 1;
-    let mut wds = [0u64; TILE];
+    let mut wds0 = [0u64; TILE];
+    let mut wds1 = [0u64; TILE];
     let mut add_m = [[0u32; TILE]; 8];
     let mut sub_m = [[0u32; TILE]; 8];
 
@@ -1013,19 +971,15 @@ pub unsafe fn avx512_bin1_apply_blocks_i8(
         let mut off = 0usize;
         while off < len {
             let cur_len = TILE.min(len - off);
-            for wi in 0..8 {
-                let w_off = (wi as u64).wrapping_mul(step);
-                fill_wds_avx512(k0, w_off, start + off, cur_len, &mut wds[..cur_len]);
-                let am = &mut add_m[wi];
-                let sm = &mut sub_m[wi];
-                for j in 0..cur_len {
-                    let wd = *wds.get_unchecked(j);
-                    let lo = _pext_u64(wd, 0x5555_5555_5555_5555);
-                    let hi = _pext_u64(wd, 0xAAAA_AAAA_AAAA_AAAA);
-                    *am.get_unchecked_mut(j) = (lo & !hi) as u32;
-                    *sm.get_unchecked_mut(j) = (hi & !lo) as u32;
-                }
-            }
+            fill_bin1_pext_masks(
+                key,
+                start + off,
+                cur_len,
+                &mut wds0,
+                &mut wds1,
+                &mut add_m,
+                &mut sub_m,
+            );
 
             for (b_idx, blk) in blocks.iter().enumerate() {
                 let sl = &blk[off..off + cur_len];

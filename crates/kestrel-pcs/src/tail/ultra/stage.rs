@@ -322,7 +322,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
     }
 
     // Build Bin1 LUTs (`64 KiB` nibble LUT for <= 262K scalars, `512 KiB` byte LUT for 524K+)
-    let (k0, k1) = bin1_0.stream_keys();
+    let key = bin1_0.stream_key();
     let mut eta_t = [[0i64; 4]; BIN1_OUT];
     for i in 0..BIN1_OUT {
         eta_t[i] = [
@@ -530,8 +530,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                 let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                 if use_nibble {
                     Bin1Proj256::eval_block_dots_nibble_l1(
-                        k0,
-                        k1,
+                        &key,
                         start_sc,
                         len_sc,
                         &nib_luts,
@@ -539,8 +538,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                     );
                 } else {
                     Bin1Proj256::eval_block_dots_l1_pub(
-                        k0,
-                        k1,
+                        &key,
                         start_sc,
                         len_sc,
                         &byte_luts,
@@ -627,8 +625,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
             let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
             if use_nibble {
                 Bin1Proj256::eval_block_dots_nibble_l1(
-                    k0,
-                    k1,
+                    &key,
                     start_sc,
                     len_sc,
                     &nib_luts,
@@ -636,8 +633,7 @@ pub(crate) fn eval_limb_and_bin1_4base_lifts_at_k0(
                 );
             } else {
                 Bin1Proj256::eval_block_dots_l1_pub(
-                    k0,
-                    k1,
+                    &key,
                     start_sc,
                     len_sc,
                     &byte_luts,

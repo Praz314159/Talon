@@ -1,6 +1,7 @@
 //! Hardware-accelerated unstructured Kane–Nelson `KN(32, 32)` sparse JL projections
 //! (1-level flat and 2-level composed `O(sqrt(N))`-verifiable projections over `Z` and `F_{q^2}`).
 
+use crate::aes256::{Aes256Key, KN32_AES_DOMAIN};
 use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
 #[cfg(target_arch = "x86_64")]
 use crate::field::q64::q_neg;
@@ -144,11 +145,72 @@ pub fn l2_norm_sq_i64(v: &[i64]) -> u128 {
 }
 
 /// Exact unstructured `KN(32, 32)` matrix (`s = 32`, `B = 32`, `n_out = 1024`),
-/// streamed deterministically from a 32-byte Fiat–Shamir seed with ZERO heap matrix storage!
+/// streamed deterministically from a 32-byte Fiat–Shamir seed via FIPS-197 AES-256-CTR
+/// with ZERO heap matrix storage!
 #[derive(Clone, Debug)]
 pub struct Kn32x32 {
     pub seed: [u8; 32],
     pub active_len: usize,
+}
+
+#[inline(always)]
+fn acc_kn_col_i128(loc: &mut [i128; KN_OUT], vi: i128, mut w0: u64, mut w1: u64, mut w2: u64) {
+    for b in 0..10 {
+        let idx = (b << 5) | ((w0 & 31) as usize);
+        let m = -(((w0 >> 5) & 1) as i128);
+        loc[idx] += (vi ^ m).wrapping_sub(m);
+        w0 >>= 6;
+    }
+    for b in 10..20 {
+        let idx = (b << 5) | ((w1 & 31) as usize);
+        let m = -(((w1 >> 5) & 1) as i128);
+        loc[idx] += (vi ^ m).wrapping_sub(m);
+        w1 >>= 6;
+    }
+    for b in 20..30 {
+        let idx = (b << 5) | ((w2 & 31) as usize);
+        let m = -(((w2 >> 5) & 1) as i128);
+        loc[idx] += (vi ^ m).wrapping_sub(m);
+        w2 >>= 6;
+    }
+    let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+    let i30 = (30 << 5) | ((rem & 31) as usize);
+    let m30 = -(((rem >> 5) & 1) as i128);
+    loc[i30] += (vi ^ m30).wrapping_sub(m30);
+    let rem2 = rem >> 6;
+    let i31 = (31 << 5) | ((rem2 & 31) as usize);
+    let m31 = -(((rem2 >> 5) & 1) as i128);
+    loc[i31] += (vi ^ m31).wrapping_sub(m31);
+}
+
+#[inline(always)]
+fn acc_kn_col_i64(loc: &mut [i64; KN_OUT], v: i64, mut w0: u64, mut w1: u64, mut w2: u64) {
+    for b in 0..10 {
+        let idx = (b << 5) | ((w0 & 31) as usize);
+        let m = -(((w0 >> 5) & 1) as i64);
+        loc[idx] += (v ^ m).wrapping_sub(m);
+        w0 >>= 6;
+    }
+    for b in 10..20 {
+        let idx = (b << 5) | ((w1 & 31) as usize);
+        let m = -(((w1 >> 5) & 1) as i64);
+        loc[idx] += (v ^ m).wrapping_sub(m);
+        w1 >>= 6;
+    }
+    for b in 20..30 {
+        let idx = (b << 5) | ((w2 & 31) as usize);
+        let m = -(((w2 >> 5) & 1) as i64);
+        loc[idx] += (v ^ m).wrapping_sub(m);
+        w2 >>= 6;
+    }
+    let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
+    let i30 = (30 << 5) | ((rem & 31) as usize);
+    let m30 = -(((rem >> 5) & 1) as i64);
+    loc[i30] += (v ^ m30).wrapping_sub(m30);
+    let rem2 = rem >> 6;
+    let i31 = (31 << 5) | ((rem2 & 31) as usize);
+    let m31 = -(((rem2 >> 5) & 1) as i64);
+    loc[i31] += (v ^ m31).wrapping_sub(m31);
 }
 
 impl Kn32x32 {
@@ -157,118 +219,62 @@ impl Kn32x32 {
         Self { seed, active_len }
     }
 
-    /// Generate 3 packed `u64` words (192 bits = 32 buckets x (5-bit slot + 1-bit sign))
-    /// for coordinate `x`, using fast splitmix64 keyed by `(k0, k1, x)`.
-    #[inline(always)]
-    fn col_words(k0: u64, k1: u64, x: u64) -> (u64, u64, u64) {
-        #[inline(always)]
-        fn mix(mut z: u64) -> u64 {
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-        let base = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-        let w0 = mix(base);
-        let w1 = mix(base.wrapping_add(k1 | 1));
-        let w2 = mix(base.wrapping_add((k1 ^ 0xA076_1D64_78BD_642F) | 1));
-        (w0, w1, w2)
+    /// Expand the 256-bit Fiat–Shamir seed into a reusable FIPS-197 AES-256 key schedule.
+    #[inline]
+    pub fn aes_key(&self) -> Aes256Key {
+        Aes256Key::new(self.seed)
     }
 
-    #[inline(always)]
-    fn keys(&self) -> (u64, u64) {
-        let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap())
-            ^ u64::from_le_bytes(self.seed[24..32].try_into().unwrap());
-        let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
-            ^ u64::from_le_bytes(self.seed[16..24].try_into().unwrap());
-        (k0, k1)
+    /// Fill `4 * len` `u64` words (`2 * len` AES-256-CTR blocks under [`KN32_AES_DOMAIN`]) for
+    /// columns `start .. start + len`; column `j` consumes `(buf[4*j], buf[4*j+1], buf[4*j+2])`.
+    #[inline]
+    fn fill_col_words(aes: &Aes256Key, start: usize, len: usize, buf: &mut [u64]) {
+        debug_assert!(buf.len() >= len * 4);
+        aes.fill_stream_u64(KN32_AES_DOMAIN, (start as u64) << 1, &mut buf[..len * 4]);
     }
 
     /// Prover: compute exact `y = Pi * w in Z^{1024}` (parallelized across chunks of `w[..active_len]`,
     /// treating indices beyond `w.len()` as implicit zeros).
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         const CHUNK: usize = 8192;
+        const TILE: usize = 256;
         let n_chunks = n.div_ceil(CHUNK);
+
+        let run_range = |start: usize, end: usize| -> [i128; KN_OUT] {
+            let mut loc = [0i128; KN_OUT];
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = start;
+            while off < end {
+                let len = TILE.min(end - off);
+                let tile = &w[off..off + len];
+                if tile.iter().all(|&v| v == 0) {
+                    off += len;
+                    continue;
+                }
+                Self::fill_col_words(&aes, off, len, &mut wbuf);
+                for j in 0..len {
+                    let v = tile[j];
+                    if v == 0 {
+                        continue;
+                    }
+                    let b = j * 4;
+                    acc_kn_col_i128(&mut loc, v as i128, wbuf[b], wbuf[b + 1], wbuf[b + 2]);
+                }
+                off += len;
+            }
+            loc
+        };
 
         let partials: Vec<[i128; KN_OUT]> = if n_chunks >= 2 {
             par_map_range(n_chunks, |ci| {
                 let start = ci * CHUNK;
                 let end = (start + CHUNK).min(n);
-                let mut loc = [0i128; KN_OUT];
-                for x in start..end {
-                    let v = w[x];
-                    if v == 0 {
-                        continue;
-                    }
-                    let vi = v as i128;
-                    let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
-                    for b in 0..10 {
-                        let idx = (b << 5) | ((w0 & 31) as usize);
-                        let m = -(((w0 >> 5) & 1) as i128);
-                        loc[idx] += (vi ^ m).wrapping_sub(m);
-                        w0 >>= 6;
-                    }
-                    for b in 10..20 {
-                        let idx = (b << 5) | ((w1 & 31) as usize);
-                        let m = -(((w1 >> 5) & 1) as i128);
-                        loc[idx] += (vi ^ m).wrapping_sub(m);
-                        w1 >>= 6;
-                    }
-                    for b in 20..30 {
-                        let idx = (b << 5) | ((w2 & 31) as usize);
-                        let m = -(((w2 >> 5) & 1) as i128);
-                        loc[idx] += (vi ^ m).wrapping_sub(m);
-                        w2 >>= 6;
-                    }
-                    let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-                    let i30 = (30 << 5) | ((rem & 31) as usize);
-                    let m30 = -(((rem >> 5) & 1) as i128);
-                    loc[i30] += (vi ^ m30).wrapping_sub(m30);
-                    let rem2 = rem >> 6;
-                    let i31 = (31 << 5) | ((rem2 & 31) as usize);
-                    let m31 = -(((rem2 >> 5) & 1) as i128);
-                    loc[i31] += (vi ^ m31).wrapping_sub(m31);
-                }
-                loc
+                run_range(start, end)
             })
         } else {
-            let mut loc = [0i128; KN_OUT];
-            for x in 0..n {
-                let v = w[x];
-                if v == 0 {
-                    continue;
-                }
-                let vi = v as i128;
-                let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
-                for b in 0..10 {
-                    let idx = (b << 5) | ((w0 & 31) as usize);
-                    let m = -(((w0 >> 5) & 1) as i128);
-                    loc[idx] += (vi ^ m).wrapping_sub(m);
-                    w0 >>= 6;
-                }
-                for b in 10..20 {
-                    let idx = (b << 5) | ((w1 & 31) as usize);
-                    let m = -(((w1 >> 5) & 1) as i128);
-                    loc[idx] += (vi ^ m).wrapping_sub(m);
-                    w1 >>= 6;
-                }
-                for b in 20..30 {
-                    let idx = (b << 5) | ((w2 & 31) as usize);
-                    let m = -(((w2 >> 5) & 1) as i128);
-                    loc[idx] += (vi ^ m).wrapping_sub(m);
-                    w2 >>= 6;
-                }
-                let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-                let i30 = (30 << 5) | ((rem & 31) as usize);
-                let m30 = -(((rem >> 5) & 1) as i128);
-                loc[i30] += (vi ^ m30).wrapping_sub(m30);
-                let rem2 = rem >> 6;
-                let i31 = (31 << 5) | ((rem2 & 31) as usize);
-                let m31 = -(((rem2 >> 5) & 1) as i128);
-                loc[i31] += (vi ^ m31).wrapping_sub(m31);
-            }
-            vec![loc]
+            vec![run_range(0, n)]
         };
 
         let mut tot = [0i128; KN_OUT];
@@ -286,13 +292,12 @@ impl Kn32x32 {
 
     #[inline(always)]
     fn col_dot_eta(
-        k0: u64,
-        k1: u64,
-        x: u64,
+        mut w0: u64,
+        mut w1: u64,
+        mut w2: u64,
         eta0: &[i128; KN_OUT],
         eta1: &[i128; KN_OUT],
     ) -> Q64Ext {
-        let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x);
         let mut s0 = 0i128;
         let mut s1 = 0i128;
         for b in 0..10 {
@@ -335,41 +340,28 @@ impl Kn32x32 {
     /// Branchless L1-cached serial `apply_i64` (used inside parallel outer-block loops of `Kn2Level`).
     pub fn apply_i64_serial(&self, w: &[i64]) -> Vec<i64> {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
+        const TILE: usize = 256;
         let mut loc = [0i128; KN_OUT];
-        for x in 0..n {
-            let v = w[x];
-            if v == 0 {
+        let mut wbuf = [0u64; TILE * 4];
+        let mut off = 0usize;
+        while off < n {
+            let len = TILE.min(n - off);
+            let tile = &w[off..off + len];
+            if tile.iter().all(|&v| v == 0) {
+                off += len;
                 continue;
             }
-            let vi = v as i128;
-            let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
-            for b in 0..10 {
-                let idx = (b << 5) | ((w0 & 31) as usize);
-                let m = -(((w0 >> 5) & 1) as i128);
-                loc[idx] += (vi ^ m).wrapping_sub(m);
-                w0 >>= 6;
+            Self::fill_col_words(&aes, off, len, &mut wbuf);
+            for j in 0..len {
+                let v = tile[j];
+                if v == 0 {
+                    continue;
+                }
+                let b = j * 4;
+                acc_kn_col_i128(&mut loc, v as i128, wbuf[b], wbuf[b + 1], wbuf[b + 2]);
             }
-            for b in 10..20 {
-                let idx = (b << 5) | ((w1 & 31) as usize);
-                let m = -(((w1 >> 5) & 1) as i128);
-                loc[idx] += (vi ^ m).wrapping_sub(m);
-                w1 >>= 6;
-            }
-            for b in 20..30 {
-                let idx = (b << 5) | ((w2 & 31) as usize);
-                let m = -(((w2 >> 5) & 1) as i128);
-                loc[idx] += (vi ^ m).wrapping_sub(m);
-                w2 >>= 6;
-            }
-            let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-            let i30 = (30 << 5) | ((rem & 31) as usize);
-            let m30 = -(((rem >> 5) & 1) as i128);
-            loc[i30] += (vi ^ m30).wrapping_sub(m30);
-            let rem2 = rem >> 6;
-            let i31 = (31 << 5) | ((rem2 & 31) as usize);
-            let m31 = -(((rem2 >> 5) & 1) as i128);
-            loc[i31] += (vi ^ m31).wrapping_sub(m31);
+            off += len;
         }
         loc.iter()
             .map(|&v| {
@@ -381,40 +373,28 @@ impl Kn32x32 {
     /// Branchless L1-cached serial `apply_i16` on compact `i16` witness slices.
     pub fn apply_i16_serial(&self, w: &[i16]) -> Vec<i64> {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
+        const TILE: usize = 256;
         let mut loc = [0i64; KN_OUT];
-        for x in 0..n {
-            let v = w[x] as i64;
-            if v == 0 {
+        let mut wbuf = [0u64; TILE * 4];
+        let mut off = 0usize;
+        while off < n {
+            let len = TILE.min(n - off);
+            let tile = &w[off..off + len];
+            if tile.iter().all(|&v| v == 0) {
+                off += len;
                 continue;
             }
-            let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
-            for b in 0..10 {
-                let idx = (b << 5) | ((w0 & 31) as usize);
-                let m = -(((w0 >> 5) & 1) as i64);
-                loc[idx] += (v ^ m).wrapping_sub(m);
-                w0 >>= 6;
+            Self::fill_col_words(&aes, off, len, &mut wbuf);
+            for j in 0..len {
+                let v = tile[j] as i64;
+                if v == 0 {
+                    continue;
+                }
+                let b = j * 4;
+                acc_kn_col_i64(&mut loc, v, wbuf[b], wbuf[b + 1], wbuf[b + 2]);
             }
-            for b in 10..20 {
-                let idx = (b << 5) | ((w1 & 31) as usize);
-                let m = -(((w1 >> 5) & 1) as i64);
-                loc[idx] += (v ^ m).wrapping_sub(m);
-                w1 >>= 6;
-            }
-            for b in 20..30 {
-                let idx = (b << 5) | ((w2 & 31) as usize);
-                let m = -(((w2 >> 5) & 1) as i64);
-                loc[idx] += (v ^ m).wrapping_sub(m);
-                w2 >>= 6;
-            }
-            let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-            let i30 = (30 << 5) | ((rem & 31) as usize);
-            let m30 = -(((rem >> 5) & 1) as i64);
-            loc[i30] += (v ^ m30).wrapping_sub(m30);
-            let rem2 = rem >> 6;
-            let i31 = (31 << 5) | ((rem2 & 31) as usize);
-            let m31 = -(((rem2 >> 5) & 1) as i64);
-            loc[i31] += (v ^ m31).wrapping_sub(m31);
+            off += len;
         }
         loc.to_vec()
     }
@@ -422,48 +402,36 @@ impl Kn32x32 {
     /// Prover: compute exact `y = Pi * w in Z^{1024}` directly on compact `i16` witness slices.
     pub fn apply_i16(&self, w: &[i16]) -> Vec<i64> {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
         const CHUNK: usize = 8192;
+        const TILE: usize = 256;
         let n_chunks = n.div_ceil(CHUNK);
         if n_chunks < 2 {
             return self.apply_i16_serial(w);
         }
+        let aes = self.aes_key();
         let partials: Vec<[i64; KN_OUT]> = par_map_range(n_chunks, |ci| {
             let start = ci * CHUNK;
             let end = (start + CHUNK).min(n);
             let mut loc = [0i64; KN_OUT];
-            for x in start..end {
-                let v = w[x] as i64;
-                if v == 0 {
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = start;
+            while off < end {
+                let len = TILE.min(end - off);
+                let tile = &w[off..off + len];
+                if tile.iter().all(|&v| v == 0) {
+                    off += len;
                     continue;
                 }
-                let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x as u64);
-                for b in 0..10 {
-                    let idx = (b << 5) | ((w0 & 31) as usize);
-                    let m = -(((w0 >> 5) & 1) as i64);
-                    loc[idx] += (v ^ m).wrapping_sub(m);
-                    w0 >>= 6;
+                Self::fill_col_words(&aes, off, len, &mut wbuf);
+                for j in 0..len {
+                    let v = tile[j] as i64;
+                    if v == 0 {
+                        continue;
+                    }
+                    let b = j * 4;
+                    acc_kn_col_i64(&mut loc, v, wbuf[b], wbuf[b + 1], wbuf[b + 2]);
                 }
-                for b in 10..20 {
-                    let idx = (b << 5) | ((w1 & 31) as usize);
-                    let m = -(((w1 >> 5) & 1) as i64);
-                    loc[idx] += (v ^ m).wrapping_sub(m);
-                    w1 >>= 6;
-                }
-                for b in 20..30 {
-                    let idx = (b << 5) | ((w2 & 31) as usize);
-                    let m = -(((w2 >> 5) & 1) as i64);
-                    loc[idx] += (v ^ m).wrapping_sub(m);
-                    w2 >>= 6;
-                }
-                let rem = (w0 & 15) | ((w1 & 15) << 4) | ((w2 & 15) << 8);
-                let i30 = (30 << 5) | ((rem & 31) as usize);
-                let m30 = -(((rem >> 5) & 1) as i64);
-                loc[i30] += (v ^ m30).wrapping_sub(m30);
-                let rem2 = rem >> 6;
-                let i31 = (31 << 5) | ((rem2 & 31) as usize);
-                let m31 = -(((rem2 >> 5) & 1) as i64);
-                loc[i31] += (v ^ m31).wrapping_sub(m31);
+                off += len;
             }
             loc
         });
@@ -503,14 +471,13 @@ impl Kn32x32 {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             let ep = Self::build_signed_eta_pair_table(eta, gamma);
             unsafe {
                 crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                    k0,
-                    k1,
+                    &aes,
                     0,
                     &ep,
                     &mut dst[..n],
@@ -525,9 +492,18 @@ impl Kn32x32 {
             eta0[i] = g.c0 as i128;
             eta1[i] = g.c1 as i128;
         }
-        for x in 0..n {
-            let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
-            dst[x] = dst[x].add(v);
+        const TILE: usize = 256;
+        let mut wbuf = [0u64; TILE * 4];
+        let mut off = 0usize;
+        while off < n {
+            let len = TILE.min(n - off);
+            Self::fill_col_words(&aes, off, len, &mut wbuf);
+            for j in 0..len {
+                let b = j * 4;
+                let v = Self::col_dot_eta(wbuf[b], wbuf[b + 1], wbuf[b + 2], &eta0, &eta1);
+                dst[off + j] = dst[off + j].add(v);
+            }
+            off += len;
         }
     }
 
@@ -536,7 +512,7 @@ impl Kn32x32 {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             let ep = Self::build_signed_eta_pair_table(eta, gamma);
@@ -547,15 +523,14 @@ impl Kn32x32 {
                     let base = t * blk;
                     unsafe {
                         crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                            k0, k1, base, &ep, chunk,
+                            &aes, base, &ep, chunk,
                         );
                     }
                 });
             } else {
                 unsafe {
                     crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                        k0,
-                        k1,
+                        &aes,
                         0,
                         &ep,
                         &mut dst[..n],
@@ -572,21 +547,29 @@ impl Kn32x32 {
             eta0[i] = g.c0 as i128;
             eta1[i] = g.c1 as i128;
         }
+        const TILE: usize = 256;
+        let run_chunk = |base: usize, chunk: &mut [Q64Ext]| {
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = 0usize;
+            while off < chunk.len() {
+                let len = TILE.min(chunk.len() - off);
+                Self::fill_col_words(&aes, base + off, len, &mut wbuf);
+                for j in 0..len {
+                    let b = j * 4;
+                    let v = Self::col_dot_eta(wbuf[b], wbuf[b + 1], wbuf[b + 2], &eta0, &eta1);
+                    chunk[off + j] = chunk[off + j].add(v);
+                }
+                off += len;
+            }
+        };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
             let blk = n.div_ceil(nt);
             par_for_chunks_mut(&mut dst[..n], blk, |t, chunk| {
-                let base = t * blk;
-                for (off, slot) in chunk.iter_mut().enumerate() {
-                    let v = Self::col_dot_eta(k0, k1, (base + off) as u64, &eta0, &eta1);
-                    *slot = slot.add(v);
-                }
+                run_chunk(t * blk, chunk);
             });
         } else {
-            for x in 0..n {
-                let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
-                dst[x] = dst[x].add(v);
-            }
+            run_chunk(0, &mut dst[..n]);
         }
     }
 
@@ -594,7 +577,7 @@ impl Kn32x32 {
     pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         // Split `r` into `r_lo` (low half) and `r_hi` (high half) so `eq` tables stay tiny in L1/L2 cache
         // while keeping >= 16 outer blocks for rayon parallelism on 16-core CPUs!
         let mu = r.len();
@@ -616,7 +599,7 @@ impl Kn32x32 {
                 let len = (start + lo_len).min(n) - start;
                 let s = unsafe {
                     crate::arch::avx512::x86::kn_eval_transpose_block_avx512(
-                        k0, k1, start, len, &ep, &eq_lo,
+                        &aes, start, len, &ep, &eq_lo,
                     )
                 };
                 s.mul(eq_hi[hi])
@@ -643,13 +626,22 @@ impl Kn32x32 {
             eta0[i] = eta[i].c0 as i128;
             eta1[i] = eta[i].c1 as i128;
         }
+        const TILE: usize = 256;
         let eval_block = |hi: usize| -> Q64Ext {
             let start = hi * lo_len;
             let end = (start + lo_len).min(n);
             let mut acc = Q64ExtAcc::ZERO;
-            for x in start..end {
-                let v = Self::col_dot_eta(k0, k1, x as u64, &eta0, &eta1);
-                acc.add_mul(v, eq_lo[x - start]);
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = start;
+            while off < end {
+                let len = TILE.min(end - off);
+                Self::fill_col_words(&aes, off, len, &mut wbuf);
+                for j in 0..len {
+                    let b = j * 4;
+                    let v = Self::col_dot_eta(wbuf[b], wbuf[b + 1], wbuf[b + 2], &eta0, &eta1);
+                    acc.add_mul(v, eq_lo[off + j - start]);
+                }
+                off += len;
             }
             acc.finalize().mul(eq_hi[hi])
         };
@@ -763,7 +755,7 @@ impl Kn2Level {
         let mut alpha_folded = [Q64Ext::ZERO; KN_OUT];
         #[cfg(target_arch = "x86_64")]
         let done_fused = if crate::arch::avx512::has_avx512_q64() {
-            let (k0, k1) = self.p2.keys();
+            let aes = self.p2.aes_key();
             let ep = Kn32x32::build_signed_eta_pair_table(eta, Q64Ext::ONE);
             let nt = num_threads();
             if self.m_blks >= 8 && nt > 1 {
@@ -778,8 +770,7 @@ impl Kn2Level {
                         tmp.fill(Q64Ext::ZERO);
                         unsafe {
                             crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                                k0,
-                                k1,
+                                &aes,
                                 j * KN_OUT,
                                 &ep,
                                 &mut tmp,
@@ -802,8 +793,7 @@ impl Kn2Level {
                     tmp.fill(Q64Ext::ZERO);
                     unsafe {
                         crate::arch::avx512::x86::kn_add_scaled_transpose_avx512(
-                            k0,
-                            k1,
+                            &aes,
                             j * KN_OUT,
                             &ep,
                             &mut tmp,
@@ -979,8 +969,7 @@ pub fn dot_eta_y_q36(eta: &[Q36Ext4], y: &[i64]) -> Q36Ext4 {
 
 impl Kn32x32 {
     #[inline(always)]
-    fn col_dot_eta_q36(k0: u64, k1: u64, x: u64, eta: &[[i64; 4]; KN_OUT]) -> Q36Ext4 {
-        let (mut w0, mut w1, mut w2) = Self::col_words(k0, k1, x);
+    fn col_dot_eta_q36(mut w0: u64, mut w1: u64, mut w2: u64, eta: &[[i64; 4]; KN_OUT]) -> Q36Ext4 {
         let mut s0 = 0i64;
         let mut s1 = 0i64;
         let mut s2 = 0i64;
@@ -1042,27 +1031,35 @@ impl Kn32x32 {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         let mut eta_t = [[0i64; 4]; KN_OUT];
         for i in 0..KN_OUT {
             let g = eta[i].mul(gamma);
             eta_t[i] = [g.c[0] as i64, g.c[1] as i64, g.c[2] as i64, g.c[3] as i64];
         }
+        const TILE: usize = 256;
+        let run_chunk = |base: usize, slice: &mut [Q36Ext4]| {
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = 0usize;
+            while off < slice.len() {
+                let len = TILE.min(slice.len() - off);
+                Self::fill_col_words(&aes, base + off, len, &mut wbuf);
+                for j in 0..len {
+                    let b = j * 4;
+                    let v = Self::col_dot_eta_q36(wbuf[b], wbuf[b + 1], wbuf[b + 2], &eta_t);
+                    slice[off + j] = slice[off + j].add(v);
+                }
+                off += len;
+            }
+        };
         if n >= 4096 && num_threads() > 1 {
             let nt = num_threads();
             let blk = n.div_ceil(nt);
             par_for_chunks_mut(&mut dst[..n], blk, |cid, slice| {
-                let base = cid * blk;
-                for (j, slot) in slice.iter_mut().enumerate() {
-                    let v = Self::col_dot_eta_q36(k0, k1, (base + j) as u64, &eta_t);
-                    *slot = slot.add(v);
-                }
+                run_chunk(cid * blk, slice);
             });
         } else {
-            for x in 0..n {
-                let v = Self::col_dot_eta_q36(k0, k1, x as u64, &eta_t);
-                dst[x] = dst[x].add(v);
-            }
+            run_chunk(0, &mut dst[..n]);
         }
     }
 
@@ -1070,7 +1067,7 @@ impl Kn32x32 {
     pub fn eval_transpose_at_q36(&self, eta: &[Q36Ext4], r: &[Q36Ext4]) -> Q36Ext4 {
         debug_assert_eq!(eta.len(), KN_OUT);
         let n = self.active_len;
-        let (k0, k1) = self.keys();
+        let aes = self.aes_key();
         let mu = r.len();
         let lo_bits = if n >= 4096 {
             (mu.saturating_sub(4)).min(10)
@@ -1091,13 +1088,22 @@ impl Kn32x32 {
                 eta[i].c[3] as i64,
             ];
         }
+        const TILE: usize = 256;
         let eval_block = |hi: usize| -> Q36Ext4 {
             let start = hi * lo_len;
             let end = (start + lo_len).min(n);
             let mut acc = Q36Ext4::ZERO;
-            for x in start..end {
-                let v = Self::col_dot_eta_q36(k0, k1, x as u64, &eta_t);
-                acc = acc.add(v.mul(eq_lo[x - start]));
+            let mut wbuf = [0u64; TILE * 4];
+            let mut off = start;
+            while off < end {
+                let len = TILE.min(end - off);
+                Self::fill_col_words(&aes, off, len, &mut wbuf);
+                for j in 0..len {
+                    let b = j * 4;
+                    let v = Self::col_dot_eta_q36(wbuf[b], wbuf[b + 1], wbuf[b + 2], &eta_t);
+                    acc = acc.add(v.mul(eq_lo[off + j - start]));
+                }
+                off += len;
             }
             acc.mul(eq_hi[hi])
         };

@@ -1,6 +1,7 @@
 //! Single-level 256-row dense $\mathrm{Bin}_1$ projection (`Bin1Proj256`) and L1-tiled transpose evaluators.
 
-use crate::config::{num_threads, par_for_chunks_mut, par_map_range};
+use crate::aes256::Aes256Key;
+use crate::config::{num_threads, par_for_chunks_mut, par_map_range, par_scope};
 use crate::field::q64::{Q64Ext, Q64ExtAcc, build_eq_table_q64_lsb};
 use crate::projections::bin1::{BIN1_MAX_NONCE, BIN1_NORM_SQ_NUM, BIN1_OUT, q_from_i128};
 use crate::projections::kane_nelson::checked_l2_norm_sq_i64;
@@ -10,8 +11,158 @@ use crate::ring::r64_q32::{
 use crate::ring::r64_q36::{R64_D, R64_SLOTS};
 use crate::transcript::Transcript;
 
+/// Pre-expanded AES-256-CTR stream key for `Bin1Proj256` mask expansion.
+///
+/// Each column `x` consumes 4 AES-256 blocks (`pair_idx in 0..4`, `lo = (x << 2) | pair_idx`,
+/// `hi = (BIN1_AES_DOMAIN << 16) | nonce`), producing all `8` `u64` words (`512` bits = `256`
+/// 2-bit $\mathrm{Bin}_1$ codes) with 100% bit utilization and $O(1)$ random access.
+#[derive(Clone, Copy, Debug)]
+pub struct Bin1StreamKey {
+    pub aes: Aes256Key,
+    pub nonce: u16,
+}
+
+impl Bin1StreamKey {
+    /// Expand a 256-bit Fiat–Shamir seed and resampling nonce into an AES-256-CTR stream key.
+    #[inline]
+    pub fn new(seed: [u8; 32], nonce: u16) -> Self {
+        Self {
+            aes: Aes256Key::new(seed),
+            nonce,
+        }
+    }
+
+    /// Generate all 8 `u64` words (`512` bits) for column `x`.
+    #[inline]
+    pub fn col_words(&self, x: usize) -> [u64; 8] {
+        self.aes.bin1_col_words(self.nonce, x)
+    }
+
+    /// Fill word pair `wi = 2 * pair_idx` (`wds0[0..len]`) and `wi = 2 * pair_idx + 1`
+    /// (`wds1[0..len]`) for columns `start .. start + len` (`pair_idx in 0..4`).
+    #[inline]
+    pub fn fill_word_pair(
+        &self,
+        pair_idx: usize,
+        start: usize,
+        len: usize,
+        wds0: &mut [u64],
+        wds1: &mut [u64],
+    ) {
+        self.aes
+            .fill_bin1_word_pair(self.nonce, pair_idx, start, len, wds0, wds1);
+    }
+}
+
+#[inline(always)]
+fn acc_bin1_word(loc_32: &mut [i64], mut wd: u64, v: i64) {
+    // Tiny 4-entry LUT for 2-bit Bin1 code: 00->0, 01->+v, 10->-v, 11->0 (zero muls!).
+    let lut4 = [0i64, v, -v, 0i64];
+    for slot in loc_32.iter_mut() {
+        *slot += lut4[(wd & 3) as usize];
+        wd >>= 2;
+    }
+}
+
+#[inline(always)]
+fn eval_byte_word_l1(
+    wi: usize,
+    len: usize,
+    wds: &[u64],
+    luts: &[[[i64; 4]; 256]],
+    acc: &mut [[i64; 4]],
+) {
+    // Half-pass A (32 KiB L1D)
+    let l0 = &luts[wi * 8];
+    let l1 = &luts[wi * 8 + 1];
+    let l2 = &luts[wi * 8 + 2];
+    let l3 = &luts[wi * 8 + 3];
+    for j in 0..len {
+        let wd = wds[j];
+        let a0 = l0[(wd & 0xFF) as usize];
+        let a1 = l1[((wd >> 8) & 0xFF) as usize];
+        let a2 = l2[((wd >> 16) & 0xFF) as usize];
+        let a3 = l3[((wd >> 24) & 0xFF) as usize];
+        let dst = &mut acc[j];
+        dst[0] += a0[0] + a1[0] + a2[0] + a3[0];
+        dst[1] += a0[1] + a1[1] + a2[1] + a3[1];
+        dst[2] += a0[2] + a1[2] + a2[2] + a3[2];
+        dst[3] += a0[3] + a1[3] + a2[3] + a3[3];
+    }
+    // Half-pass B (32 KiB L1D)
+    let l4 = &luts[wi * 8 + 4];
+    let l5 = &luts[wi * 8 + 5];
+    let l6 = &luts[wi * 8 + 6];
+    let l7 = &luts[wi * 8 + 7];
+    for j in 0..len {
+        let wd = wds[j];
+        let a4 = l4[((wd >> 32) & 0xFF) as usize];
+        let a5 = l5[((wd >> 40) & 0xFF) as usize];
+        let a6 = l6[((wd >> 48) & 0xFF) as usize];
+        let a7 = l7[(wd >> 56) as usize];
+        let dst = &mut acc[j];
+        dst[0] += a4[0] + a5[0] + a6[0] + a7[0];
+        dst[1] += a4[1] + a5[1] + a6[1] + a7[1];
+        dst[2] += a4[2] + a5[2] + a6[2] + a7[2];
+        dst[3] += a4[3] + a5[3] + a6[3] + a7[3];
+    }
+}
+
+#[inline(always)]
+fn eval_nibble_word_l1(
+    wi: usize,
+    len: usize,
+    wds: &[u64],
+    luts: &[[[i64; 4]; 16]],
+    acc: &mut [[i64; 4]],
+) {
+    let b = wi * 16;
+    let l0 = &luts[b];
+    let l1 = &luts[b + 1];
+    let l2 = &luts[b + 2];
+    let l3 = &luts[b + 3];
+    let l4 = &luts[b + 4];
+    let l5 = &luts[b + 5];
+    let l6 = &luts[b + 6];
+    let l7 = &luts[b + 7];
+    let l8 = &luts[b + 8];
+    let l9 = &luts[b + 9];
+    let l10 = &luts[b + 10];
+    let l11 = &luts[b + 11];
+    let l12 = &luts[b + 12];
+    let l13 = &luts[b + 13];
+    let l14 = &luts[b + 14];
+    let l15 = &luts[b + 15];
+    for j in 0..len {
+        let wd = wds[j];
+        let a0 = l0[(wd & 0xF) as usize];
+        let a1 = l1[((wd >> 4) & 0xF) as usize];
+        let a2 = l2[((wd >> 8) & 0xF) as usize];
+        let a3 = l3[((wd >> 12) & 0xF) as usize];
+        let a4 = l4[((wd >> 16) & 0xF) as usize];
+        let a5 = l5[((wd >> 20) & 0xF) as usize];
+        let a6 = l6[((wd >> 24) & 0xF) as usize];
+        let a7 = l7[((wd >> 28) & 0xF) as usize];
+        let a8 = l8[((wd >> 32) & 0xF) as usize];
+        let a9 = l9[((wd >> 36) & 0xF) as usize];
+        let a10 = l10[((wd >> 40) & 0xF) as usize];
+        let a11 = l11[((wd >> 44) & 0xF) as usize];
+        let a12 = l12[((wd >> 48) & 0xF) as usize];
+        let a13 = l13[((wd >> 52) & 0xF) as usize];
+        let a14 = l14[((wd >> 56) & 0xF) as usize];
+        let a15 = l15[(wd >> 60) as usize];
+        let dst = &mut acc[j];
+        for lane in 0..4 {
+            dst[lane] += (a0[lane] + a1[lane] + a2[lane] + a3[lane])
+                + (a4[lane] + a5[lane] + a6[lane] + a7[lane])
+                + (a8[lane] + a9[lane] + a10[lane] + a11[lane])
+                + (a12[lane] + a13[lane] + a14[lane] + a15[lane]);
+        }
+    }
+}
+
 /// Deterministic 256-row $\mathrm{Bin}_1$ projection matrix streamed on the fly from `(seed, nonce)`
-/// with zero heap matrix storage.
+/// via FIPS-197 AES-256-CTR with zero heap matrix storage.
 #[derive(Clone, Debug)]
 pub struct Bin1Proj256 {
     pub seed: [u8; 32],
@@ -20,22 +171,10 @@ pub struct Bin1Proj256 {
 }
 
 impl Bin1Proj256 {
-    #[inline(always)]
-    pub(crate) fn keys(&self) -> (u64, u64) {
-        let k0 = u64::from_le_bytes(self.seed[0..8].try_into().unwrap())
-            ^ u64::from_le_bytes(self.seed[24..32].try_into().unwrap())
-            ^ ((self.nonce as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let k1 = u64::from_le_bytes(self.seed[8..16].try_into().unwrap())
-            ^ u64::from_le_bytes(self.seed[16..24].try_into().unwrap())
-            ^ ((self.nonce as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        (k0, k1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn mix64(mut z: u64) -> u64 {
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    /// Expand `(self.seed, self.nonce)` into a reusable AES-256-CTR stream key.
+    #[inline]
+    pub fn stream_key(&self) -> Bin1StreamKey {
+        Bin1StreamKey::new(self.seed, self.nonce)
     }
 
     /// Checked verifier constructor rejecting `nonce > BIN1_MAX_NONCE`.
@@ -99,7 +238,7 @@ impl Bin1Proj256 {
     pub fn apply_i64(&self, w: &[i64]) -> Vec<i64> {
         let n = self.active_len;
         debug_assert!(w.len() >= n);
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         const CHUNK: usize = 8192;
         let n_chunks = n.div_ceil(CHUNK);
 
@@ -110,8 +249,7 @@ impl Bin1Proj256 {
                 let mut out_arr = [loc];
                 unsafe {
                     crate::arch::avx512::x86::avx512_bin1_apply_blocks(
-                        k0,
-                        k1,
+                        &key,
                         lo,
                         &[&w[lo..hi]],
                         &mut out_arr,
@@ -119,25 +257,38 @@ impl Bin1Proj256 {
                 }
                 return out_arr[0];
             }
-            let step = k1 | 1;
-            for x in lo..hi {
-                let v = w[x];
-                if v == 0 {
+            const TILE: usize = 256;
+            let mut wds0 = [0u64; TILE];
+            let mut wds1 = [0u64; TILE];
+            let sl = &w[lo..hi];
+            let mut off = 0usize;
+            while off < sl.len() {
+                let cur_len = TILE.min(sl.len() - off);
+                let tile = &sl[off..off + cur_len];
+                if tile.iter().all(|&v| v == 0) {
+                    off += cur_len;
                     continue;
                 }
-                // Tiny 4-entry LUT for 2-bit Bin1 code: 00->0, 01->+v, 10->-v, 11->0 (zero muls!).
-                let lut4 = [0i64, v, -v, 0i64];
-                let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                for wi in 0..8 {
-                    let mut wd = Self::mix64(cur);
-                    cur = cur.wrapping_add(step);
-                    let base = wi * 32;
-                    let dst = &mut loc[base..base + 32];
-                    for slot in dst.iter_mut() {
-                        *slot += lut4[(wd & 3) as usize];
-                        wd >>= 2;
+                for pair in 0..4 {
+                    key.fill_word_pair(
+                        pair,
+                        lo + off,
+                        cur_len,
+                        &mut wds0[..cur_len],
+                        &mut wds1[..cur_len],
+                    );
+                    let r0 = pair * 64;
+                    let r1 = r0 + 32;
+                    for j in 0..cur_len {
+                        let v = tile[j];
+                        if v == 0 {
+                            continue;
+                        }
+                        acc_bin1_word(&mut loc[r0..r0 + 32], wds0[j], v);
+                        acc_bin1_word(&mut loc[r1..r1 + 32], wds1[j], v);
                     }
                 }
+                off += cur_len;
             }
             loc
         };
@@ -201,49 +352,37 @@ impl Bin1Proj256 {
         luts
     }
 
-    /// Precompute all `8 × n` `mix64` hash words for `p1` once (amortized across all `m_blks` blocks
+    /// Precompute all `8 × n` AES-256-CTR words for `p1` once (amortized across all `m_blks` blocks
     /// in `Bin1Proj2Level::add_scaled_transpose_into_q64`).
     pub(crate) fn precompute_wds(&self, n: usize) -> [Vec<u64>; 8] {
-        let (k0, k1) = self.keys();
-        let step = k1 | 1;
-        let fill_word = |wi: usize| -> Vec<u64> {
-            let w_off = (wi as u64).wrapping_mul(step);
-            let mut out = vec![0u64; n];
-            let run_chunk = |base: usize, slice: &mut [u64]| {
-                #[cfg(target_arch = "x86_64")]
-                if crate::arch::avx512::has_avx512_q64() {
-                    unsafe {
-                        crate::arch::avx512::x86::avx512_bin1_fill_wds(
-                            k0,
-                            w_off,
-                            base,
-                            slice.len(),
-                            slice,
-                        );
-                    }
-                    return;
-                }
-                for (j, slot) in slice.iter_mut().enumerate() {
-                    let x = (base + j) as u64;
-                    let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-                    *slot = Self::mix64(cur);
-                }
-            };
-            if n >= 8192 && num_threads() > 1 {
-                let blk = n.div_ceil(num_threads()).max(1024);
-                par_for_chunks_mut(&mut out, blk, |cid, slice| run_chunk(cid * blk, slice));
-            } else {
-                run_chunk(0, &mut out);
-            }
-            out
-        };
+        let key = self.stream_key();
+        let mut wds: [Vec<u64>; 8] = std::array::from_fn(|_| vec![0u64; n]);
         if n >= 4096 && num_threads() > 1 {
-            let mut v = par_map_range(8, fill_word);
-            let mut it = v.drain(..);
-            std::array::from_fn(|_| it.next().unwrap())
+            let [w0, w1, w2, w3, w4, w5, w6, w7] = &mut wds;
+            let pairs: [(&mut [u64], &mut [u64]); 4] = [
+                (w0.as_mut_slice(), w1.as_mut_slice()),
+                (w2.as_mut_slice(), w3.as_mut_slice()),
+                (w4.as_mut_slice(), w5.as_mut_slice()),
+                (w6.as_mut_slice(), w7.as_mut_slice()),
+            ];
+            let blk = n.div_ceil((num_threads() / 4).max(1)).max(1024);
+            par_scope(|s| {
+                for (pair, (s0, s1)) in pairs.into_iter().enumerate() {
+                    for (cid, (c0, c1)) in s0.chunks_mut(blk).zip(s1.chunks_mut(blk)).enumerate() {
+                        let base = cid * blk;
+                        s.spawn(move || {
+                            key.fill_word_pair(pair, base, c0.len(), c0, c1);
+                        });
+                    }
+                }
+            });
         } else {
-            std::array::from_fn(fill_word)
+            for pair in 0..4 {
+                let (left, right) = wds.split_at_mut(2 * pair + 1);
+                key.fill_word_pair(pair, 0, n, &mut left[2 * pair], &mut right[0]);
+            }
         }
+        wds
     }
 
     /// Evaluate `(J^T eta)` block dots from precomputed `wds[8][len]` (`len <= 1024`) with zero hashing.
@@ -327,8 +466,7 @@ impl Bin1Proj256 {
     /// `64 KiB` total — zero L1 evictions and 8× faster table build than 8-bit!).
     #[inline]
     pub fn eval_block_dots_nibble_l1(
-        k0: u64,
-        k1: u64,
+        key: &Bin1StreamKey,
         start: usize,
         len: usize,
         luts: &[[[i64; 4]; 16]],
@@ -338,69 +476,22 @@ impl Bin1Proj256 {
         if crate::arch::avx512::has_avx512_q64() && len <= 1024 {
             unsafe {
                 crate::arch::avx512::x86::avx512_bin1_eval_block_dots_nibble_l1(
-                    k0, k1, start, len, luts, acc,
+                    key, start, len, luts, acc,
                 );
             }
             return;
         }
+        debug_assert!(len <= 1024 && acc.len() >= len);
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
-        let step = k1 | 1;
-        for wi in 0..8 {
-            let w_off = (wi as u64).wrapping_mul(step);
-            let b = wi * 16;
-            let l0 = &luts[b];
-            let l1 = &luts[b + 1];
-            let l2 = &luts[b + 2];
-            let l3 = &luts[b + 3];
-            let l4 = &luts[b + 4];
-            let l5 = &luts[b + 5];
-            let l6 = &luts[b + 6];
-            let l7 = &luts[b + 7];
-            let l8 = &luts[b + 8];
-            let l9 = &luts[b + 9];
-            let l10 = &luts[b + 10];
-            let l11 = &luts[b + 11];
-            let l12 = &luts[b + 12];
-            let l13 = &luts[b + 13];
-            let l14 = &luts[b + 14];
-            let l15 = &luts[b + 15];
-            for j in 0..len {
-                let x = (start + j) as u64;
-                let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-                let wd = Self::mix64(cur);
-                let a0 = l0[(wd & 0xF) as usize];
-                let a1 = l1[((wd >> 4) & 0xF) as usize];
-                let a2 = l2[((wd >> 8) & 0xF) as usize];
-                let a3 = l3[((wd >> 12) & 0xF) as usize];
-                let a4 = l4[((wd >> 16) & 0xF) as usize];
-                let a5 = l5[((wd >> 20) & 0xF) as usize];
-                let a6 = l6[((wd >> 24) & 0xF) as usize];
-                let a7 = l7[((wd >> 28) & 0xF) as usize];
-                let a8 = l8[((wd >> 32) & 0xF) as usize];
-                let a9 = l9[((wd >> 36) & 0xF) as usize];
-                let a10 = l10[((wd >> 40) & 0xF) as usize];
-                let a11 = l11[((wd >> 44) & 0xF) as usize];
-                let a12 = l12[((wd >> 48) & 0xF) as usize];
-                let a13 = l13[((wd >> 52) & 0xF) as usize];
-                let a14 = l14[((wd >> 56) & 0xF) as usize];
-                let a15 = l15[(wd >> 60) as usize];
-                let dst = &mut acc[j];
-                for lane in 0..4 {
-                    dst[lane] += (a0[lane] + a1[lane] + a2[lane] + a3[lane])
-                        + (a4[lane] + a5[lane] + a6[lane] + a7[lane])
-                        + (a8[lane] + a9[lane] + a10[lane] + a11[lane])
-                        + (a12[lane] + a13[lane] + a14[lane] + a15[lane]);
-                }
-            }
+        let mut wds0 = [0u64; 1024];
+        let mut wds1 = [0u64; 1024];
+        for pair in 0..4 {
+            key.fill_word_pair(pair, start, len, &mut wds0[..len], &mut wds1[..len]);
+            eval_nibble_word_l1(2 * pair, len, &wds0[..len], luts, acc);
+            eval_nibble_word_l1(2 * pair + 1, len, &wds1[..len], luts, acc);
         }
-    }
-
-    /// Expose deterministic `(k0, k1)` stream keys for fused `Bin1` + limb evaluators.
-    #[inline(always)]
-    pub fn stream_keys(&self) -> (u64, u64) {
-        self.keys()
     }
 
     /// Precompute 64 4-row (8-bit, 256-entry) byte-LUTs (`512 KiB`) for large-`N` `Bin1` projections.
@@ -411,22 +502,20 @@ impl Bin1Proj256 {
     /// Public wrapper for word-outer 8-bit byte-LUT block evaluation.
     #[inline]
     pub fn eval_block_dots_l1_pub(
-        k0: u64,
-        k1: u64,
+        key: &Bin1StreamKey,
         start: usize,
         len: usize,
         luts: &[[[i64; 4]; 256]],
         acc: &mut [[i64; 4]],
     ) {
-        Self::eval_block_dots_l1(k0, k1, start, len, luts, acc);
+        Self::eval_block_dots_l1(key, start, len, luts, acc);
     }
 
     /// Word-outer L1-resident block evaluation of `(J^T eta)[start..end]` using `4` byte-LUTs (`32 KiB`)
-    /// per half-pass (100% L1D-resident on Zen 5 & Apple Silicon!), with AVX-512 8-wide `mix64` + 256-bit SIMD!
+    /// per half-pass (100% L1D-resident on Zen 5 & Apple Silicon!), backed by hardware AES-256-CTR.
     #[inline]
     fn eval_block_dots_l1(
-        k0: u64,
-        k1: u64,
+        key: &Bin1StreamKey,
         start: usize,
         len: usize,
         luts: &[[[i64; 4]; 256]],
@@ -436,57 +525,21 @@ impl Bin1Proj256 {
         if crate::arch::avx512::has_avx512_q64() && len <= 1024 {
             unsafe {
                 crate::arch::avx512::x86::avx512_bin1_eval_block_dots_l1(
-                    k0, k1, start, len, luts, acc,
+                    key, start, len, luts, acc,
                 );
             }
             return;
         }
+        debug_assert!(len <= 1024 && acc.len() >= len);
         for slot in &mut acc[..len] {
             *slot = [0; 4];
         }
-        let step = k1 | 1;
-        let mut wds = [0u64; 1024];
-        for wi in 0..8 {
-            let w_off = (wi as u64).wrapping_mul(step);
-            for j in 0..len {
-                let x = (start + j) as u64;
-                let cur = (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0).wrapping_add(w_off);
-                wds[j] = Self::mix64(cur);
-            }
-            // Half-pass A (32 KiB L1D)
-            let l0 = &luts[wi * 8];
-            let l1 = &luts[wi * 8 + 1];
-            let l2 = &luts[wi * 8 + 2];
-            let l3 = &luts[wi * 8 + 3];
-            for j in 0..len {
-                let wd = wds[j];
-                let a0 = l0[(wd & 0xFF) as usize];
-                let a1 = l1[((wd >> 8) & 0xFF) as usize];
-                let a2 = l2[((wd >> 16) & 0xFF) as usize];
-                let a3 = l3[((wd >> 24) & 0xFF) as usize];
-                let dst = &mut acc[j];
-                dst[0] += a0[0] + a1[0] + a2[0] + a3[0];
-                dst[1] += a0[1] + a1[1] + a2[1] + a3[1];
-                dst[2] += a0[2] + a1[2] + a2[2] + a3[2];
-                dst[3] += a0[3] + a1[3] + a2[3] + a3[3];
-            }
-            // Half-pass B (32 KiB L1D)
-            let l4 = &luts[wi * 8 + 4];
-            let l5 = &luts[wi * 8 + 5];
-            let l6 = &luts[wi * 8 + 6];
-            let l7 = &luts[wi * 8 + 7];
-            for j in 0..len {
-                let wd = wds[j];
-                let a4 = l4[((wd >> 32) & 0xFF) as usize];
-                let a5 = l5[((wd >> 40) & 0xFF) as usize];
-                let a6 = l6[((wd >> 48) & 0xFF) as usize];
-                let a7 = l7[(wd >> 56) as usize];
-                let dst = &mut acc[j];
-                dst[0] += a4[0] + a5[0] + a6[0] + a7[0];
-                dst[1] += a4[1] + a5[1] + a6[1] + a7[1];
-                dst[2] += a4[2] + a5[2] + a6[2] + a7[2];
-                dst[3] += a4[3] + a5[3] + a6[3] + a7[3];
-            }
+        let mut wds0 = [0u64; 1024];
+        let mut wds1 = [0u64; 1024];
+        for pair in 0..4 {
+            key.fill_word_pair(pair, start, len, &mut wds0[..len], &mut wds1[..len]);
+            eval_byte_word_l1(2 * pair, len, &wds0[..len], luts, acc);
+            eval_byte_word_l1(2 * pair + 1, len, &wds1[..len], luts, acc);
         }
     }
 
@@ -500,7 +553,7 @@ impl Bin1Proj256 {
         debug_assert_eq!(eta.len(), BIN1_OUT);
         let n = self.active_len;
         debug_assert!(dst.len() >= n);
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
             let g = eta[i].mul(gamma);
@@ -513,7 +566,7 @@ impl Bin1Proj256 {
             let mut off = 0usize;
             while off < slice.len() {
                 let len = TILE.min(slice.len() - off);
-                Self::eval_block_dots_l1(k0, k1, base + off, len, &luts, &mut acc);
+                Self::eval_block_dots_l1(&key, base + off, len, &luts, &mut acc);
                 for j in 0..len {
                     let s = acc[j];
                     let v = Q32Ext4 {
@@ -544,7 +597,7 @@ impl Bin1Proj256 {
     pub fn eval_transpose_at_q32(&self, eta: &[Q32Ext4], r: &[Q32Ext4]) -> Q32Ext4 {
         debug_assert_eq!(eta.len(), BIN1_OUT);
         let n = self.active_len;
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mu = r.len();
         let lo_bits = if n >= 4096 {
             (mu.saturating_sub(4)).min(8)
@@ -570,7 +623,7 @@ impl Bin1Proj256 {
             let start = hi * lo_len;
             let len = lo_len.min(n - start);
             let mut acc_buf = [[0i64; 4]; 256];
-            Self::eval_block_dots_l1(k0, k1, start, len, &luts, &mut acc_buf);
+            Self::eval_block_dots_l1(&key, start, len, &luts, &mut acc_buf);
             let mut acc = Q32Ext4::ZERO;
             for j in 0..len {
                 let s = acc_buf[j];
@@ -615,15 +668,14 @@ impl Bin1Proj256 {
     /// Serial helper: compute `y = J * w in Z^{256}` on a compact `i16` slice.
     pub fn apply_i16_serial(&self, w: &[i16]) -> [i64; BIN1_OUT] {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut loc = [0i64; BIN1_OUT];
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             let mut out_arr = [loc];
             unsafe {
                 crate::arch::avx512::x86::avx512_bin1_apply_blocks_i16(
-                    k0,
-                    k1,
+                    &key,
                     0,
                     &[&w[..n]],
                     &mut out_arr,
@@ -631,24 +683,37 @@ impl Bin1Proj256 {
             }
             return out_arr[0];
         }
-        let step = k1 | 1;
-        for x in 0..n {
-            let v = w[x] as i64;
-            if v == 0 {
+        const TILE: usize = 256;
+        let mut wds0 = [0u64; TILE];
+        let mut wds1 = [0u64; TILE];
+        let mut off = 0usize;
+        while off < n {
+            let cur_len = TILE.min(n - off);
+            let tile = &w[off..off + cur_len];
+            if tile.iter().all(|&v| v == 0) {
+                off += cur_len;
                 continue;
             }
-            let lut4 = [0i64, v, -v, 0i64];
-            let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-            for wi in 0..8 {
-                let mut wd = Self::mix64(cur);
-                cur = cur.wrapping_add(step);
-                let base = wi * 32;
-                let dst = &mut loc[base..base + 32];
-                for slot in dst.iter_mut() {
-                    *slot += lut4[(wd & 3) as usize];
-                    wd >>= 2;
+            for pair in 0..4 {
+                key.fill_word_pair(
+                    pair,
+                    off,
+                    cur_len,
+                    &mut wds0[..cur_len],
+                    &mut wds1[..cur_len],
+                );
+                let r0 = pair * 64;
+                let r1 = r0 + 32;
+                for j in 0..cur_len {
+                    let v = tile[j] as i64;
+                    if v == 0 {
+                        continue;
+                    }
+                    acc_bin1_word(&mut loc[r0..r0 + 32], wds0[j], v);
+                    acc_bin1_word(&mut loc[r1..r1 + 32], wds1[j], v);
                 }
             }
+            off += cur_len;
         }
         loc
     }
@@ -656,15 +721,14 @@ impl Bin1Proj256 {
     /// Serial helper: compute `y = J * w in Z^{256}` on a single thread (used inside `Bin1Proj2Level`).
     pub fn apply_i64_serial(&self, w: &[i64]) -> [i64; BIN1_OUT] {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut loc = [0i64; BIN1_OUT];
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             let mut out_arr = [loc];
             unsafe {
                 crate::arch::avx512::x86::avx512_bin1_apply_blocks(
-                    k0,
-                    k1,
+                    &key,
                     0,
                     &[&w[..n]],
                     &mut out_arr,
@@ -672,24 +736,37 @@ impl Bin1Proj256 {
             }
             return out_arr[0];
         }
-        let step = k1 | 1;
-        for x in 0..n {
-            let v = w[x];
-            if v == 0 {
+        const TILE: usize = 256;
+        let mut wds0 = [0u64; TILE];
+        let mut wds1 = [0u64; TILE];
+        let mut off = 0usize;
+        while off < n {
+            let cur_len = TILE.min(n - off);
+            let tile = &w[off..off + cur_len];
+            if tile.iter().all(|&v| v == 0) {
+                off += cur_len;
                 continue;
             }
-            let lut4 = [0i64, v, -v, 0i64];
-            let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-            for wi in 0..8 {
-                let mut wd = Self::mix64(cur);
-                cur = cur.wrapping_add(step);
-                let base = wi * 32;
-                let dst = &mut loc[base..base + 32];
-                for slot in dst.iter_mut() {
-                    *slot += lut4[(wd & 3) as usize];
-                    wd >>= 2;
+            for pair in 0..4 {
+                key.fill_word_pair(
+                    pair,
+                    off,
+                    cur_len,
+                    &mut wds0[..cur_len],
+                    &mut wds1[..cur_len],
+                );
+                let r0 = pair * 64;
+                let r1 = r0 + 32;
+                for j in 0..cur_len {
+                    let v = tile[j];
+                    if v == 0 {
+                        continue;
+                    }
+                    acc_bin1_word(&mut loc[r0..r0 + 32], wds0[j], v);
+                    acc_bin1_word(&mut loc[r1..r1 + 32], wds1[j], v);
                 }
             }
+            off += cur_len;
         }
         loc
     }
@@ -697,15 +774,14 @@ impl Bin1Proj256 {
     /// Serial helper: compute `y = J * w in Z^{256}` on a compact `i8` slice.
     pub fn apply_i8_serial(&self, w: &[i8]) -> [i64; BIN1_OUT] {
         let n = self.active_len.min(w.len());
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut loc = [0i64; BIN1_OUT];
         #[cfg(target_arch = "x86_64")]
         if crate::arch::avx512::has_avx512_q64() {
             let mut out_arr = [loc];
             unsafe {
                 crate::arch::avx512::x86::avx512_bin1_apply_blocks_i8(
-                    k0,
-                    k1,
+                    &key,
                     0,
                     &[&w[..n]],
                     &mut out_arr,
@@ -713,24 +789,37 @@ impl Bin1Proj256 {
             }
             return out_arr[0];
         }
-        let step = k1 | 1;
-        for (x, &vs) in w[..n].iter().enumerate() {
-            let v = vs as i64;
-            if v == 0 {
+        const TILE: usize = 256;
+        let mut wds0 = [0u64; TILE];
+        let mut wds1 = [0u64; TILE];
+        let mut off = 0usize;
+        while off < n {
+            let cur_len = TILE.min(n - off);
+            let tile = &w[off..off + cur_len];
+            if tile.iter().all(|&v| v == 0) {
+                off += cur_len;
                 continue;
             }
-            let lut4 = [0i64, v, -v, 0i64];
-            let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-            for wi in 0..8 {
-                let mut wd = Self::mix64(cur);
-                cur = cur.wrapping_add(step);
-                let base = wi * 32;
-                let dst = &mut loc[base..base + 32];
-                for slot in dst.iter_mut() {
-                    *slot += lut4[(wd & 3) as usize];
-                    wd >>= 2;
+            for pair in 0..4 {
+                key.fill_word_pair(
+                    pair,
+                    off,
+                    cur_len,
+                    &mut wds0[..cur_len],
+                    &mut wds1[..cur_len],
+                );
+                let r0 = pair * 64;
+                let r1 = r0 + 32;
+                for j in 0..cur_len {
+                    let v = tile[j] as i64;
+                    if v == 0 {
+                        continue;
+                    }
+                    acc_bin1_word(&mut loc[r0..r0 + 32], wds0[j], v);
+                    acc_bin1_word(&mut loc[r1..r1 + 32], wds1[j], v);
                 }
             }
+            off += cur_len;
         }
         loc
     }
@@ -767,7 +856,7 @@ impl Bin1Proj256 {
         gamma: Q64Ext,
     ) {
         let n = self.active_len.min(dst.len());
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let eta_t = Self::split_q64_eta_limbs(eta, gamma);
         const TILE: usize = 256;
         let mut acc = [[0i64; 4]; TILE];
@@ -776,7 +865,7 @@ impl Bin1Proj256 {
             let mut off = 0usize;
             while off < n {
                 let len = TILE.min(n - off);
-                Self::eval_block_dots_l1(k0, k1, off, len, &luts, &mut acc);
+                Self::eval_block_dots_l1(&key, off, len, &luts, &mut acc);
                 for j in 0..len {
                     dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                 }
@@ -787,7 +876,7 @@ impl Bin1Proj256 {
             let mut off = 0usize;
             while off < n {
                 let len = TILE.min(n - off);
-                Self::eval_block_dots_nibble_l1(k0, k1, off, len, &luts, &mut acc);
+                Self::eval_block_dots_nibble_l1(&key, off, len, &luts, &mut acc);
                 for j in 0..len {
                     dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                 }
@@ -798,7 +887,7 @@ impl Bin1Proj256 {
 
     pub fn add_scaled_transpose_into_q64(&self, dst: &mut [Q64Ext], eta: &[Q64Ext], gamma: Q64Ext) {
         let n = self.active_len.min(dst.len());
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let eta_t = Self::split_q64_eta_limbs(eta, gamma);
         const TILE: usize = 256;
         if n >= 2048 {
@@ -808,7 +897,7 @@ impl Bin1Proj256 {
                 let mut off = 0usize;
                 while off < slice.len() {
                     let len = TILE.min(slice.len() - off);
-                    Self::eval_block_dots_l1(k0, k1, base + off, len, &luts, &mut acc);
+                    Self::eval_block_dots_l1(&key, base + off, len, &luts, &mut acc);
                     for j in 0..len {
                         slice[off + j] = slice[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                     }
@@ -828,7 +917,7 @@ impl Bin1Proj256 {
             let mut off = 0usize;
             while off < n {
                 let len = TILE.min(n - off);
-                Self::eval_block_dots_nibble_l1(k0, k1, off, len, &luts, &mut acc);
+                Self::eval_block_dots_nibble_l1(&key, off, len, &luts, &mut acc);
                 for j in 0..len {
                     dst[off + j] = dst[off + j].add(Self::recombine_q64_from_limbs(acc[j]));
                 }
@@ -846,7 +935,7 @@ impl Bin1Proj256 {
     ) -> [Q64Ext; BIN1_OUT] {
         let m_blks = eq_blk.len();
         let n = self.active_len.min(m_blks * BIN1_OUT);
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let eta_t = Self::split_q64_eta_limbs(eta, Q64Ext::ONE);
         let use_byte = n >= 2048;
         let byte_luts = if use_byte {
@@ -870,9 +959,9 @@ impl Bin1Proj256 {
                 }
                 let len = BIN1_OUT.min(n - start);
                 if use_byte {
-                    Self::eval_block_dots_l1(k0, k1, start, len, &byte_luts, &mut acc_buf);
+                    Self::eval_block_dots_l1(&key, start, len, &byte_luts, &mut acc_buf);
                 } else {
-                    Self::eval_block_dots_nibble_l1(k0, k1, start, len, &nibble_luts, &mut acc_buf);
+                    Self::eval_block_dots_nibble_l1(&key, start, len, &nibble_luts, &mut acc_buf);
                 }
                 let ej = eq_blk[j];
                 for row in 0..len {
@@ -908,7 +997,7 @@ impl Bin1Proj256 {
 
     pub fn eval_transpose_at_q64(&self, eta: &[Q64Ext], r: &[Q64Ext]) -> Q64Ext {
         let n = self.active_len;
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mu = r.len();
         let lo_bits = if n >= 4096 {
             (mu.saturating_sub(4)).min(8)
@@ -936,9 +1025,9 @@ impl Bin1Proj256 {
             let len = lo_len.min(n - start);
             let mut acc_buf = [[0i64; 4]; 256];
             if use_byte {
-                Self::eval_block_dots_l1(k0, k1, start, len, &byte_luts, &mut acc_buf);
+                Self::eval_block_dots_l1(&key, start, len, &byte_luts, &mut acc_buf);
             } else {
-                Self::eval_block_dots_nibble_l1(k0, k1, start, len, &nibble_luts, &mut acc_buf);
+                Self::eval_block_dots_nibble_l1(&key, start, len, &nibble_luts, &mut acc_buf);
             }
             let mut acc = Q64ExtAcc::ZERO;
             for j in 0..len {
@@ -976,7 +1065,7 @@ impl Bin1Proj256 {
     /// the exact L1 byte-LUT, returning `Vec<[u32; 4]>` of length `active_len` (for 8-slot Ring-CRT lifts!).
     pub fn transpose_4base_q32(&self, eta4: &[[u32; BIN1_OUT]; 4]) -> Vec<[u32; 4]> {
         let n = self.active_len;
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
             eta_t[i] = [
@@ -994,7 +1083,7 @@ impl Bin1Proj256 {
             let mut off = 0usize;
             while off < slice.len() {
                 let len = TILE.min(slice.len() - off);
-                Self::eval_block_dots_l1(k0, k1, base + off, len, &luts, &mut acc);
+                Self::eval_block_dots_l1(&key, base + off, len, &luts, &mut acc);
                 for j in 0..len {
                     let s = acc[j];
                     slice[off + j] = [
@@ -1046,7 +1135,7 @@ impl Bin1Proj256 {
             }
         }
 
-        let (k0, k1) = self.keys();
+        let key = self.stream_key();
         let mut eta_t = [[0i64; 4]; BIN1_OUT];
         for i in 0..BIN1_OUT {
             eta_t[i] = [
@@ -1081,22 +1170,14 @@ impl Bin1Proj256 {
                     let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                     if use_nibble {
                         Self::eval_block_dots_nibble_l1(
-                            k0,
-                            k1,
+                            &key,
                             start_sc,
                             len_sc,
                             &nib_luts,
                             &mut dot_buf,
                         );
                     } else {
-                        Self::eval_block_dots_l1(
-                            k0,
-                            k1,
-                            start_sc,
-                            len_sc,
-                            &byte_luts,
-                            &mut dot_buf,
-                        );
+                        Self::eval_block_dots_l1(&key, start_sc, len_sc, &byte_luts, &mut dot_buf);
                     }
                     for bp in 0..batch_p {
                         let off = bp * R64_D;
@@ -1137,15 +1218,14 @@ impl Bin1Proj256 {
                 let len_sc = (batch_p * R64_D).min(n_scalars - start_sc);
                 if use_nibble {
                     Self::eval_block_dots_nibble_l1(
-                        k0,
-                        k1,
+                        &key,
                         start_sc,
                         len_sc,
                         &nib_luts,
                         &mut dot_buf,
                     );
                 } else {
-                    Self::eval_block_dots_l1(k0, k1, start_sc, len_sc, &byte_luts, &mut dot_buf);
+                    Self::eval_block_dots_l1(&key, start_sc, len_sc, &byte_luts, &mut dot_buf);
                 }
                 for bp in 0..batch_p {
                     let eqk = eq_poly[p + bp];

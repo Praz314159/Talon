@@ -9,6 +9,7 @@
 //! - **Wire & Transcript ([`wire`], [`transcript`]):** Canonical bit-packed binary codecs and FIPS-202 SHAKE256 Fiat–Shamir.
 
 pub mod aes128;
+pub mod aes256;
 pub mod arch;
 pub mod config;
 pub mod error;

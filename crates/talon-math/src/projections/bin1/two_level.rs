@@ -168,8 +168,7 @@ impl Bin1Proj2Level {
         } else {
             8usize
         };
-        let (k0, k1) = self.p1.keys();
-        let step = k1 | 1;
+        let key = self.p1.stream_key();
         let n_in = self.n_in;
         let n_groups = self.m_blks.div_ceil(b_grp);
 
@@ -196,8 +195,7 @@ impl Bin1Proj2Level {
                     let mut full_out = vec![[0i64; BIN1_OUT]; full_slices.len()];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks_i8(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &full_slices,
                             &mut full_out,
@@ -209,8 +207,7 @@ impl Bin1Proj2Level {
                     let mut p_out = [[0i64; BIN1_OUT]; 1];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks_i8(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &[p_sl],
                             &mut p_out,
@@ -230,27 +227,51 @@ impl Bin1Proj2Level {
                 });
                 let mut acc = [[0i64; B_FALLBACK]; BIN1_OUT];
                 let zero = [0i64; B_FALLBACK];
-                for x in 0..n_in {
-                    let vs: [i64; B_FALLBACK] = std::array::from_fn(|k| ptrs[k][x] as i64);
-                    if vs == zero {
-                        continue;
-                    }
-                    let neg_vs: [i64; B_FALLBACK] = std::array::from_fn(|k| -vs[k]);
-                    let lut: [[i64; B_FALLBACK]; 4] = [zero, vs, neg_vs, zero];
-                    let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                    for wi in 0..8 {
-                        let mut wd = Bin1Proj256::mix64(cur);
-                        cur = cur.wrapping_add(step);
-                        let base = wi * 32;
-                        for r in base..base + 32 {
-                            let add = &lut[(wd & 3) as usize];
-                            let dst = &mut acc[r];
-                            for k in 0..B_FALLBACK {
-                                dst[k] += add[k];
+                const TILE: usize = 256;
+                let mut wds0 = [0u64; TILE];
+                let mut wds1 = [0u64; TILE];
+                let mut off = 0usize;
+                while off < n_in {
+                    let cur_len = TILE.min(n_in - off);
+                    for pair in 0..4 {
+                        key.fill_word_pair(
+                            pair,
+                            off,
+                            cur_len,
+                            &mut wds0[..cur_len],
+                            &mut wds1[..cur_len],
+                        );
+                        let r0 = pair * 64;
+                        let r1 = r0 + 32;
+                        for j in 0..cur_len {
+                            let x = off + j;
+                            let vs: [i64; B_FALLBACK] = std::array::from_fn(|k| ptrs[k][x] as i64);
+                            if vs == zero {
+                                continue;
                             }
-                            wd >>= 2;
+                            let neg_vs: [i64; B_FALLBACK] = std::array::from_fn(|k| -vs[k]);
+                            let lut: [[i64; B_FALLBACK]; 4] = [zero, vs, neg_vs, zero];
+                            let mut wd = wds0[j];
+                            for r in r0..r0 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B_FALLBACK {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
+                            let mut wd = wds1[j];
+                            for r in r1..r1 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B_FALLBACK {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
                         }
                     }
+                    off += cur_len;
                 }
                 let mut out = vec![[0i64; BIN1_OUT]; B_FALLBACK];
                 for r in 0..BIN1_OUT {
@@ -344,8 +365,7 @@ impl Bin1Proj2Level {
     /// returning `(y, z_blocks)` where `z_blocks[j] = J_1 w_j`.
     pub fn apply_i16_with_z(&self, w: &[i16]) -> (Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         const B: usize = 8;
-        let (k0, k1) = self.p1.keys();
-        let step = k1 | 1;
+        let key = self.p1.stream_key();
         let n_in = self.n_in;
         let n_groups = self.m_blks.div_ceil(B);
 
@@ -372,8 +392,7 @@ impl Bin1Proj2Level {
                     let mut full_out = vec![[0i64; BIN1_OUT]; full_slices.len()];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks_i16(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &full_slices,
                             &mut full_out,
@@ -385,8 +404,7 @@ impl Bin1Proj2Level {
                     let mut p_out = [[0i64; BIN1_OUT]; 1];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks_i16(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &[p_sl],
                             &mut p_out,
@@ -406,27 +424,51 @@ impl Bin1Proj2Level {
                 });
                 let mut acc = [[0i64; B]; BIN1_OUT];
                 let zero = [0i64; B];
-                for x in 0..n_in {
-                    let vs: [i64; B] = std::array::from_fn(|k| ptrs[k][x] as i64);
-                    if vs == zero {
-                        continue;
-                    }
-                    let neg_vs: [i64; B] = std::array::from_fn(|k| -vs[k]);
-                    let lut: [[i64; B]; 4] = [zero, vs, neg_vs, zero];
-                    let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                    for wi in 0..8 {
-                        let mut wd = Bin1Proj256::mix64(cur);
-                        cur = cur.wrapping_add(step);
-                        let base = wi * 32;
-                        for r in base..base + 32 {
-                            let add = &lut[(wd & 3) as usize];
-                            let dst = &mut acc[r];
-                            for k in 0..B {
-                                dst[k] += add[k];
+                const TILE: usize = 256;
+                let mut wds0 = [0u64; TILE];
+                let mut wds1 = [0u64; TILE];
+                let mut off = 0usize;
+                while off < n_in {
+                    let cur_len = TILE.min(n_in - off);
+                    for pair in 0..4 {
+                        key.fill_word_pair(
+                            pair,
+                            off,
+                            cur_len,
+                            &mut wds0[..cur_len],
+                            &mut wds1[..cur_len],
+                        );
+                        let r0 = pair * 64;
+                        let r1 = r0 + 32;
+                        for j in 0..cur_len {
+                            let x = off + j;
+                            let vs: [i64; B] = std::array::from_fn(|k| ptrs[k][x] as i64);
+                            if vs == zero {
+                                continue;
                             }
-                            wd >>= 2;
+                            let neg_vs: [i64; B] = std::array::from_fn(|k| -vs[k]);
+                            let lut: [[i64; B]; 4] = [zero, vs, neg_vs, zero];
+                            let mut wd = wds0[j];
+                            for r in r0..r0 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
+                            let mut wd = wds1[j];
+                            for r in r1..r1 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
                         }
                     }
+                    off += cur_len;
                 }
                 let mut out = vec![[0i64; BIN1_OUT]; B];
                 for r in 0..BIN1_OUT {
@@ -463,11 +505,10 @@ impl Bin1Proj2Level {
     }
 
     /// Compute `y = J_2 (I_m \otimes J_1) w` and return `(y, z_blocks)` where `z_blocks[j] = J_1 w_j`.
-    /// Batches `B = 8` blocks per shared `mix64` hash for 8× fewer PRNG calls and SIMD vectorization!
+    /// Batches `B = 8` blocks per shared AES-256-CTR mask for 8× fewer PRG calls and SIMD vectorization!
     pub fn apply_i64_with_z(&self, w: &[i64]) -> (Vec<i64>, Vec<[i64; BIN1_OUT]>) {
         const B: usize = 8;
-        let (k0, k1) = self.p1.keys();
-        let step = k1 | 1;
+        let key = self.p1.stream_key();
         let n_in = self.n_in;
         let n_groups = self.m_blks.div_ceil(B);
 
@@ -494,8 +535,7 @@ impl Bin1Proj2Level {
                     let mut full_out = vec![[0i64; BIN1_OUT]; full_slices.len()];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &full_slices,
                             &mut full_out,
@@ -507,8 +547,7 @@ impl Bin1Proj2Level {
                     let mut p_out = [[0i64; BIN1_OUT]; 1];
                     unsafe {
                         crate::arch::avx512::x86::avx512_bin1_apply_blocks(
-                            k0,
-                            k1,
+                            &key,
                             0,
                             &[p_sl],
                             &mut p_out,
@@ -528,27 +567,51 @@ impl Bin1Proj2Level {
                 });
                 let mut acc = [[0i64; B]; BIN1_OUT];
                 let zero = [0i64; B];
-                for x in 0..n_in {
-                    let vs: [i64; B] = std::array::from_fn(|k| ptrs[k][x]);
-                    if vs == zero {
-                        continue;
-                    }
-                    let neg_vs: [i64; B] = std::array::from_fn(|k| -vs[k]);
-                    let lut: [[i64; B]; 4] = [zero, vs, neg_vs, zero];
-                    let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                    for wi in 0..8 {
-                        let mut wd = Bin1Proj256::mix64(cur);
-                        cur = cur.wrapping_add(step);
-                        let base = wi * 32;
-                        for r in base..base + 32 {
-                            let add = &lut[(wd & 3) as usize];
-                            let dst = &mut acc[r];
-                            for k in 0..B {
-                                dst[k] += add[k];
+                const TILE: usize = 256;
+                let mut wds0 = [0u64; TILE];
+                let mut wds1 = [0u64; TILE];
+                let mut off = 0usize;
+                while off < n_in {
+                    let cur_len = TILE.min(n_in - off);
+                    for pair in 0..4 {
+                        key.fill_word_pair(
+                            pair,
+                            off,
+                            cur_len,
+                            &mut wds0[..cur_len],
+                            &mut wds1[..cur_len],
+                        );
+                        let r0 = pair * 64;
+                        let r1 = r0 + 32;
+                        for j in 0..cur_len {
+                            let x = off + j;
+                            let vs: [i64; B] = std::array::from_fn(|k| ptrs[k][x]);
+                            if vs == zero {
+                                continue;
                             }
-                            wd >>= 2;
+                            let neg_vs: [i64; B] = std::array::from_fn(|k| -vs[k]);
+                            let lut: [[i64; B]; 4] = [zero, vs, neg_vs, zero];
+                            let mut wd = wds0[j];
+                            for r in r0..r0 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
+                            let mut wd = wds1[j];
+                            for r in r1..r1 + 32 {
+                                let add = &lut[(wd & 3) as usize];
+                                let dst = &mut acc[r];
+                                for k in 0..B {
+                                    dst[k] += add[k];
+                                }
+                                wd >>= 2;
+                            }
                         }
                     }
+                    off += cur_len;
                 }
                 let mut out = vec![[0i64; BIN1_OUT]; B];
                 for r in 0..BIN1_OUT {
@@ -602,8 +665,8 @@ impl Bin1Proj2Level {
             });
             return;
         }
-        // Precompute `p1`'s `8 × n_in` hash words ONCE across all `m_blks` blocks (eliminates
-        // `m_blks - 1` redundant passes of SplitMix64 hashing!) and reuse one 512 KiB LUT buffer
+        // Precompute `p1`'s `8 × n_in` AES-256-CTR words ONCE across all `m_blks` blocks (eliminates
+        // `m_blks - 1` redundant passes of mask expansion!) and reuse one 512 KiB LUT buffer
         // per worker thread (eliminates `m_blks` × 512 KiB heap allocation churn!).
         let wds_p1 = self.p1.precompute_wds(self.n_in);
         let nt = num_threads().min(self.m_blks).max(1);
