@@ -1047,44 +1047,32 @@ pub unsafe fn adj_t_8cols_avx512(
 //    + 128-bit zero-gather loads + 128-bit carry-add -> ONE reduction per 32 blocks!
 // =========================================================================
 
-/// Compute 8 consecutive KN column dot products `(Pi^T eta)[x .. x+8]` using 4-column
+/// Compute 8 consecutive KN column dot products `(Pi^T eta)[x .. x+8]` from pre-expanded
+/// AES-256-CTR column words (`words[4*c .. 4*c+3]` for `c in 0..8`) using 4-column
 /// 128-bit interleaved loads (`_mm_loadu_si128` -> ZMM, ZERO `vpgatherqq` microcode stalls!)
 /// + 512-bit carry-count accumulation (`2.5x` faster on AMD Zen 5!).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn kn_col8_dot_eta_x8(
-    k0: u64,
-    k1: u64,
-    x_base: u64,
-    eta_pair_ptr: *const __m128i,
-) -> (__m512i, __m512i) {
-    #[inline(always)]
-    fn mix(mut z: u64) -> u64 {
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    #[inline(always)]
-    fn col_words(k0: u64, d1: u64, d2: u64, x: u64) -> (u64, u64, u64) {
-        let base = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-        (
-            mix(base),
-            mix(base.wrapping_add(d1)),
-            mix(base.wrapping_add(d2)),
-        )
-    }
+unsafe fn kn_col8_dot_eta_x8(words: &[u64], eta_pair_ptr: *const __m128i) -> (__m512i, __m512i) {
+    debug_assert!(words.len() >= 32);
     unsafe {
-        let d1 = k1 | 1;
-        let d2 = (k1 ^ 0xA076_1D64_78BD_642F) | 1;
         let one = _mm512_set1_epi64(1);
         let zero = _mm512_setzero_si512();
 
         macro_rules! do_4cols {
-            ($xb:expr) => {{
-                let (mut w00, mut w01, mut w02) = col_words(k0, d1, d2, $xb);
-                let (mut w10, mut w11, mut w12) = col_words(k0, d1, d2, $xb + 1);
-                let (mut w20, mut w21, mut w22) = col_words(k0, d1, d2, $xb + 2);
-                let (mut w30, mut w31, mut w32) = col_words(k0, d1, d2, $xb + 3);
+            ($base_w:expr) => {{
+                let mut w00 = *words.get_unchecked($base_w);
+                let mut w01 = *words.get_unchecked($base_w + 1);
+                let mut w02 = *words.get_unchecked($base_w + 2);
+                let mut w10 = *words.get_unchecked($base_w + 4);
+                let mut w11 = *words.get_unchecked($base_w + 5);
+                let mut w12 = *words.get_unchecked($base_w + 6);
+                let mut w20 = *words.get_unchecked($base_w + 8);
+                let mut w21 = *words.get_unchecked($base_w + 9);
+                let mut w22 = *words.get_unchecked($base_w + 10);
+                let mut w30 = *words.get_unchecked($base_w + 12);
+                let mut w31 = *words.get_unchecked($base_w + 13);
+                let mut w32 = *words.get_unchecked($base_w + 14);
                 let mut slo = zero;
                 let mut shi = zero;
                 macro_rules! step4 {
@@ -1139,8 +1127,8 @@ unsafe fn kn_col8_dot_eta_x8(
             }};
         }
 
-        let lo4 = do_4cols!(x_base);
-        let hi4 = do_4cols!(x_base + 4);
+        let lo4 = do_4cols!(0);
+        let hi4 = do_4cols!(16);
         let idx_c0 = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
         let idx_c1 = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
         (
@@ -1153,39 +1141,52 @@ unsafe fn kn_col8_dot_eta_x8(
 /// 8-wide AVX-512 `dst[off] += (Pi^T eta_signed)[x_base + off]` for `off in 0..dst.len()`!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn kn_add_scaled_transpose_avx512(
-    k0: u64,
-    k1: u64,
+    aes: &crate::aes256::Aes256Key,
     x_base: usize,
     eta_pair: &[[u64; 2]; 2048],
     dst: &mut [Q64Ext],
 ) {
     unsafe {
+        const TILE: usize = 64;
         let n = dst.len();
-        let n8 = n & !7;
         let ep = eta_pair.as_ptr() as *const __m128i;
         let dp = dst.as_mut_ptr();
-        let mut off = 0usize;
-        while off < n8 {
-            let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, ep);
-            let (d0, d1) = load8_q64ext_soa(dp.add(off));
-            store8_q64ext_soa(dp.add(off), q64_add_x8(d0, c0), q64_add_x8(d1, c1));
-            off += 8;
-        }
-        // Tail (`< 8` elements)
-        if off < n {
-            let x = (x_base + off) as u64;
-            let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, x, ep);
-            let mut t0 = [0u64; 8];
-            let mut t1 = [0u64; 8];
-            _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
-            _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
-            let rem = n - off;
-            for r in 0..rem {
-                dst[off + r] = dst[off + r].add(Q64Ext {
-                    c0: t0[r],
-                    c1: t1[r],
-                });
+        let mut wbuf = [0u64; TILE * 4];
+        let mut tile_off = 0usize;
+        while tile_off < n {
+            let cur = TILE.min(n - tile_off);
+            aes.fill_stream_u64(
+                crate::aes256::KN32_AES_DOMAIN,
+                ((x_base + tile_off) as u64) << 1,
+                &mut wbuf[..cur * 4],
+            );
+            let cur8 = cur & !7;
+            let mut sub = 0usize;
+            while sub < cur8 {
+                let (c0, c1) = kn_col8_dot_eta_x8(&wbuf[sub * 4..], ep);
+                let (d0, d1) = load8_q64ext_soa(dp.add(tile_off + sub));
+                store8_q64ext_soa(
+                    dp.add(tile_off + sub),
+                    q64_add_x8(d0, c0),
+                    q64_add_x8(d1, c1),
+                );
+                sub += 8;
             }
+            if sub < cur {
+                let (c0, c1) = kn_col8_dot_eta_x8(&wbuf[sub * 4..], ep);
+                let mut t0 = [0u64; 8];
+                let mut t1 = [0u64; 8];
+                _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
+                _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
+                let rem = cur - sub;
+                for r in 0..rem {
+                    dst[tile_off + sub + r] = dst[tile_off + sub + r].add(Q64Ext {
+                        c0: t0[r],
+                        c1: t1[r],
+                    });
+                }
+            }
+            tile_off += cur;
         }
     }
 }
@@ -1193,49 +1194,61 @@ pub unsafe fn kn_add_scaled_transpose_avx512(
 /// 8-wide AVX-512 verifier block evaluation: `sum_{off=0..len} (Pi^T eta)[x_base + off] * eq_lo[off]`!
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 pub unsafe fn kn_eval_transpose_block_avx512(
-    k0: u64,
-    k1: u64,
+    aes: &crate::aes256::Aes256Key,
     x_base: usize,
     len: usize,
     eta_pair: &[[u64; 2]; 2048],
     eq_lo: &[Q64Ext],
 ) -> Q64Ext {
     unsafe {
+        const TILE: usize = 64;
         let ep = eta_pair.as_ptr() as *const __m128i;
         let eqp = eq_lo.as_ptr();
         let mut acc0 = _mm512_setzero_si512();
         let mut acc1 = _mm512_setzero_si512();
-        let n8 = len & !7;
-        let mut off = 0usize;
-        while off < n8 {
-            let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, ep);
-            let (q0, q1) = load8_q64ext_soa(eqp.add(off));
-            let (p0, p1) = q64ext_mul_x8(c0, c1, q0, q1);
-            acc0 = q64_add_x8(acc0, p0);
-            acc1 = q64_add_x8(acc1, p1);
-            off += 8;
+        let mut tail_out = Q64Ext::ZERO;
+        let mut wbuf = [0u64; TILE * 4];
+        let mut tile_off = 0usize;
+        while tile_off < len {
+            let cur = TILE.min(len - tile_off);
+            aes.fill_stream_u64(
+                crate::aes256::KN32_AES_DOMAIN,
+                ((x_base + tile_off) as u64) << 1,
+                &mut wbuf[..cur * 4],
+            );
+            let cur8 = cur & !7;
+            let mut sub = 0usize;
+            while sub < cur8 {
+                let (c0, c1) = kn_col8_dot_eta_x8(&wbuf[sub * 4..], ep);
+                let (q0, q1) = load8_q64ext_soa(eqp.add(tile_off + sub));
+                let (p0, p1) = q64ext_mul_x8(c0, c1, q0, q1);
+                acc0 = q64_add_x8(acc0, p0);
+                acc1 = q64_add_x8(acc1, p1);
+                sub += 8;
+            }
+            if sub < cur {
+                let (c0, c1) = kn_col8_dot_eta_x8(&wbuf[sub * 4..], ep);
+                let mut t0 = [0u64; 8];
+                let mut t1 = [0u64; 8];
+                _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
+                _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
+                for r in 0..(cur - sub) {
+                    tail_out = tail_out.add(
+                        Q64Ext {
+                            c0: t0[r],
+                            c1: t1[r],
+                        }
+                        .mul(eq_lo[tile_off + sub + r]),
+                    );
+                }
+            }
+            tile_off += cur;
         }
-        let mut out = Q64Ext {
+        Q64Ext {
             c0: hsum_q64_x8(acc0),
             c1: hsum_q64_x8(acc1),
-        };
-        if off < len {
-            let (c0, c1) = kn_col8_dot_eta_x8(k0, k1, (x_base + off) as u64, ep);
-            let mut t0 = [0u64; 8];
-            let mut t1 = [0u64; 8];
-            _mm512_storeu_si512(t0.as_mut_ptr() as *mut __m512i, c0);
-            _mm512_storeu_si512(t1.as_mut_ptr() as *mut __m512i, c1);
-            for r in 0..(len - off) {
-                out = out.add(
-                    Q64Ext {
-                        c0: t0[r],
-                        c1: t1[r],
-                    }
-                    .mul(eq_lo[off + r]),
-                );
-            }
         }
-        out
+        .add(tail_out)
     }
 }
 

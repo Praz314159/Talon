@@ -7,7 +7,7 @@
 pub mod single;
 pub mod two_level;
 
-pub use single::Bin1Proj256;
+pub use single::{Bin1Proj256, Bin1StreamKey};
 pub use two_level::Bin1Proj2Level;
 
 use crate::field::q64::{q_neg, q_reduce128};

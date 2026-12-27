@@ -4,7 +4,7 @@
 
 **Talon** is open-source cryptographic research software accompanying *Birds of a Feather Fold Together*. It has **not** yet undergone an independent third-party security audit and **must not be used in production** to protect real funds or consensus-critical systems.
 
-Because Talon is open-source research software, we handle security and soundness findings **transparently in the open**. This document covers how to report a finding, our cryptographic assumptions and formal-verification boundary, our standardized audit logging lifecycle, and the full ledger of all internal audit findings (23/23 `Verified` in Audit v1; 4 `Fixed` and 1 `Open` follow-up in Audit v2).
+Because Talon is open-source research software, we handle security and soundness findings **transparently in the open**. This document covers how to report a finding, our cryptographic assumptions and formal-verification boundary, our standardized audit logging lifecycle, and the full ledger of all internal audit findings (23/23 `Verified` in Audit v1; 5/5 `Fixed` in Audit v2).
 
 ---
 
@@ -26,8 +26,8 @@ If you discover a cryptographic soundness bug, forgery vector, parameter-sizing 
 
 ## Cryptographic Assumptions & Verification Boundary
 
-- **Assumptions:** Standard flat unstructured Module-SIS ($`\mathsf{MSIS}`$) in the Random Oracle Model (`SHAKE256`, with outer flat $`R_q`$ matrix tiles expanded via `SHAKE256`-keyed FIPS-197 `AES-128-CTR`), with zero central-limit / Gaussian Johnson–Lindenstrauss heuristics and zero proximity-gap conjectures.
-- **Concrete security & Fiat–Shamir boundary:** `Profile128` targets $`\ge 128\text{b}`$ classical / $`\ge 116\text{b}`$ PQ Core-SVP Module-SIS security, while `Profile160` targets $`\ge 141\text{b}`$ classical / $`\ge 128\text{b}`$ PQ Core-SVP (recommended for full 128-bit PQ lattice security). Sumcheck challenges in `kestrel-pcs` are drawn from the quadratic extension $`\mathbb{F}_{q_{64}^2}`$ ($`|\mathbb{F}_{q_{64}^2}| \approx 2^{128}`$), giving interactive soundness error $`\approx d\mu / 2^{128}`$ ($`\approx 2^{-122}`$ at $`\mu = 28`$, before $`Q`$-query Fiat–Shamir loss); `Bin1Proj256` / `Kn32x32` currently expand per-row projection masks from 256-bit `SHAKE256` seeds via `SplitMix64` (tracked as `MED-8 (Open)` below for migration to a cryptographic stream cipher).
+- **Assumptions:** Standard flat unstructured Module-SIS ($`\mathsf{MSIS}`$) in the Random Oracle Model (`SHAKE256`, with outer flat $`R_q`$ matrix tiles expanded via `SHAKE256`-keyed FIPS-197 `AES-128-CTR` and `Bin1Proj256` / `Kn32x32` projection masks expanded via `SHAKE256`-keyed FIPS-197 `AES-256-CTR`), with zero central-limit / Gaussian Johnson–Lindenstrauss heuristics and zero proximity-gap conjectures.
+- **Concrete security & Fiat–Shamir boundary:** `Profile128` targets $`\ge 128\text{b}`$ classical / $`\ge 116\text{b}`$ PQ Core-SVP Module-SIS security, while `Profile160` targets $`\ge 141\text{b}`$ classical / $`\ge 128\text{b}`$ PQ Core-SVP (recommended for full 128-bit PQ lattice security). Sumcheck challenges in `kestrel-pcs` are drawn from the quadratic extension $`\mathbb{F}_{q_{64}^2}`$ ($`|\mathbb{F}_{q_{64}^2}| \approx 2^{128}`$), giving interactive soundness error $`\approx d\mu / 2^{128}`$ ($`\approx 2^{-122}`$ at $`\mu = 28`$, before $`Q`$-query Fiat–Shamir loss). All projection masks (`Bin1Proj256`, `Bin1Proj2Level`, `Kn32x32`, `Kn2Level`) expand full 256-bit `SHAKE256` seeds via hardware-accelerated FIPS-197 `AES-256-CTR` (`MED-8 Fixed`).
 - **Formal verification:** The modular projection foundation (dense $`\mathrm{Bin}_1`$, composed $`\mathrm{Bin}_1^{(2)}`$, flat and Kronecker-composed Kane–Nelson, 128-nonce resampling union bounds, dense $`\ell_\infty`$ impossibility, RoKoko Conjecture 1) and the Double AM–GM linear-$`\mathsf{MSIS}`$ proof-size floor are mechanized in Lean 4 with zero `sorry`s and zero custom axioms in [`talon-lean`](https://github.com/Praz314159/talon-lean) (`Talon/`).
 - **Testing boundary:** Interactive reductions, ring/SIMD arithmetic, and canonical wire codecs are covered by differential scalar-vs-SIMD tests, NIST FIPS-197/202 vectors, and adversarial tamper/forgery tests across all crates (`#![forbid(unsafe_code)]` enforced in all protocol and CLI crates). Mechanizing the complete interactive Kestrel reduction and Rust equivalence remains ongoing work.
 
@@ -64,15 +64,15 @@ Each detailed Critical/High entry records: **Status**, **Affected Components**, 
 
 ---
 
-## Internal Security Audit v2 (4 Fixed · 1 Open)
+## Internal Security Audit v2 (5 / 5 Fixed)
 
 | Field | Value |
 | :--- | :--- |
 | **Audit Campaign** | Internal Adversarial Audit v2 (determinism, parameter sizing, and transcript-binding review) |
-| **Audit & Remediation Window** | 2026-12-26 |
-| **Branch / Verification** | `audit-v2-kestrel-fixes` — 72/72 workspace tests green in debug & release on ARM64 NEON (`fmt`, `check -D warnings`, `clippy -D warnings`); awaiting x86\_64 AVX-512 CI verification before promoting `Fixed` $`\to`$ `Verified` |
+| **Audit & Remediation Window** | 2026-12-26 – 2026-12-27 |
+| **Branch / Verification** | `audit-v2-kestrel-fixes` + `feat/aes256-ctr-prg` — workspace tests green in debug & release on ARM64 NEON (`fmt`, `check -D warnings`, `clippy -D warnings`); awaiting x86\_64 AVX-512 CI verification before promoting `Fixed` $`\to`$ `Verified` |
 | **Scope** | `talon-math`, `kestrel-pcs` |
-| **Status** | **4 `Fixed` (`HIGH-7`, `HIGH-8`, `MED-7`, `LOW-7`) · 1 `Open` (`MED-8`)** |
+| **Status** | **5 / 5 `Fixed` (`HIGH-7`, `HIGH-8`, `MED-7`, `MED-8`, `LOW-7`) — 0 Open** |
 
 ### Summary Ledger
 
@@ -81,7 +81,7 @@ Each detailed Critical/High entry records: **Status**, **Affected Components**, 
 | [`HIGH-7`](#high-7-silent-minkappa-rank-clamp-on-outer-commitments) | High | `Fixed` | `kestrel-pcs` (`params.rs`) | Remove silent `.min(kappa)` clamp on outer commitments $`\mathbf{B}_0`$ / $`\mathbf{B}_i`$ |
 | [`HIGH-8`](#high-8-floating-point-libm-challenge-filters-53-bit-cdf-and-uncapped-draws) | High | `Fixed` | `talon-math` (`q64/challenge.rs`, `r64_q36/challenge.rs`, `arch/avx512/q64.rs`) | Certified fixed-point integer trig tables + `u64` norm enclosures, exact `U192` $`B_{72}`$ sampling, and `MAX_DRAWS = 2048` cap |
 | `MED-7` | Medium | `Fixed` | `kestrel-pcs` (`params.rs`) | Bind all per-stage parameters of `compact32_tail` and `compact_tail` in `KestrelParams::params_digest()` |
-| `MED-8` | Medium | `Open` | `talon-math` (`projections/{bin1,kane_nelson}.rs`) | Replace non-cryptographic `SplitMix64` PRG inside `Bin1Proj256` / `Kn32x32` mask expansion with `AES-128-CTR` / `ChaCha8` (scheduled in a dedicated benchmarked follow-up PR) |
+| `MED-8` | Medium | `Fixed` | `talon-math` (`aes256.rs`, `projections/{bin1,kane_nelson}.rs`, `arch/{aarch64_aes,avx512/}`) | Replace non-cryptographic `SplitMix64` PRG inside `Bin1Proj256` and `Kn32x32` mask expansion with zero-dependency hardware-accelerated FIPS-197 `AES-256-CTR` (VAES-512 / AES-NI / ARMv8 Crypto / scalar) |
 | `LOW-7` | Low | `Fixed` | `talon-math` (`projections/bin1/two_level.rs`) | Fix stale `extraction_factor = 12` module doc comment to `extraction_factor = 6` matching `talon-lean` |
 
 ### Detailed Audit v2 Findings
@@ -109,7 +109,7 @@ Each detailed Critical/High entry records: **Status**, **Affected Components**, 
 
 #### MED-7 / MED-8 / LOW-7 Summary
 - **`MED-7` (`Fixed`):** `KestrelParams::compute_params_digest()` previously omitted per-stage geometry and norm bounds for `compact32_tail` and `compact_tail` (unlike `ultra_tail`). Bound all per-stage dimensions, ranks (`k1`, `k2`, `k_z`), `limb_bits` / `limbs_per_coord`, `max_row_fill`, `leaf_stride_polys`, and `beta_in` / `beta_w` / `beta_next` fields. Covered by `test_audit_v2_high7_rank_and_med7_params_digest`.
-- **`MED-8` (`Open`):** `Bin1Proj256` and `Kn32x32` expand per-row binary/sparse projection masks from 256-bit `SHAKE256` seeds using a deterministic `SplitMix64` stream. While seeded from a 256-bit random oracle output, `SplitMix64` is a non-cryptographic PRG; migrating projection mask expansion to `AES-128-CTR` (mirroring outer flat Ajtai matrices) or `ChaCha8` is tracked as a dedicated benchmarked follow-up PR so verifier throughput stays verified on both ARM64 and AVX-512.
+- **`MED-8` (`Fixed`):** Replaced the non-cryptographic `SplitMix64` mask expansion in `Bin1Proj256`, `Bin1Proj2Level`, `Kn32x32`, and `Kn2Level` with zero-dependency, hardware-accelerated FIPS-197 **`AES-256-CTR`** (`talon_math::aes256::Aes256Key`: 14 rounds, full 256-bit `SHAKE256` seed directly as key, domain-separated `BIN1` / `KN32` counters, 4-ZMM VAES-512 / 4-way AES-NI / 4-way ARMv8 Crypto / scalar FIPS-197 fallback). Verified against NIST FIPS-197 Appendix C.3, NIST SP 800-38A Appendix F.5.5, and bit-exact hardware-vs-scalar parity (`test_aes256_nist_fips197_c3_and_sp800_38a_f55`, `test_aes256_hw_vs_scalar_stream_and_bin1_parity`).
 - **`LOW-7` (`Fixed`):** Updated stale `extraction_factor = 12` comment in `crates/talon-math/src/projections/bin1/two_level.rs` to `extraction_factor = 6`, citing `Talon.ComposedBin1Modular.bin1_2level_modq_soundness_128nonce`.
 
 ---

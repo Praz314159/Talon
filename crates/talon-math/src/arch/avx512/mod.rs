@@ -69,6 +69,8 @@ pub mod dispatch;
 pub use dispatch::{Avx512BwToken, Avx512IfmaToken, Avx512Q64Token, S648MontParamsRef};
 
 #[cfg(target_arch = "x86_64")]
+pub mod aes256;
+#[cfg(target_arch = "x86_64")]
 pub mod bin1;
 #[cfg(target_arch = "x86_64")]
 pub mod goldilocks;
@@ -81,6 +83,7 @@ pub mod s648;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
+    pub use super::aes256::*;
     pub use super::bin1::*;
     pub use super::goldilocks::*;
     pub use super::ifma::*;
@@ -441,7 +444,7 @@ mod tests {
             {
                 use crate::projections::bin1::Bin1Proj256;
                 let proj = Bin1Proj256::from_seed_and_nonce([0x77u8; 32], 0, 513);
-                let (k0, k1) = proj.keys();
+                let key = proj.stream_key();
                 let blk0: Vec<i8> = (0..513)
                     .map(|i| match i {
                         0 => i8::MIN,
@@ -453,17 +456,15 @@ mod tests {
                     .collect();
                 let blk1: Vec<i8> = vec![i8::MIN; 513]; // worst-case TILE=255 magnitude check!
                 let mut out_avx = [[0i64; 256]; 2];
-                avx512_bin1_apply_blocks_i8(k0, k1, 0, &[&blk0[..], &blk1[..]], &mut out_avx);
+                avx512_bin1_apply_blocks_i8(&key, 0, &[&blk0[..], &blk1[..]], &mut out_avx);
                 let scalar_ref = |w: &[i8]| -> [i64; 256] {
                     let mut loc = [0i64; 256];
-                    let step = k1 | 1;
                     for (x, &vs) in w.iter().enumerate() {
                         let v = vs as i64;
                         let lut4 = [0i64, v, -v, 0];
-                        let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                        for wi in 0..8 {
-                            let mut wd = Bin1Proj256::mix64(cur);
-                            cur = cur.wrapping_add(step);
+                        let words = key.col_words(x);
+                        for (wi, &word) in words.iter().enumerate() {
+                            let mut wd = word;
                             for r in 0..32 {
                                 loc[wi * 32 + r] += lut4[(wd & 3) as usize];
                                 wd >>= 2;
@@ -919,9 +920,11 @@ mod tests {
         }
 
         // 3. avx512_bin1_apply_blocks across all 3 magnitude paths (i16 <= 128, i32 <= 8e6, arbitrary i64)
-        let k0 = prng.next_u64();
-        let k1 = prng.next_u64();
-        let step = k1 | 1;
+        let mut seed_b = [0u8; 32];
+        for b in &mut seed_b {
+            *b = (prng.next_u64() & 0xFF) as u8;
+        }
+        let key = crate::projections::bin1::Bin1StreamKey::new(seed_b, 19);
         let len = 600usize; // spans >2 TILE=255 chunks!
         let start = 37usize;
         let b_small: Vec<i64> = (0..len)
@@ -935,7 +938,7 @@ mod tests {
             .collect();
         let blocks = [b_small.as_slice(), b_med.as_slice(), b_big.as_slice()];
         let mut got_b = [[0i64; 256]; 3];
-        unsafe { avx512_bin1_apply_blocks(k0, k1, start, &blocks, &mut got_b) };
+        unsafe { avx512_bin1_apply_blocks(&key, start, &blocks, &mut got_b) };
         for (bi, sl) in blocks.iter().enumerate() {
             let mut exp = [0i64; 256];
             for (j, &v) in sl.iter().enumerate() {
@@ -944,10 +947,9 @@ mod tests {
                 }
                 let x = start + j;
                 let lut = [0i64, v, -v, 0i64];
-                let mut cur = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k0;
-                for wi in 0..8 {
-                    let mut wd = crate::projections::bin1::Bin1Proj256::mix64(cur);
-                    cur = cur.wrapping_add(step);
+                let words = key.col_words(x);
+                for (wi, &word) in words.iter().enumerate() {
+                    let mut wd = word;
                     for r in 0..32 {
                         exp[wi * 32 + r] += lut[(wd & 3) as usize];
                         wd >>= 2;
@@ -958,6 +960,55 @@ mod tests {
                 got_b[bi], exp,
                 "avx512_bin1_apply_blocks mismatch on block {bi}"
             );
+        }
+
+        // 3b. Direct VAES-512 & AES-NI parity for Aes256Key stream & Bin1 word-pair generators!
+        {
+            let aes256 = crate::aes256::Aes256Key::new(seed_b);
+            let hi = crate::aes256::Aes256Key::bin1_hi(19);
+            if super::has_avx512_vaes() {
+                let mut v_stream = vec![0u64; 73];
+                let mut s_stream = vec![0u64; 73];
+                unsafe {
+                    aes256_fill_stream_u64_vaes512(&aes256.rk, hi, u64::MAX - 5, &mut v_stream);
+                }
+                aes256.fill_stream_u64_scalar(hi, u64::MAX - 5, &mut s_stream);
+                assert_eq!(
+                    v_stream, s_stream,
+                    "aes256_fill_stream_u64_vaes512 mismatch"
+                );
+
+                let mut v0 = vec![0u64; 53];
+                let mut v1 = vec![0u64; 53];
+                let mut s0 = vec![0u64; 53];
+                let mut s1 = vec![0u64; 53];
+                unsafe {
+                    aes256_fill_bin1_word_pair_vaes512(&aes256.rk, hi, 2, 17, 53, &mut v0, &mut v1);
+                }
+                aes256.fill_bin1_word_pair_scalar(19, 2, 17, 53, &mut s0, &mut s1);
+                assert_eq!(v0, s0, "aes256_fill_bin1_word_pair_vaes512 wds0 mismatch");
+                assert_eq!(v1, s1, "aes256_fill_bin1_word_pair_vaes512 wds1 mismatch");
+            }
+            if std::arch::is_x86_feature_detected!("aes") {
+                let mut a_stream = vec![0u64; 73];
+                let mut s_stream = vec![0u64; 73];
+                unsafe {
+                    aes256_fill_stream_u64_aesni(&aes256.rk, hi, u64::MAX - 5, &mut a_stream);
+                }
+                aes256.fill_stream_u64_scalar(hi, u64::MAX - 5, &mut s_stream);
+                assert_eq!(a_stream, s_stream, "aes256_fill_stream_u64_aesni mismatch");
+
+                let mut a0 = vec![0u64; 53];
+                let mut a1 = vec![0u64; 53];
+                let mut s0 = vec![0u64; 53];
+                let mut s1 = vec![0u64; 53];
+                unsafe {
+                    aes256_fill_bin1_word_pair_aesni(&aes256.rk, hi, 2, 17, 53, &mut a0, &mut a1);
+                }
+                aes256.fill_bin1_word_pair_scalar(19, 2, 17, 53, &mut s0, &mut s1);
+                assert_eq!(a0, s0, "aes256_fill_bin1_word_pair_aesni wds0 mismatch");
+                assert_eq!(a1, s1, "aes256_fill_bin1_word_pair_aesni wds1 mismatch");
+            }
         }
 
         // 4. avx512_q32ext8_sc_eval, avx512_q32ext8_sc_fold_slice, and avx512_q32ext8_eval_row_slots
