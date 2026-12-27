@@ -642,10 +642,12 @@ unsafe fn fill_bin1_pext_masks(
                 &mut wds0[..cur_len],
                 &mut wds1[..cur_len],
             );
-            let am0 = &mut add_m[2 * pair];
-            let sm0 = &mut sub_m[2 * pair];
-            let am1 = &mut add_m[2 * pair + 1];
-            let sm1 = &mut sub_m[2 * pair + 1];
+            let (a_lo, a_hi) = add_m.split_at_mut(2 * pair + 1);
+            let am0 = &mut a_lo[2 * pair];
+            let am1 = &mut a_hi[0];
+            let (s_lo, s_hi) = sub_m.split_at_mut(2 * pair + 1);
+            let sm0 = &mut s_lo[2 * pair];
+            let sm1 = &mut s_hi[0];
             for j in 0..cur_len {
                 let wd0 = *wds0.get_unchecked(j);
                 let lo0 = _pext_u64(wd0, 0x5555_5555_5555_5555);
