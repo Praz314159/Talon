@@ -4,7 +4,7 @@
 
 **Talon** is open-source cryptographic research software accompanying *Birds of a Feather Fold Together*. It has **not** yet undergone an independent third-party security audit and **must not be used in production** to protect real funds or consensus-critical systems.
 
-Because Talon is open-source research software, we handle security and soundness findings **transparently in the open**. This document covers how to report a finding, our cryptographic assumptions and formal-verification boundary, our standardized audit logging lifecycle, and the full ledger of all 23 internal audit findings (23/23 `Verified`).
+Because Talon is open-source research software, we handle security and soundness findings **transparently in the open**. This document covers how to report a finding, our cryptographic assumptions and formal-verification boundary, our standardized audit logging lifecycle, and the full ledger of all internal audit findings (23/23 `Verified` in Audit v1; 4 `Fixed` and 1 `Open` follow-up in Audit v2).
 
 ---
 
@@ -27,6 +27,7 @@ If you discover a cryptographic soundness bug, forgery vector, parameter-sizing 
 ## Cryptographic Assumptions & Verification Boundary
 
 - **Assumptions:** Standard flat unstructured Module-SIS ($`\mathsf{MSIS}`$) in the Random Oracle Model (`SHAKE256`, with outer flat $`R_q`$ matrix tiles expanded via `SHAKE256`-keyed FIPS-197 `AES-128-CTR`), with zero central-limit / Gaussian Johnson–Lindenstrauss heuristics and zero proximity-gap conjectures.
+- **Concrete security & Fiat–Shamir boundary:** `Profile128` targets $`\ge 128\text{b}`$ classical / $`\ge 116\text{b}`$ PQ Core-SVP Module-SIS security, while `Profile160` targets $`\ge 141\text{b}`$ classical / $`\ge 128\text{b}`$ PQ Core-SVP (recommended for full 128-bit PQ lattice security). Sumcheck challenges in `kestrel-pcs` are drawn from the quadratic extension $`\mathbb{F}_{q_{64}^2}`$ ($`|\mathbb{F}_{q_{64}^2}| \approx 2^{128}`$), giving interactive soundness error $`\approx d\mu / 2^{128}`$ ($`\approx 2^{-122}`$ at $`\mu = 28`$, before $`Q`$-query Fiat–Shamir loss); `Bin1Proj256` / `Kn32x32` currently expand per-row projection masks from 256-bit `SHAKE256` seeds via `SplitMix64` (tracked as `MED-8 (Open)` below for migration to a cryptographic stream cipher).
 - **Formal verification:** The modular projection foundation (dense $`\mathrm{Bin}_1`$, composed $`\mathrm{Bin}_1^{(2)}`$, flat and Kronecker-composed Kane–Nelson, 128-nonce resampling union bounds, dense $`\ell_\infty`$ impossibility, RoKoko Conjecture 1) and the Double AM–GM linear-$`\mathsf{MSIS}`$ proof-size floor are mechanized in Lean 4 with zero `sorry`s and zero custom axioms in [`talon-lean`](https://github.com/Praz314159/talon-lean) (`Talon/`).
 - **Testing boundary:** Interactive reductions, ring/SIMD arithmetic, and canonical wire codecs are covered by differential scalar-vs-SIMD tests, NIST FIPS-197/202 vectors, and adversarial tamper/forgery tests across all crates (`#![forbid(unsafe_code)]` enforced in all protocol and CLI crates). Mechanizing the complete interactive Kestrel reduction and Rust equivalence remains ongoing work.
 
@@ -60,6 +61,56 @@ Every finding carries an explicit status tag and advances only when its exit cri
 
 ### Standardized Entry Fields
 Each detailed Critical/High entry records: **Status**, **Affected Components**, **Vulnerability / Issue**, **Resolution**, **Fix Commit(s)**, and **Verification**. Medium and Low findings record the same fields in the structured table below.
+
+---
+
+## Internal Security Audit v2 (4 Fixed · 1 Open)
+
+| Field | Value |
+| :--- | :--- |
+| **Audit Campaign** | Internal Adversarial Audit v2 (determinism, parameter sizing, and transcript-binding review) |
+| **Audit & Remediation Window** | 2026-12-26 |
+| **Branch / Verification** | `audit-v2-kestrel-fixes` — 72/72 workspace tests green in debug & release on ARM64 NEON (`fmt`, `check -D warnings`, `clippy -D warnings`); awaiting x86\_64 AVX-512 CI verification before promoting `Fixed` $`\to`$ `Verified` |
+| **Scope** | `talon-math`, `kestrel-pcs` |
+| **Status** | **4 `Fixed` (`HIGH-7`, `HIGH-8`, `MED-7`, `LOW-7`) · 1 `Open` (`MED-8`)** |
+
+### Summary Ledger
+
+| ID | Severity | Status | Component(s) | Summary |
+| :--- | :---: | :---: | :--- | :--- |
+| [`HIGH-7`](#high-7-silent-minkappa-rank-clamp-on-outer-commitments) | High | `Fixed` | `kestrel-pcs` (`params.rs`) | Remove silent `.min(kappa)` clamp on outer commitments $`\mathbf{B}_0`$ / $`\mathbf{B}_i`$ |
+| [`HIGH-8`](#high-8-floating-point-libm-challenge-filters-53-bit-cdf-and-uncapped-draws) | High | `Fixed` | `talon-math` (`q64/challenge.rs`, `r64_q36/challenge.rs`, `arch/avx512/q64.rs`) | Certified fixed-point integer trig tables + `u64` norm enclosures, exact `U192` $`B_{72}`$ sampling, and `MAX_DRAWS = 2048` cap |
+| `MED-7` | Medium | `Fixed` | `kestrel-pcs` (`params.rs`) | Bind all per-stage parameters of `compact32_tail` and `compact_tail` in `KestrelParams::params_digest()` |
+| `MED-8` | Medium | `Open` | `talon-math` (`projections/{bin1,kane_nelson}.rs`) | Replace non-cryptographic `SplitMix64` PRG inside `Bin1Proj256` / `Kn32x32` mask expansion with `AES-128-CTR` / `ChaCha8` (scheduled in a dedicated benchmarked follow-up PR) |
+| `LOW-7` | Low | `Fixed` | `talon-math` (`projections/bin1/two_level.rs`) | Fix stale `extraction_factor = 12` module doc comment to `extraction_factor = 6` matching `talon-lean` |
+
+### Detailed Audit v2 Findings
+
+#### HIGH-7: Silent `.min(kappa)` Rank Clamp on Outer Commitments
+- **Status:** `Fixed` *(ARM64 debug & release verified; pending x86\_64 AVX-512 CI & merge to `main`)*
+- **Affected Components:** `crates/kestrel-pcs/src/params.rs` (`KestrelParams::setup_inner`).
+- **Issue:** When auto-sizing the outer commitment matrix rank $`\kappa`$ for $`\mathbf{B}_0`$ and $`\mathbf{B}_i`$ (`i >= 1`), `setup_inner` clamped `layout.kappa` with `.min(profile.kappa())`. At large witness sizes ($`M \ge 2^{30}`$) or large `stage1_kn_beta` overrides, `min_kappa_q64_from` or `layout.kappa_z` could legitimately require $`\kappa \gt \text{profile.kappa()}`$, and the silent clamp pushed `core_svp_bits()` below the target Core-SVP floor.
+- **Resolution:** Removed `.min(kappa)` on both Stage-0 and Stage-`i >= 1` rank assignments so `layout.kappa` matches the exact Core-SVP auto-sized rank; verified all prover, verifier, fused-Stage-0, and wire codecs already size dynamically via `layout.kappa` / `params.commit_kappa()`.
+- **Verification:** `test_audit_v2_high7_rank_and_med7_params_digest` (exercises `commit_kappa() > profile.kappa()` end-to-end through commit, open, wire roundtrip, and verify at $`M = 2^{18}`$ with large `stage1_kn_beta`, plus $`M = 2^{30}`$ Core-SVP checks).
+
+#### HIGH-8: Floating-Point `libm` Challenge Filters, 53-Bit CDF, and Uncapped Draws
+- **Status:** `Fixed` *(ARM64 debug & release verified; AVX-512F kernel statically audited + differential test added, pending x86\_64 CI & merge to `main`)*
+- **Affected Components:** `crates/talon-math/src/field/q64/challenge.rs`, `crates/talon-math/src/ring/r64_q36/challenge.rs`, `crates/talon-math/src/arch/avx512/q64.rs`.
+- **Issue:** Three cross-platform determinism and precision issues affected `Challenge128` and `Challenge64`:
+  1. Both samplers built DFT tables at runtime via host `libm` `f64::cos` / `f64::sin` and compared `re*re + im*im <= T^2` in round-to-nearest `f64` with zero outward rounding margin, risking cross-OS consensus splits (1-ULP `libm` discrepancy on boundary candidates) and tiny upward norm slip.
+  2. `Challenge64`'s `challenge64_ball72_cdf()` computed exact $`B_{72} \setminus \{0\}`$ counts ($`|B_{72} \setminus \{0\}| \approx 2^{131.60}`$) in 53-bit `f64` and sampled a 53-bit float `u`, losing precision on low-weight classes and making challenge sampling float-dependent.
+  3. Neither rejection loop enforced a deterministic upper bound on draws per challenge.
+- **Resolution:**
+  1. Replaced both runtime `libm` tables with a compile-time hardcoded 65-entry quarter-wave integer table `COS_Q1_256_SCALE24` ($`\Delta = 2^{24}`$, max rounding error $`0.4989 \lt 1/2`$, zero `libm`) and conservative exact `u64` enclosures: $`(|R_k| + 32)^2 + (|I_k| + 32)^2 \le 144 \cdot 2^{48}`$ for `Challenge128` ($`T = 12`$) and $`(|R_j| + \|c\|_1)^2 + (|I_j| + \|c\|_1)^2 \le 841 \cdot 2^{46}`$ for `Challenge64` ($`T = 14.5`$), mathematically guaranteeing strict real operator-norm bounds with 100% cross-CPU/OS determinism.
+  2. Upgraded `c128_op_norm_le_12_avx512` from 16 `f64` ZMM registers to 8 `i32` ZMM registers using pure AVX-512F integer instructions matching `operator_norm_le_12_scalar` bit-for-bit, with bounds-checked table indexing.
+  3. Replaced `challenge64_ball72_cdf()` with exact `U192` integer Pascal-triangle summation and unbiased 132-bit integer rejection sampling.
+  4. Added deterministic `CHALLENGE128_MAX_DRAWS = 2048` and `CHALLENGE64_MAX_DRAWS = 2048` draw caps and fallible `try_sample_vec` APIs.
+- **Verification:** `test_high8_certified_integer_challenge_tables_and_u192_ball` (ARM64 debug & release) and `test_avx512_c128_op_norm_le_12_bit_exact` (x86\_64 AVX-512 differential test).
+
+#### MED-7 / MED-8 / LOW-7 Summary
+- **`MED-7` (`Fixed`):** `KestrelParams::compute_params_digest()` previously omitted per-stage geometry and norm bounds for `compact32_tail` and `compact_tail` (unlike `ultra_tail`). Bound all per-stage dimensions, ranks (`k1`, `k2`, `k_z`), `limb_bits` / `limbs_per_coord`, `max_row_fill`, `leaf_stride_polys`, and `beta_in` / `beta_w` / `beta_next` fields. Covered by `test_audit_v2_high7_rank_and_med7_params_digest`.
+- **`MED-8` (`Open`):** `Bin1Proj256` and `Kn32x32` expand per-row binary/sparse projection masks from 256-bit `SHAKE256` seeds using a deterministic `SplitMix64` stream. While seeded from a 256-bit random oracle output, `SplitMix64` is a non-cryptographic PRG; migrating projection mask expansion to `AES-128-CTR` (mirroring outer flat Ajtai matrices) or `ChaCha8` is tracked as a dedicated benchmarked follow-up PR so verifier throughput stays verified on both ARM64 and AVX-512.
+- **`LOW-7` (`Fixed`):** Updated stale `extraction_factor = 12` comment in `crates/talon-math/src/projections/bin1/two_level.rs` to `extraction_factor = 6`, citing `Talon.ComposedBin1Modular.bin1_2level_modq_soundness_128nonce`.
 
 ---
 

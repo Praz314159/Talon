@@ -1370,107 +1370,78 @@ pub unsafe fn q64_leaf_comb_avx512(
     }
 }
 
-/// 8-wide AVX-512 exact IEEE-754 `Challenge128` operator-norm check (`||M_c||_op <= 12.0`).
-/// Uses transposed `cos_t[idx][k], sin_t[idx][k]` tables so all 64 roots stay in 16 ZMMs
-/// and summation order over `t = 0..32` is bit-identical to the scalar reference!
+/// 16-wide AVX-512F certified integer fixed-point `Challenge128` operator-norm check (HIGH-8).
+/// Bit-identical to `Challenge128::operator_norm_le_12_scalar`: accumulates all 64 `i32` frequencies
+/// ($\Delta = 2^{24}$) in just 8 ZMM registers (4 `re`, 4 `im`), adds conservative radius `32`,
+/// and checks exact `u64` enclosure $(|R_k| + 32)^2 + (|I_k| + 32)^2 \le 144 \cdot 2^{48}$.
 #[target_feature(enable = "avx512f")]
 pub unsafe fn c128_op_norm_le_12_avx512(
     nz_idx: &[u8; 32],
     nz_sgn: &[i8; 32],
-    cos_t: &[[f64; 64]; 128],
-    sin_t: &[[f64; 64]; 128],
+    cos_t: &[[i32; 64]; 128],
+    sin_t: &[[i32; 64]; 128],
 ) -> bool {
     unsafe {
-        let z = _mm512_setzero_pd();
+        let z = _mm512_setzero_si512();
         let mut re0 = z;
         let mut re1 = z;
         let mut re2 = z;
         let mut re3 = z;
-        let mut re4 = z;
-        let mut re5 = z;
-        let mut re6 = z;
-        let mut re7 = z;
         let mut im0 = z;
         let mut im1 = z;
         let mut im2 = z;
         let mut im3 = z;
-        let mut im4 = z;
-        let mut im5 = z;
-        let mut im6 = z;
-        let mut im7 = z;
 
         for t in 0..32 {
-            let idx = *nz_idx.get_unchecked(t) as usize;
-            let cp = cos_t.get_unchecked(idx).as_ptr();
-            let sp = sin_t.get_unchecked(idx).as_ptr();
-            let c0 = _mm512_loadu_pd(cp.add(0));
-            let s0 = _mm512_loadu_pd(sp.add(0));
-            let c1 = _mm512_loadu_pd(cp.add(8));
-            let s1 = _mm512_loadu_pd(sp.add(8));
-            let c2 = _mm512_loadu_pd(cp.add(16));
-            let s2 = _mm512_loadu_pd(sp.add(16));
-            let c3 = _mm512_loadu_pd(cp.add(24));
-            let s3 = _mm512_loadu_pd(sp.add(24));
-            let c4 = _mm512_loadu_pd(cp.add(32));
-            let s4 = _mm512_loadu_pd(sp.add(32));
-            let c5 = _mm512_loadu_pd(cp.add(40));
-            let s5 = _mm512_loadu_pd(sp.add(40));
-            let c6 = _mm512_loadu_pd(cp.add(48));
-            let s6 = _mm512_loadu_pd(sp.add(48));
-            let c7 = _mm512_loadu_pd(cp.add(56));
-            let s7 = _mm512_loadu_pd(sp.add(56));
-            if *nz_sgn.get_unchecked(t) > 0 {
-                re0 = _mm512_add_pd(re0, c0);
-                im0 = _mm512_add_pd(im0, s0);
-                re1 = _mm512_add_pd(re1, c1);
-                im1 = _mm512_add_pd(im1, s1);
-                re2 = _mm512_add_pd(re2, c2);
-                im2 = _mm512_add_pd(im2, s2);
-                re3 = _mm512_add_pd(re3, c3);
-                im3 = _mm512_add_pd(im3, s3);
-                re4 = _mm512_add_pd(re4, c4);
-                im4 = _mm512_add_pd(im4, s4);
-                re5 = _mm512_add_pd(re5, c5);
-                im5 = _mm512_add_pd(im5, s5);
-                re6 = _mm512_add_pd(re6, c6);
-                im6 = _mm512_add_pd(im6, s6);
-                re7 = _mm512_add_pd(re7, c7);
-                im7 = _mm512_add_pd(im7, s7);
+            let idx = nz_idx[t] as usize;
+            let cp = cos_t[idx].as_ptr();
+            let sp = sin_t[idx].as_ptr();
+            let c0 = _mm512_loadu_si512(cp as *const __m512i);
+            let s0 = _mm512_loadu_si512(sp as *const __m512i);
+            let c1 = _mm512_loadu_si512(cp.add(16) as *const __m512i);
+            let s1 = _mm512_loadu_si512(sp.add(16) as *const __m512i);
+            let c2 = _mm512_loadu_si512(cp.add(32) as *const __m512i);
+            let s2 = _mm512_loadu_si512(sp.add(32) as *const __m512i);
+            let c3 = _mm512_loadu_si512(cp.add(48) as *const __m512i);
+            let s3 = _mm512_loadu_si512(sp.add(48) as *const __m512i);
+            if nz_sgn[t] > 0 {
+                re0 = _mm512_add_epi32(re0, c0);
+                im0 = _mm512_add_epi32(im0, s0);
+                re1 = _mm512_add_epi32(re1, c1);
+                im1 = _mm512_add_epi32(im1, s1);
+                re2 = _mm512_add_epi32(re2, c2);
+                im2 = _mm512_add_epi32(im2, s2);
+                re3 = _mm512_add_epi32(re3, c3);
+                im3 = _mm512_add_epi32(im3, s3);
             } else {
-                re0 = _mm512_sub_pd(re0, c0);
-                im0 = _mm512_sub_pd(im0, s0);
-                re1 = _mm512_sub_pd(re1, c1);
-                im1 = _mm512_sub_pd(im1, s1);
-                re2 = _mm512_sub_pd(re2, c2);
-                im2 = _mm512_sub_pd(im2, s2);
-                re3 = _mm512_sub_pd(re3, c3);
-                im3 = _mm512_sub_pd(im3, s3);
-                re4 = _mm512_sub_pd(re4, c4);
-                im4 = _mm512_sub_pd(im4, s4);
-                re5 = _mm512_sub_pd(re5, c5);
-                im5 = _mm512_sub_pd(im5, s5);
-                re6 = _mm512_sub_pd(re6, c6);
-                im6 = _mm512_sub_pd(im6, s6);
-                re7 = _mm512_sub_pd(re7, c7);
-                im7 = _mm512_sub_pd(im7, s7);
+                re0 = _mm512_sub_epi32(re0, c0);
+                im0 = _mm512_sub_epi32(im0, s0);
+                re1 = _mm512_sub_epi32(re1, c1);
+                im1 = _mm512_sub_epi32(im1, s1);
+                re2 = _mm512_sub_epi32(re2, c2);
+                im2 = _mm512_sub_epi32(im2, s2);
+                re3 = _mm512_sub_epi32(re3, c3);
+                im3 = _mm512_sub_epi32(im3, s3);
             }
         }
 
-        let lim = _mm512_set1_pd(144.0);
-        let m0 = _mm512_add_pd(_mm512_mul_pd(re0, re0), _mm512_mul_pd(im0, im0));
-        let m1 = _mm512_add_pd(_mm512_mul_pd(re1, re1), _mm512_mul_pd(im1, im1));
-        let m2 = _mm512_add_pd(_mm512_mul_pd(re2, re2), _mm512_mul_pd(im2, im2));
-        let m3 = _mm512_add_pd(_mm512_mul_pd(re3, re3), _mm512_mul_pd(im3, im3));
-        let m4 = _mm512_add_pd(_mm512_mul_pd(re4, re4), _mm512_mul_pd(im4, im4));
-        let m5 = _mm512_add_pd(_mm512_mul_pd(re5, re5), _mm512_mul_pd(im5, im5));
-        let m6 = _mm512_add_pd(_mm512_mul_pd(re6, re6), _mm512_mul_pd(im6, im6));
-        let m7 = _mm512_add_pd(_mm512_mul_pd(re7, re7), _mm512_mul_pd(im7, im7));
+        let verr = _mm512_set1_epi32(32);
+        let lim = _mm512_set1_epi64((144u64 << 48) as i64);
 
-        let mx = _mm512_max_pd(
-            _mm512_max_pd(_mm512_max_pd(m0, m1), _mm512_max_pd(m2, m3)),
-            _mm512_max_pd(_mm512_max_pd(m4, m5), _mm512_max_pd(m6, m7)),
-        );
-        _mm512_cmp_pd_mask::<_CMP_GT_OQ>(mx, lim) == 0
+        macro_rules! check16 {
+            ($re:expr, $im:expr) => {{
+                let rh = _mm512_add_epi32(_mm512_abs_epi32($re), verr);
+                let ih = _mm512_add_epi32(_mm512_abs_epi32($im), verr);
+                let sq_ev = _mm512_add_epi64(_mm512_mul_epu32(rh, rh), _mm512_mul_epu32(ih, ih));
+                let rho = _mm512_srli_epi64(rh, 32);
+                let iho = _mm512_srli_epi64(ih, 32);
+                let sq_od =
+                    _mm512_add_epi64(_mm512_mul_epu32(rho, rho), _mm512_mul_epu32(iho, iho));
+                _mm512_cmpgt_epu64_mask(sq_ev, lim) | _mm512_cmpgt_epu64_mask(sq_od, lim)
+            }};
+        }
+
+        (check16!(re0, im0) | check16!(re1, im1) | check16!(re2, im2) | check16!(re3, im3)) == 0
     }
 }
 

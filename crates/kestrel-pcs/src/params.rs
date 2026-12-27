@@ -130,7 +130,7 @@ pub struct KestrelStageLayout {
     pub active_m: usize,
     pub ell_w: usize,
     pub ell_w_pad: usize,
-    /// Output commitment rank $\kappa$ of $\bm B_i$ / $\bm u_i$ (`profile.kappa()`).
+    /// Output commitment rank $\kappa$ of $\bm B_i$ / $\bm u_i$ (auto-sized for strict Core-SVP).
     pub kappa: usize,
     /// Column-commitment rank $\kappa_{A,i} \ge \kappa$ of $\bm A_i$ / $\bm T_i$ (auto-sized for strict Core-SVP).
     pub kappa_a_mat: usize,
@@ -808,9 +808,9 @@ impl KestrelParams {
                     KestrelProfile::Profile128 | KestrelProfile::Profile160 => 3,
                     KestrelProfile::Profile192 => 4,
                 };
-                layout.kappa = min_kappa_q64_from(k0_min, ext_b0.log2(), min_cl, min_pq).min(kappa);
+                layout.kappa = min_kappa_q64_from(k0_min, ext_b0.log2(), min_cl, min_pq);
             } else {
-                layout.kappa = layout.kappa_z.min(kappa);
+                layout.kappa = layout.kappa_z;
             }
 
             let base_dom = 0xA100_0000 + (idx as u64) * 4;
@@ -1116,18 +1116,54 @@ impl KestrelParams {
             sh.absorb(&ut.leaf_beta.to_le_bytes());
         } else if let Some(ct32) = &self.compact32_tail {
             sh.absorb(&[2]);
+            sh.absorb(&(ct32.n_scalars as u64).to_le_bytes());
+            sh.absorb(&(ct32.in_polys_r64 as u64).to_le_bytes());
+            sh.absorb(&ct32.limb_bits.to_le_bytes());
+            sh.absorb(&(ct32.limbs_per_coord as u64).to_le_bytes());
             sh.absorb(&ct32.beta_0.to_le_bytes());
             sh.absorb(&ct32.max_limb_dot.to_le_bytes());
             sh.absorb(&(ct32.stages.len() as u64).to_le_bytes());
+            for s in &ct32.stages {
+                sh.absorb(&(s.in_polys as u64).to_le_bytes());
+                sh.absorb(&(s.r_i as u64).to_le_bytes());
+                sh.absorb(&(s.r_active as u64).to_le_bytes());
+                sh.absorb(&(s.n_i as u64).to_le_bytes());
+                sh.absorb(&(s.k1 as u64).to_le_bytes());
+                sh.absorb(&(s.k2 as u64).to_le_bytes());
+                sh.absorb(&(s.k_z as u64).to_le_bytes());
+                sh.absorb(&(s.active_polys as u64).to_le_bytes());
+                sh.absorb(&(s.out_polys as u64).to_le_bytes());
+                sh.absorb(&(s.max_row_fill as u64).to_le_bytes());
+                sh.absorb(&s.beta_in.to_le_bytes());
+                sh.absorb(&s.beta_w.to_le_bytes());
+                sh.absorb(&s.beta_next.to_le_bytes());
+            }
             sh.absorb(&(ct32.leaf_arity as u64).to_le_bytes());
+            sh.absorb(&(ct32.leaf_stride_polys as u64).to_le_bytes());
             sh.absorb(&(ct32.leaf_active_polys as u64).to_le_bytes());
             sh.absorb(&(ct32.leaf_kappa as u64).to_le_bytes());
             sh.absorb(&ct32.leaf_beta.to_le_bytes());
         } else if let Some(ct) = &self.compact_tail {
             sh.absorb(&[3]);
+            sh.absorb(&(ct.n_scalars as u64).to_le_bytes());
+            sh.absorb(&(ct.in_polys_r64 as u64).to_le_bytes());
             sh.absorb(&ct.beta_0.to_le_bytes());
             sh.absorb(&ct.max_limb_dot.to_le_bytes());
             sh.absorb(&(ct.stages.len() as u64).to_le_bytes());
+            for s in &ct.stages {
+                sh.absorb(&(s.in_polys as u64).to_le_bytes());
+                sh.absorb(&(s.r_i as u64).to_le_bytes());
+                sh.absorb(&(s.r_active as u64).to_le_bytes());
+                sh.absorb(&(s.n_i as u64).to_le_bytes());
+                sh.absorb(&(s.k1 as u64).to_le_bytes());
+                sh.absorb(&(s.k2 as u64).to_le_bytes());
+                sh.absorb(&(s.k_z as u64).to_le_bytes());
+                sh.absorb(&(s.active_polys as u64).to_le_bytes());
+                sh.absorb(&(s.out_polys as u64).to_le_bytes());
+                sh.absorb(&s.beta_in.to_le_bytes());
+                sh.absorb(&s.beta_w.to_le_bytes());
+                sh.absorb(&s.beta_next.to_le_bytes());
+            }
             sh.absorb(&(ct.leaf_arity as u64).to_le_bytes());
             sh.absorb(&(ct.leaf_polys as u64).to_le_bytes());
             sh.absorb(&(ct.leaf_kappa as u64).to_le_bytes());

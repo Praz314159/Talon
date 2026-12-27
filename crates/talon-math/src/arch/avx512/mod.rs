@@ -1967,4 +1967,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_avx512_c128_op_norm_le_12_bit_exact() {
+        if !has_avx512_q64() {
+            return;
+        }
+        use crate::field::q64::challenge::{Challenge128, trig_table_128_tables};
+        let (cos_t, sin_t) = trig_table_128_tables();
+        let mut prng = FastPrng::from_seed(&[0xC8u8; 32], 999);
+        let mut n_accept = 0usize;
+        let mut n_reject = 0usize;
+        for trial in 0..2000usize {
+            let mut pool = [0u8; 128];
+            for i in 0..128 {
+                pool[i] = i as u8;
+            }
+            let mut nz_idx = [0u8; 32];
+            let mut nz_sgn = [0i8; 32];
+            let sgn_bits = prng.next_u64();
+            for t in 0..32 {
+                let rem = (128 - t) as u64;
+                let r = (prng.next_u64() % rem) as usize;
+                pool.swap(t, t + r);
+                nz_idx[t] = pool[t];
+                nz_sgn[t] = if ((sgn_bits >> t) & 1) == 0 { 1 } else { -1 };
+            }
+            let scalar = Challenge128::operator_norm_le_12_scalar(&nz_idx, &nz_sgn, cos_t, sin_t);
+            let avx = unsafe { c128_op_norm_le_12_avx512(&nz_idx, &nz_sgn, cos_t, sin_t) };
+            assert_eq!(avx, scalar, "HIGH-8 AVX-512 mismatch on trial {trial}");
+            if scalar {
+                n_accept += 1;
+            } else {
+                n_reject += 1;
+            }
+        }
+        assert!(n_accept > 100 && n_reject > 1000);
+    }
 }
