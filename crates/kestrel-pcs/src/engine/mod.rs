@@ -2116,4 +2116,150 @@ mod tests {
             .expect("fused streaming Q64B8 proof must verify");
         }
     }
+
+    /// Audit v2 regression tests for HIGH-7 (no silent `.min(kappa)` rank clamp on outer
+    /// commitments) and MED-7 (full per-stage parameter binding in `params_digest()` for
+    /// `Compact32` and `Compact36` tails).
+    #[test]
+    fn test_audit_v2_high7_rank_and_med7_params_digest() {
+        let seed = [0xA2u8; 32];
+
+        // HIGH-7a: Large `stage1_kn_beta` forces outer Stage-0 commitment rank above `profile.kappa()`.
+        // Verify rank auto-scales cleanly, meets strict Profile128 Core-SVP (>= 116b PQ / >= 128b cl),
+        // and roundtrips commit -> open -> wire -> verify end-to-end.
+        let m_len = 1usize << 18;
+        let large_b1 = 1u128 << 34;
+        let p_high7 = KestrelParams::setup_with_tail_mode(
+            &seed,
+            m_len,
+            KestrelProfile::Profile128,
+            2,
+            Some(large_b1),
+            TailMode::Fanned,
+        );
+        assert!(
+            p_high7.commit_kappa() > p_high7.profile.kappa(),
+            "HIGH-7: expected commit_kappa ({}) > profile.kappa() ({}) for large stage1_kn_beta",
+            p_high7.commit_kappa(),
+            p_high7.profile.kappa()
+        );
+        let (pq, cl) = p_high7.core_svp_bits();
+        assert!(
+            pq >= 116.0 && cl >= 128.0,
+            "HIGH-7: Profile128 fell below 116b PQ / 128b cl (got {pq:.1}b/{cl:.1}b)"
+        );
+
+        let w: Vec<i64> = (0..m_len).map(|i| ((i as i64 * 13) % 17) - 8).collect();
+        let st = commit_inner(&p_high7, &w);
+        assert_eq!(st.commitment.root.kappa(), p_high7.commit_kappa());
+        let mut tr_q = Transcript::new(b"high7_e2e");
+        let r_q = challenge_q64_ext_vec(&mut tr_q, b"rq", p_high7.mu);
+        let claim = eval_mle_i64_q64_lsb(&w, &r_q);
+        let proof = open_inner(&p_high7, &st, &w, &r_q, claim);
+        let bytes = proof.to_bytes();
+        let dec = KestrelProof::from_bytes(&bytes, &p_high7).expect("HIGH-7 wire decode");
+        verify_inner(&p_high7, &st.commitment, &r_q, claim, &dec)
+            .expect("HIGH-7 proof with expanded commit_kappa must verify");
+
+        // HIGH-7b: Huge witness size M = 2^30 with Profile128 + stage1_kn_beta never silently clamps.
+        let p_big = KestrelParams::setup_with_tail_mode(
+            &seed,
+            1usize << 30,
+            KestrelProfile::Profile128,
+            2,
+            Some(1u128 << 33),
+            TailMode::Tucked,
+        );
+        let (pq_big, cl_big) = p_big.core_svp_bits();
+        assert!(
+            pq_big >= 116.0 && cl_big >= 128.0,
+            "HIGH-7b: M=2^30 Profile128 fell below 116b PQ / 128b cl (got {pq_big:.1}b/{cl_big:.1}b)"
+        );
+
+        // MED-7a: Compact32 per-stage fields must all influence `params_digest()`.
+        let base_c32 = KestrelParams::setup_with_tail_mode(
+            &seed,
+            1usize << 22,
+            KestrelProfile::Profile128,
+            2,
+            None,
+            TailMode::Compact32,
+        );
+        let ct32 = base_c32
+            .compact32_tail
+            .as_ref()
+            .expect("compact32_tail present");
+        assert!(
+            !ct32.stages.is_empty(),
+            "MED-7a requires non-empty Compact32 tail stages"
+        );
+        let d_c32 = base_c32.params_digest();
+
+        for mutator in [
+            Box::new(|p: &mut KestrelParams| p.compact32_tail.as_mut().unwrap().limb_bits += 1)
+                as Box<dyn Fn(&mut KestrelParams)>,
+            Box::new(|p: &mut KestrelParams| p.compact32_tail.as_mut().unwrap().stages[0].k1 += 1),
+            Box::new(|p: &mut KestrelParams| p.compact32_tail.as_mut().unwrap().stages[0].k2 += 1),
+            Box::new(|p: &mut KestrelParams| p.compact32_tail.as_mut().unwrap().stages[0].k_z += 1),
+            Box::new(|p: &mut KestrelParams| {
+                p.compact32_tail.as_mut().unwrap().stages[0].beta_w += 1
+            }),
+            Box::new(|p: &mut KestrelParams| {
+                p.compact32_tail.as_mut().unwrap().stages[0].beta_next += 1
+            }),
+            Box::new(|p: &mut KestrelParams| {
+                p.compact32_tail.as_mut().unwrap().stages[0].max_row_fill += 1
+            }),
+        ] {
+            let mut mutated = base_c32.clone();
+            mutator(&mut mutated);
+            mutated.refresh_params_digest();
+            assert_ne!(
+                mutated.params_digest(),
+                d_c32,
+                "MED-7a: Compact32 per-stage mutation did not change params_digest"
+            );
+        }
+
+        // MED-7b: Compact36 per-stage fields must all influence `params_digest()`.
+        let base_c36 = KestrelParams::setup_with_tail_mode(
+            &seed,
+            1usize << 22,
+            KestrelProfile::Profile128,
+            2,
+            None,
+            TailMode::Compact36,
+        );
+        let ct36 = base_c36
+            .compact_tail
+            .as_ref()
+            .expect("compact_tail present");
+        assert!(
+            !ct36.stages.is_empty(),
+            "MED-7b requires non-empty Compact36 tail stages"
+        );
+        let d_c36 = base_c36.params_digest();
+
+        for mutator in [
+            Box::new(|p: &mut KestrelParams| p.compact_tail.as_mut().unwrap().stages[0].k1 += 1)
+                as Box<dyn Fn(&mut KestrelParams)>,
+            Box::new(|p: &mut KestrelParams| p.compact_tail.as_mut().unwrap().stages[0].k2 += 1),
+            Box::new(|p: &mut KestrelParams| p.compact_tail.as_mut().unwrap().stages[0].k_z += 1),
+            Box::new(|p: &mut KestrelParams| {
+                p.compact_tail.as_mut().unwrap().stages[0].beta_w += 1
+            }),
+            Box::new(|p: &mut KestrelParams| {
+                p.compact_tail.as_mut().unwrap().stages[0].beta_next += 1
+            }),
+        ] {
+            let mut mutated = base_c36.clone();
+            mutator(&mut mutated);
+            mutated.refresh_params_digest();
+            assert_ne!(
+                mutated.params_digest(),
+                d_c36,
+                "MED-7b: Compact36 per-stage mutation did not change params_digest"
+            );
+        }
+    }
 }

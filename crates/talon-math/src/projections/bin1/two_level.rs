@@ -10,7 +10,8 @@ use crate::transcript::Transcript;
 
 /// **2-Level Composed $\mathrm{Bin}_1^{(2)}$ Projection** $\bm \Pi^{(2)} = \bm J_2 (\bm I_m \otimes \bm J_1)$:
 /// - Only **`256` output coordinates** (`4×` smaller wire size than `Kn2Level`'s `1,024`!).
-/// - Exact CLT-free soundness via Theorem A.7 + Jensen Frobenius convexity (`extraction_factor = 12`).
+/// - Exact CLT-free soundness via `Talon.ComposedBin1Modular.bin1_2level_modq_soundness_128nonce`
+///   (`extraction_factor = 6`, 128-nonce union bound, 0 custom axioms / 0 `sorry`).
 /// - **Sublinear verifier MLE evaluation** in $O(n_{\mathrm{in}} + 256 m) = O(\sqrt{256 N}) = O(M^{1/4})$!
 #[derive(Clone, Debug)]
 pub struct Bin1Proj2Level {

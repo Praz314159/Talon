@@ -161,4 +161,115 @@ mod tests {
         rdr.finish().unwrap();
         assert_eq!(dec, proof);
     }
+
+    #[test]
+    fn test_high8_certified_integer_challenge_tables_and_u192_ball() {
+        use crate::field::q64::challenge::{
+            COS_SCALE_BITS, Challenge128, cos_256_scale24, sin_256_scale24,
+        };
+
+        let scale = (1u64 << COS_SCALE_BITS) as f64;
+        // 1. Verify exact quarter-wave integer trig table against high-precision f64 across all 256 angles
+        assert_eq!(cos_256_scale24(0), 1 << COS_SCALE_BITS);
+        assert_eq!(cos_256_scale24(64), 0);
+        assert_eq!(cos_256_scale24(128), -(1 << COS_SCALE_BITS));
+        assert_eq!(sin_256_scale24(0), 0);
+        assert_eq!(sin_256_scale24(64), 1 << COS_SCALE_BITS);
+        assert_eq!(sin_256_scale24(192), -(1 << COS_SCALE_BITS));
+        for m in 0..256usize {
+            let theta = std::f64::consts::PI * (m as f64) / 128.0;
+            let c_err = (cos_256_scale24(m) as f64 - theta.cos() * scale).abs();
+            let s_err = (sin_256_scale24(m) as f64 - theta.sin() * scale).abs();
+            assert!(c_err < 0.501, "cos_256_scale24({m}) err={c_err}");
+            assert!(s_err < 0.501, "sin_256_scale24({m}) err={s_err}");
+            assert_eq!(cos_256_scale24((m + 128) & 255), -cos_256_scale24(m));
+            assert_eq!(sin_256_scale24((m + 128) & 255), -sin_256_scale24(m));
+        }
+
+        // 2. Challenge128: certified integer predicate implies true real ||M_c||_op <= 12.0,
+        //    deterministic try_sample_vec, and rejects high-norm candidates.
+        let mut tr1 = Transcript::new(b"high8_c128");
+        let mut tr2 = Transcript::new(b"high8_c128");
+        let c128_a = Challenge128::try_sample_vec(&mut tr1, b"c", 64).expect("sample C128");
+        let c128_b = Challenge128::try_sample_vec(&mut tr2, b"c", 64).expect("sample C128");
+        for (a, b) in c128_a.iter().zip(c128_b.iter()) {
+            assert_eq!(a.nz_idx, b.nz_idx);
+            assert_eq!(a.nz_sgn, b.nz_sgn);
+            assert!(a.operator_norm_le_12());
+            // Independent f64 reference DFT check
+            let mut max_norm = 0.0f64;
+            for k in 0..64usize {
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for t in 0..32 {
+                    let theta = std::f64::consts::PI
+                        * ((2 * k + 1) * (a.nz_idx[t] as usize)) as f64
+                        / 128.0;
+                    let s = a.nz_sgn[t] as f64;
+                    re += s * theta.cos();
+                    im += s * theta.sin();
+                }
+                max_norm = max_norm.max((re * re + im * im).sqrt());
+            }
+            assert!(
+                max_norm <= 12.0,
+                "Challenge128 certified predicate leaked norm={max_norm}"
+            );
+        }
+        let bad_c128 = Challenge128 {
+            nz_idx: std::array::from_fn(|i| i as u8),
+            nz_sgn: [1i8; 32],
+        };
+        assert!(!bad_c128.operator_norm_le_12());
+
+        // 3. Challenge64: exact U192 B_{72}\{0} sampling + certified integer ||c||_op <= 14.5 predicate.
+        let mut tr3 = Transcript::new(b"high8_c64");
+        let mut tr4 = Transcript::new(b"high8_c64");
+        let c64_a = Challenge64::try_sample_vec(&mut tr3, b"c", 64).expect("sample C64");
+        let c64_b = Challenge64::try_sample_vec(&mut tr4, b"c", 64).expect("sample C64");
+        assert_eq!(c64_a, c64_b);
+        for c in &c64_a {
+            assert!(c.n_terms > 0 && c.n_terms <= R64_D);
+            assert!(c.operator_norm_le_bound());
+            let mut seen = [false; R64_D];
+            let mut l1 = 0u32;
+            let mut l2_sq = 0u32;
+            for &(pos, val) in c.active_terms() {
+                assert!((pos as usize) < R64_D && !seen[pos as usize]);
+                seen[pos as usize] = true;
+                assert!(matches!(val, -2 | -1 | 1 | 2));
+                let av = val.unsigned_abs() as u32;
+                l1 += av;
+                l2_sq += av * av;
+            }
+            assert!(l2_sq > 0 && l2_sq <= Challenge64::L2_SQ as u32);
+            assert!(l1 <= 66);
+            // Independent f64 reference DFT check
+            let mut max_norm = 0.0f64;
+            for j in 0..32usize {
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for &(pos, val) in c.active_terms() {
+                    let theta = std::f64::consts::PI * ((2 * j + 1) * (pos as usize)) as f64 / 64.0;
+                    let v = val as f64;
+                    re += v * theta.cos();
+                    im += v * theta.sin();
+                }
+                max_norm = max_norm.max((re * re + im * im).sqrt());
+            }
+            assert!(
+                max_norm <= CHALLENGE64_OP_BOUND_F64,
+                "Challenge64 certified predicate leaked norm={max_norm}"
+            );
+        }
+        let mut bad_terms = [(0u8, 0i8); R64_D];
+        for i in 0..16 {
+            bad_terms[i] = (i as u8, 2i8);
+        }
+        let bad_c64 = Challenge64 {
+            terms: bad_terms,
+            n_terms: 16,
+        };
+        assert!(!bad_c64.operator_norm_le_bound());
+    }
 }
