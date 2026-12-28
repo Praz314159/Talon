@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod csv;
+
 use std::time::Instant;
 
 use kestrel_bin::{
@@ -948,6 +950,14 @@ fn bench_peregrine(
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first()
+        && (first.starts_with("csv-") || first == "csv-help")
+    {
+        csv::run_csv_subcommand(first, &raw_args[1..]);
+        return;
+    }
+
     let cli = parse_cli();
     let cfg = match cli.threads {
         Some(n) => ProverConfig::with_threads(n),
