@@ -37,6 +37,9 @@ COMMON OPTIONS:
   --threads <csv>      Thread counts for csv-threads (default 1,2,4,8,16)
   --n-sigs <n>         Signature count for csv-peregrine-32k (default 32768)
   --corpus-size <n>    Distinct honest fn-dsa 0.3.0 keys (0 = full N, default 0)
+  --modes <csv>        Peregrine modes: subset of fndsa,alg,legacy (default fndsa,alg,legacy)
+  --salt-modes <csv>   FN-DSA salt modes: subset of common,per-record (default common,per-record)
+  --prehash <mode>     Statement prehash: shake256|blake3 (default shake256)
   --mu-list <csv>      Binary-field mu scales for csv-kestrel-bin (default 23,24,25,26)
   --no-header          Suppress CSV header line"
     );

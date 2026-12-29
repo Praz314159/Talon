@@ -34,7 +34,7 @@ const _: () = assert!((FALCON_Q as u64).wrapping_mul(INV_12289_U64) == 1);
 /// Convert a canonical Goldilocks residue `v in [0, p_GL)` representing a small signed integer
 /// `|x| < p_GL / 2` back to exact signed `i64`.
 #[inline(always)]
-fn gl_to_centered_i64(v: u64) -> i64 {
+pub(crate) fn gl_to_centered_i64(v: u64) -> i64 {
     if v > HALF_GL {
         -((GOLDILOCKS_P - v) as i64)
     } else {
@@ -85,20 +85,9 @@ pub fn forward_i16_gl512_scaled(ntt: &GlNttPlan, poly: &[i16; FALCON_N]) -> [u64
     buf
 }
 
-/// Forward 512-pt Goldilocks NTT of a small signed integer polynomial `h` (unscaled).
-#[inline]
-pub fn forward_i64_gl512(ntt: &GlNttPlan, poly: &[i64; FALCON_N]) -> [u64; FALCON_N] {
-    let mut buf = [0u64; FALCON_N];
-    for j in 0..FALCON_N {
-        buf[j] = gl_from_i64(poly[j]);
-    }
-    ntt.forward(&mut buf);
-    buf
-}
-
 /// Exact division-free `num / 12289` returning `None` if `num` is not exactly divisible by `12289`.
 #[inline(always)]
-fn exact_div_falcon_q(num: i64) -> Option<i64> {
+pub(crate) fn exact_div_falcon_q(num: i64) -> Option<i64> {
     let k = (num as u64).wrapping_mul(INV_12289_U64) as i64;
     if (k as i128) * (FALCON_Q as i128) == (num as i128) {
         Some(k)

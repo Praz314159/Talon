@@ -23,8 +23,6 @@
 mod epoch;
 pub mod error;
 pub mod fndsa;
-pub mod fndsa_alg;
-pub mod fndsa_full;
 pub mod ntt_ring;
 pub mod piop;
 mod statement;
@@ -32,6 +30,12 @@ mod streaming;
 #[cfg(test)]
 mod tests;
 pub mod wire;
+
+pub use fndsa::{
+    DigitSplitProof, FndsaAlgProof, FndsaCorpus, FndsaFullProof, FndsaProveProfile,
+    FndsaPublicKeyBytes, FndsaSaltFrame, FndsaSaltMode, FndsaSignatureBytes, FndsaVerifyProfile,
+    PeregrineFndsa, QuarticRangeProof, UnifiedRelationProof,
+};
 
 use kestrel_pcs::{
     KestrelCommitment, KestrelHalfState, KestrelParams, KestrelProfile, KestrelProof, Q64SisNode,

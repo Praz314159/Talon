@@ -1,10 +1,19 @@
-//! AVX-512 SIMD front-end kernels for FN-DSA-512 (Falcon-512):
+//! AVX-512 SIMD kernels for FN-DSA-512 (Falcon-512) front-end decoding and unified-relation sumcheck:
 //! - `compact_h2p_candidates_falcon512_avx512`: AVX-512VBMI2 (`vpcompressw`) branchless
 //!   rejection-sampling compaction (`< 61445`) + exact branchless `mod 12289` centering.
 //! - `unpack_fndsa512_pk_avx512`: AVX-512BW 14-bit big-endian public-key unpacking (`896 B -> 512 i16`)
 //!   with canonical `< 12289` validation and centering in `[-6144, 6144]`.
+//! - `peregrine_fndsa_unified_round2plus_pair_avx512`: 8-wide AVX-512 unified-relation Round-2+
+//!   512-coefficient pair evaluator for compressed-encoding FN-DSA-512 aggregation.
 
 use std::arch::x86_64::*;
+
+use super::dispatch::{FndsaUnifiedRound2PairIn, FndsaUnifiedRound2PairOut};
+use super::q64::{
+    hsum_q64_x8, load8_q64ext_soa, q64_add_x8, q64_mul_small_x8, q64_sub_x8, q64ext_mul_x8,
+    q64ext_sq_x8,
+};
+use crate::field::q64::Q64Ext;
 
 const FALCON_N: usize = 512;
 const FALCON_Q_U16: u16 = 12_289;
@@ -104,7 +113,8 @@ pub unsafe fn compact_h2p_candidates_falcon512_avx512(
 ///
 /// Validates that EVERY unpacked 14-bit residue lies strictly in `[0, 12288]` and writes
 /// centered signed coefficients in `[-6144, 6144]` to `out`. Returns `false` if any
-/// coefficient is non-canonical (`>= 12289`).
+/// coefficient is non-canonical (`>= 12289`); when `false` is returned, `out` may contain
+/// partially unpacked values and must be discarded by the caller.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn unpack_fndsa512_pk_avx512(payload: &[u8; 896], out: &mut [i16; FALCON_N]) -> bool {
     unsafe {
@@ -160,5 +170,200 @@ pub unsafe fn unpack_fndsa512_pk_avx512(payload: &[u8; 896], out: &mut [i16; FAL
         }
 
         bad == 0
+    }
+}
+
+/// Linearly extrapolate an 8-lane SoA pair `(u0, u1)` to points `t in {2, 3}`:
+/// `u2 = 2*u1 - u0`, `u3 = 3*u1 - 2*u0`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn extrap_23_soa_x8(
+    u0: (__m512i, __m512i),
+    u1: (__m512i, __m512i),
+) -> ((__m512i, __m512i), (__m512i, __m512i)) {
+    unsafe {
+        let d0 = q64_sub_x8(u1.0, u0.0);
+        let d1 = q64_sub_x8(u1.1, u0.1);
+        let u2 = (q64_add_x8(u1.0, d0), q64_add_x8(u1.1, d1));
+        let u3 = (q64_add_x8(u2.0, d0), q64_add_x8(u2.1, d1));
+        (u2, u3)
+    }
+}
+
+/// Accumulate `acc_{0,2,3} += sq(u_{0,2,3})` across points `t in {0, 2, 3}`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn acc_sq_023_x8(
+    u0: (__m512i, __m512i),
+    u2: (__m512i, __m512i),
+    u3: (__m512i, __m512i),
+    acc: &mut [(__m512i, __m512i); 3],
+) {
+    unsafe {
+        for (idx, u) in [u0, u2, u3].into_iter().enumerate() {
+            let (s0, s1) = q64ext_sq_x8(u.0, u.1);
+            acc[idx].0 = q64_add_x8(acc[idx].0, s0);
+            acc[idx].1 = q64_add_x8(acc[idx].1, s1);
+        }
+    }
+}
+
+/// Accumulate `rg_{0,2,3} += w * (x^2 + x)` across points `t in {0, 2, 3}` for one digit block.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn acc_weighted_quad_023_x8(
+    w: (__m512i, __m512i),
+    x0: (__m512i, __m512i),
+    x2: (__m512i, __m512i),
+    x3: (__m512i, __m512i),
+    rg: &mut [(__m512i, __m512i); 3],
+) {
+    unsafe {
+        for (idx, x) in [x0, x2, x3].into_iter().enumerate() {
+            let (sq0, sq1) = q64ext_sq_x8(x.0, x.1);
+            let (p0, p1) = q64ext_mul_x8(w.0, w.1, q64_add_x8(sq0, x.0), q64_add_x8(sq1, x.1));
+            rg[idx].0 = q64_add_x8(rg[idx].0, p0);
+            rg[idx].1 = q64_add_x8(rg[idx].1, p1);
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+unsafe fn finalize_soa_x8(v: (__m512i, __m512i)) -> Q64Ext {
+    unsafe {
+        Q64Ext {
+            c0: hsum_q64_x8(v.0),
+            c1: hsum_q64_x8(v.1),
+        }
+    }
+}
+
+/// 8-wide AVX-512 unified-relation Round-2+ inner 512-coefficient pair kernel for compressed-encoding
+/// FN-DSA-512 aggregation: computes `(n0, n2, n3, bud0, bud1, rg0, rg2, rg3, rl0, rl1, rb0, rb2, rb3)`
+/// in ONE unit-stride 64-iteration AVX-512 pass using 2-mul `q64ext_sq_x8` and 3-mul `q64ext_mul_x8`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn peregrine_fndsa_unified_round2plus_pair_avx512(
+    inp: &FndsaUnifiedRound2PairIn<'_>,
+) -> FndsaUnifiedRound2PairOut {
+    unsafe {
+        let zero = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        let v8 = _mm512_set1_epi64(8);
+        let v128 = _mm512_set1_epi64(128);
+        let v1092 = _mm512_set1_epi64(1_092);
+        let vfq = _mm512_set1_epi64(12_289);
+
+        let mut norm = [zero; 3]; // t in {0, 2, 3}
+        let mut bud = [zero; 2]; // t in {0, 1}
+        let mut rg = [zero; 3]; // t in {0, 2, 3}
+        let mut rl = [zero; 2]; // t in {0, 1}
+        let mut rb = [zero; 3]; // t in {0, 2, 3}
+
+        let mut j = 0usize;
+        while j < FALCON_N {
+            // 1. s1 + k -> norm(s1^2) + linear ring term eq_rcoef * (s1 - 12289*k)
+            let u0 = load8_q64ext_soa(inp.s1_0.as_ptr().add(j));
+            let u1 = load8_q64ext_soa(inp.s1_1.as_ptr().add(j));
+            let (u2, u3) = extrap_23_soa_x8(u0, u1);
+            acc_sq_023_x8(u0, u2, u3, &mut norm);
+
+            let k0 = load8_q64ext_soa(inp.k_0.as_ptr().add(j));
+            let k1 = load8_q64ext_soa(inp.k_1.as_ptr().add(j));
+            let ecr = load8_q64ext_soa(inp.eq_rcoef.as_ptr().add(j));
+            for (idx, (u, k)) in [(u0, k0), (u1, k1)].into_iter().enumerate() {
+                let lin0 = q64_sub_x8(u.0, q64_mul_small_x8(k.0, vfq));
+                let lin1 = q64_sub_x8(u.1, q64_mul_small_x8(k.1, vfq));
+                let (p0, p1) = q64ext_mul_x8(ecr.0, ecr.1, lin0, lin1);
+                rl[idx].0 = q64_add_x8(rl[idx].0, p0);
+                rl[idx].1 = q64_add_x8(rl[idx].1, p1);
+            }
+
+            // 2. Compressed digits a0, a1, a2 -> M = a0 + 8*a1 + 128*a2 + 1092, bud, rg(a0, a1, a2)
+            let x0 = load8_q64ext_soa(inp.a0_0.as_ptr().add(j));
+            let x1 = load8_q64ext_soa(inp.a0_1.as_ptr().add(j));
+            let (x2, x3) = extrap_23_soa_x8(x0, x1);
+            let d0 = load8_q64ext_soa(inp.ec2_d0.as_ptr().add(j));
+            acc_weighted_quad_023_x8(d0, x0, x2, x3, &mut rg);
+
+            let y0 = load8_q64ext_soa(inp.a1_0.as_ptr().add(j));
+            let y1 = load8_q64ext_soa(inp.a1_1.as_ptr().add(j));
+            let (y2, y3) = extrap_23_soa_x8(y0, y1);
+            let d1 = load8_q64ext_soa(inp.ec2_d1.as_ptr().add(j));
+            acc_weighted_quad_023_x8(d1, y0, y2, y3, &mut rg);
+
+            let z0 = load8_q64ext_soa(inp.a2_0.as_ptr().add(j));
+            let z1 = load8_q64ext_soa(inp.a2_1.as_ptr().add(j));
+            bud[0] = (q64_add_x8(bud[0].0, z0.0), q64_add_x8(bud[0].1, z0.1));
+            bud[1] = (q64_add_x8(bud[1].0, z1.0), q64_add_x8(bud[1].1, z1.1));
+            let (z2, z3) = extrap_23_soa_x8(z0, z1);
+            let d2 = load8_q64ext_soa(inp.ec2_d2.as_ptr().add(j));
+            acc_weighted_quad_023_x8(d2, z0, z2, z3, &mut rg);
+
+            let m0 = (
+                q64_add_x8(
+                    q64_add_x8(x0.0, q64_mul_small_x8(y0.0, v8)),
+                    q64_add_x8(q64_mul_small_x8(z0.0, v128), v1092),
+                ),
+                q64_add_x8(
+                    q64_add_x8(x0.1, q64_mul_small_x8(y0.1, v8)),
+                    q64_mul_small_x8(z0.1, v128),
+                ),
+            );
+            let m1 = (
+                q64_add_x8(
+                    q64_add_x8(x1.0, q64_mul_small_x8(y1.0, v8)),
+                    q64_add_x8(q64_mul_small_x8(z1.0, v128), v1092),
+                ),
+                q64_add_x8(
+                    q64_add_x8(x1.1, q64_mul_small_x8(y1.1, v8)),
+                    q64_mul_small_x8(z1.1, v128),
+                ),
+            );
+            let (m2, m3) = extrap_23_soa_x8(m0, m1);
+            acc_sq_023_x8(m0, m2, m3, &mut norm);
+
+            // 3. Sign bits sigma -> rg(sigma^2) + bilinear ring term wr * sigma * M
+            let sg0 = load8_q64ext_soa(inp.sg_0.as_ptr().add(j));
+            let sg1 = load8_q64ext_soa(inp.sg_1.as_ptr().add(j));
+            let (sg2, sg3) = extrap_23_soa_x8(sg0, sg1);
+            let d3 = load8_q64ext_soa(inp.ec2_d3.as_ptr().add(j));
+            for (idx, sg) in [sg0, sg2, sg3].into_iter().enumerate() {
+                let (sq0, sq1) = q64ext_sq_x8(sg.0, sg.1);
+                let (p0, p1) = q64ext_mul_x8(d3.0, d3.1, sq0, sq1);
+                rg[idx].0 = q64_add_x8(rg[idx].0, p0);
+                rg[idx].1 = q64_add_x8(rg[idx].1, p1);
+            }
+
+            let w0 = load8_q64ext_soa(inp.wr_0.as_ptr().add(j));
+            let w1 = load8_q64ext_soa(inp.wr_1.as_ptr().add(j));
+            let (w2, w3) = extrap_23_soa_x8(w0, w1);
+            for (idx, (w, sg, m)) in [(w0, sg0, m0), (w2, sg2, m2), (w3, sg3, m3)]
+                .into_iter()
+                .enumerate()
+            {
+                let (sm0, sm1) = q64ext_mul_x8(sg.0, sg.1, m.0, m.1);
+                let (p0, p1) = q64ext_mul_x8(w.0, w.1, sm0, sm1);
+                rb[idx].0 = q64_add_x8(rb[idx].0, p0);
+                rb[idx].1 = q64_add_x8(rb[idx].1, p1);
+            }
+
+            j += 8;
+        }
+
+        FndsaUnifiedRound2PairOut {
+            n0: finalize_soa_x8(norm[0]),
+            n2: finalize_soa_x8(norm[1]),
+            n3: finalize_soa_x8(norm[2]),
+            bud0: finalize_soa_x8(bud[0]),
+            bud1: finalize_soa_x8(bud[1]),
+            rg0: finalize_soa_x8(rg[0]),
+            rg2: finalize_soa_x8(rg[1]),
+            rg3: finalize_soa_x8(rg[2]),
+            rl0: finalize_soa_x8(rl[0]),
+            rl1: finalize_soa_x8(rl[1]),
+            rb0: finalize_soa_x8(rb[0]),
+            rb2: finalize_soa_x8(rb[1]),
+            rb3: finalize_soa_x8(rb[2]),
+        }
     }
 }

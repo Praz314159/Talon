@@ -3,10 +3,11 @@
 //! - `rokoko`:    Kestrel RoKoko/Akita 32-bit parity sweep (`Fanned`, ablation `Compact36`/`Compact32`, `Tucked`)
 //! - `bin`:       Kestrel-Bin v2 (`120b` PQ, $\kappa_S = 2$, 2p)
 //! - `bin-r1`:    Kestrel-Bin Rank-1 (`R1Strict` 3p & `R1Fast` 2p)
-//! - `peregrine`: Peregrine single-field Falcon-512 aggregation (`Stream` Common/PerRecord + `Epoch`)
+//! - `peregrine`:       Peregrine single-field Falcon-512 aggregation (`Stream` Common/PerRecord + `Epoch`)
+//! - `peregrine-fndsa`: Real `fn-dsa 0.3.0` end-to-end parity (`Peregrine-Alg` + `Peregrine-FNDSA`)
 //!
 //! Usage:
-//!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
+//!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|peregrine-fndsa|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
 
 #![forbid(unsafe_code)]
 
@@ -24,10 +25,9 @@ use kestrel_pcs::{
     open_i8 as pcs_open_i8, open_i32_b16 as pcs_open_i32_b16, verify as pcs_verify,
 };
 use peregrine::{
-    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PrehashMode, StreamingProof,
-    StreamingTargets,
+    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PeregrineFndsa, PrehashMode,
+    StreamingProof, StreamingTargets,
     fndsa::{FndsaSaltMode, generate_honest_fndsa512_corpus},
-    fndsa_full::PeregrineFndsa,
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
@@ -47,6 +47,7 @@ struct Cli {
     profile: bool,
     max_mu: usize,
     tail: TailMode,
+    tail_explicit: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -57,6 +58,7 @@ fn parse_cli() -> Cli {
         profile: false,
         max_mu: 26,
         tail: TailMode::Fanned,
+        tail_explicit: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -75,6 +77,7 @@ fn parse_cli() -> Cli {
                 i += 2;
             }
             "--tail" if i + 1 < args.len() => {
+                cli.tail_explicit = true;
                 cli.tail = match args[i + 1].to_ascii_lowercase().as_str() {
                     "fanned" | "q64" => TailMode::Fanned,
                     "compact36" => TailMode::Compact36,
@@ -99,7 +102,7 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]"
+                    "Usage: talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|peregrine-fndsa|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]"
                 );
                 std::process::exit(0);
             }
@@ -999,13 +1002,12 @@ fn bench_peregrine_fndsa(
 ) {
     let seed = [0x42u8; 32];
     let cfg_1t = ProverConfig::with_threads(1);
-    let max_n = if max_mu < 15 { 1usize << max_mu } else { 32768 };
 
     talon_math::config::with_threads(cfg.threads, || {
         println!(
             "\n=== Peregrine Real FN-DSA v1.2 End-to-End Parity (fn-dsa 0.3.0, seed=0xA3E15120, threads={}, AVX-512={}) ===",
             talon_math::config::num_threads(),
-            has_avx512bw()
+            talon_math::arch::avx512::has_avx512_q64(),
         );
         let tails: Vec<TailMode> = match only_tail {
             Some(t) => vec![t],
@@ -1013,7 +1015,8 @@ fn bench_peregrine_fndsa(
         };
 
         for &n_sigs in &[256usize, 1024, 4096, 32768] {
-            if n_sigs > max_n {
+            let log_n = n_sigs.trailing_zeros() as usize;
+            if log_n + 9 > max_mu {
                 continue;
             }
             let t_gen = Instant::now();
@@ -1068,7 +1071,7 @@ fn bench_peregrine_fndsa(
                 );
                 if show_prof {
                     println!(
-                        "  [Alg  prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} ht={:.1} sc={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p={:.2} stmt={:.2} pk={:.2} piop={:.2} pcs={:.2}",
+                        "  [Alg  prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} ht={:.1} rel={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p_pk={:.2} stmt={:.2} piop={:.2} pcs={:.2}",
                         pa.prep_decode_ms,
                         pa.prep_h2p_ms,
                         pa.stmt_hash_ms,
@@ -1077,19 +1080,18 @@ fn bench_peregrine_fndsa(
                         pa.commit_ms,
                         pa.bin1_ms,
                         pa.h_tilde_ms,
-                        pa.piop_sc_ms,
+                        pa.relation_sc_ms,
                         pa.pcs_open_ms,
                         pa.encode_ms,
                         va_par.decode_ms,
-                        va_par.h2p_ms,
+                        va_par.h2p_and_pk_ms,
                         va_par.stmt_hash_ms,
-                        va_par.pk_dot_ms,
                         va_par.piop_ver_ms,
                         va_par.pcs_ver_ms,
                     );
                 }
 
-                // 2. Peregrine-FNDSA (end-to-end from raw bytes, EXACT Aerie compressed-encoding statement)
+                // 2. Peregrine-FNDSA (end-to-end from raw bytes, exact compressed-encoding statement)
                 let t_su_f = Instant::now();
                 let full = PeregrineFndsa::setup_128bit_pq(&seed, n_sigs, tail);
                 let su_f_ms = t_su_f.elapsed().as_secs_f64() * 1e3;
@@ -1125,7 +1127,7 @@ fn bench_peregrine_fndsa(
                 );
                 if show_prof {
                     println!(
-                        "  [Full prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} s1={:.1} s2={:.1} ht={:.1} s3={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p={:.2} stmt={:.2} pk={:.2} piop={:.2} pcs={:.2}",
+                        "  [Full prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} ds={:.1} qr={:.1} rel={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p_pk={:.2} stmt={:.2} piop={:.2} pcs={:.2}",
                         pf.prep_decode_ms,
                         pf.prep_h2p_ms,
                         pf.stmt_hash_ms,
@@ -1133,16 +1135,14 @@ fn bench_peregrine_fndsa(
                         pf.witness_ms,
                         pf.commit_ms,
                         pf.bin1_ms,
-                        pf.stage1_ms,
-                        pf.stage2_ms,
-                        pf.h_tilde_ms,
-                        pf.piop_sc_ms,
+                        pf.digit_split_ms,
+                        pf.quartic_range_ms,
+                        pf.relation_sc_ms,
                         pf.pcs_open_ms,
                         pf.encode_ms,
                         vf_par.decode_ms,
-                        vf_par.h2p_ms,
+                        vf_par.h2p_and_pk_ms,
                         vf_par.stmt_hash_ms,
-                        vf_par.pk_dot_ms,
                         vf_par.piop_ver_ms,
                         vf_par.pcs_ver_ms,
                     );
@@ -1166,63 +1166,19 @@ fn main() {
         Some(n) => ProverConfig::with_threads(n),
         None => ProverConfig::auto(),
     };
+    let tail_filter = if cli.tail_explicit || cli.profile {
+        Some(cli.tail)
+    } else {
+        None
+    };
     match cli.suite.as_str() {
         "pcs" => bench_pcs(&cfg, cli.max_mu),
         "pcs-ab" => bench_pcs_ab(&cfg, cli.max_mu),
         "rokoko" => bench_rokoko(&cfg, cli.max_mu),
         "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
-        "peregrine" | "peregrine-v5" => bench_peregrine(
-            &cfg,
-            cli.max_mu,
-            cli.profile,
-            if cli.profile { Some(cli.tail) } else { None },
-        ),
-        "peregrine-fndsa" => bench_peregrine_fndsa(&cfg, cli.max_mu, cli.profile, None),
-        "peregrine-fndsa-alg-rss" => {
-            let corpus = generate_honest_fndsa512_corpus(32768, 0xA3E1_5120, FndsaSaltMode::Common);
-            let alg = Peregrine::setup_128bit_pq(&[0x42u8; 32], 32768, cli.tail);
-            let (bytes, p) = alg
-                .prove_fndsa_alg_bytes(
-                    &corpus.pks,
-                    &corpus.messages,
-                    &corpus.sigs,
-                    FndsaSaltMode::Common,
-                    &cfg,
-                )
-                .expect("peregrine-alg rss prove failed");
-            let v = alg
-                .verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg)
-                .expect("peregrine-alg rss verify failed");
-            println!(
-                "RSS-Alg N=32768 | proof={:.2} KiB | prove={:.1}ms | ver={:.2}ms",
-                (bytes.len() as f64) / 1024.0,
-                p.total_ms,
-                v.total_ms
-            );
-        }
-        "peregrine-fndsa-full-rss" => {
-            let corpus = generate_honest_fndsa512_corpus(32768, 0xA3E1_5120, FndsaSaltMode::Common);
-            let full = PeregrineFndsa::setup_128bit_pq(&[0x42u8; 32], 32768, cli.tail);
-            let (bytes, p) = full
-                .prove_bytes(
-                    &corpus.pks,
-                    &corpus.messages,
-                    &corpus.sigs,
-                    FndsaSaltMode::Common,
-                    &cfg,
-                )
-                .expect("peregrine-fndsa rss prove failed");
-            let v = full
-                .verify_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg)
-                .expect("peregrine-fndsa rss verify failed");
-            println!(
-                "RSS-Full N=32768 | proof={:.2} KiB | prove={:.1}ms | ver={:.2}ms",
-                (bytes.len() as f64) / 1024.0,
-                p.total_ms,
-                v.total_ms
-            );
-        }
+        "peregrine" | "peregrine-v5" => bench_peregrine(&cfg, cli.max_mu, cli.profile, tail_filter),
+        "peregrine-fndsa" => bench_peregrine_fndsa(&cfg, cli.max_mu, cli.profile, tail_filter),
         "all" => {
             bench_pcs(&cfg, cli.max_mu);
             bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);

@@ -1,18 +1,10 @@
 //! End-to-end FN-DSA v1.2 **algebraic** Falcon-512 aggregation (`Peregrine-Alg`).
 //!
 //! Starts from canonical raw bytes (`897`-byte verifying keys, `666`-byte padded signatures,
-//! arbitrary messages) and enforces full timer parity with Aerie:
-//! - Prover times: canonical byte decoding, `hpk = SHAKE256(pk, 64)`, `HashToPoint` (producing
-//!   distinct per-record targets even in common-salt mode), native Falcon-512 norm + congruence
-//!   verification, `s1` recovery, quotient `k_i` + Lagrange slack `e_i`, Kestrel commit,
-//!   `Bin1^(2)` projection, unified sumcheck, Kestrel PCS open, and canonical wire serialization.
-//! - Verifier times: canonical wire deserialization, `hpk` + `HashToPoint` target derivation,
-//!   statement binding, canonical public-key decoding + streaming contraction, sumcheck + `Bin1^(2)`
-//!   verification, and Kestrel PCS verification.
-//!
-//! Proves the algebraic Falcon-512 relation (`s1 + h * s2 = c mod 12289`, `||s1||^2 + ||s2||^2 <= beta_F^2`)
-//! without the `fn-dsa` compressed-encoding budget check (see [`crate::fndsa_full`] for full
-//! `Peregrine-FNDSA` proving the exact Aerie compressed-encoding statement).
+//! arbitrary messages) and proves the algebraic Falcon-512 relation
+//! (`s1 + h * s2 == c (mod 12289)`, `||s1||_2^2 + ||s2||_2^2 <= beta_F^2`) backed by `kestrel-pcs`
+//! and 2-level $\mathrm{Bin}_1^{(2)}$ norm reset. See [`super::full::PeregrineFndsa`] for full
+//! compressed-encoding parity (`|s2_j| <= 2047` and unary bit budget `<= 392`).
 
 use std::time::Instant;
 
@@ -20,8 +12,7 @@ use kestrel_pcs::{
     KestrelCommitment, KestrelParams, KestrelProof, Q64SisNode, commit_i16, open_i16_with_seed,
     verify_with_seed,
 };
-use talon_math::arch::avx512::Avx512Q64Token;
-use talon_math::config::{ProverConfig, num_threads, par_map_range, par_scope};
+use talon_math::config::{ProverConfig, num_threads, par_scope};
 use talon_math::error::WireError;
 use talon_math::field::q64::{
     Q64Ext, Q64ExtAcc, build_eq_table_q64_lsb, challenge_q64_ext, challenge_q64_ext_vec,
@@ -32,12 +23,14 @@ use talon_math::projections::kane_nelson::absorb_kn_y;
 use talon_math::transcript::Transcript;
 use talon_math::wire::{ByteReader, ByteWriter};
 
-use crate::error::VerifyError;
-use crate::fndsa::{
-    FndsaPublicKeyBytes, FndsaSaltFrame, FndsaSaltMode, FndsaSignatureBytes,
-    absorb_fndsa_statement, hash_to_point_fndsa_batch, hash_verifying_keys_batch,
-    recover_s1_and_quotient_i16_ifma, stream_fndsa_verifier_h2p_and_pk_dot,
+use super::codec::{
+    FndsaPublicKeyBytes, FndsaSaltFrame, FndsaSaltMode, FndsaSignatureBytes, build_eq_table_512,
+    challenge_q64_ext_array, prepare_fndsa_prover_inputs, recover_s1_and_quotient_i16_ifma,
 };
+use super::hash_stream::{
+    absorb_fndsa_statement, hash_verifying_keys_batch, stream_fndsa_verifier_h2p_and_pk_dot,
+};
+use crate::error::VerifyError;
 use crate::ntt_ring::compute_u_ring_q64;
 use crate::piop::{
     UnifiedSumcheckProofQ64, derive_deg3_challenges_q64, eval_deg3_rounds_claim_q64,
@@ -64,9 +57,9 @@ pub struct FndsaProveProfile {
     pub commit_ms: f64,
     pub bin1_ms: f64,
     pub h_tilde_ms: f64,
-    pub stage1_ms: f64,
-    pub stage2_ms: f64,
-    pub piop_sc_ms: f64,
+    pub digit_split_ms: f64,
+    pub quartic_range_ms: f64,
+    pub relation_sc_ms: f64,
     pub pcs_open_ms: f64,
     pub encode_ms: f64,
     pub total_ms: f64,
@@ -76,9 +69,8 @@ pub struct FndsaProveProfile {
 #[derive(Clone, Debug, Default)]
 pub struct FndsaVerifyProfile {
     pub decode_ms: f64,
-    pub h2p_ms: f64,
+    pub h2p_and_pk_ms: f64,
     pub stmt_hash_ms: f64,
-    pub pk_dot_ms: f64,
     pub piop_ver_ms: f64,
     pub pcs_ver_ms: f64,
     pub total_ms: f64,
@@ -146,177 +138,6 @@ impl FndsaAlgProof {
     }
 }
 
-/// Single-pass zero-allocation canonical PK decoding + streaming contraction
-/// `sum_i eq_sig[i] * <u, decode(pks[i])>` over raw 897-byte FN-DSA verifying keys.
-///
-/// Validates EVERY public-key header and all 512 14-bit residues `< 12289` while keeping
-/// decoded 4-row batches L1-resident (`4 KiB` stack scratch, zero `32 MiB` heap buffer).
-#[cfg(test)]
-pub(crate) fn fast_streaming_fndsa_pk_dot_masked(
-    pks: &[FndsaPublicKeyBytes],
-    u: &[Q64Ext; FALCON_N],
-    eq_sig: &[Q64Ext],
-    bitmask: Option<&[bool]>,
-) -> Result<Q64Ext, VerifyError> {
-    let n = pks.len();
-    let nt = num_threads().min(n).max(1);
-    let ch = n.div_ceil(nt);
-    let mut parts = vec![Q64ExtAcc::ZERO; nt];
-    let mut errs = vec![false; nt];
-
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx) = talon_math::arch::avx512::Avx512IfmaToken::try_new() {
-        let avx_q64 = Avx512Q64Token::try_new();
-        let plan = talon_math::arch::avx512::x86::Avx512FalconDotPlan::new(u);
-        let plan_ref = &plan;
-        let all_active = bitmask.is_none_or(|bm| bm.iter().all(|&b| b));
-        par_scope(|scope| {
-            for (tid, (slot, err_slot)) in parts.iter_mut().zip(errs.iter_mut()).enumerate() {
-                let s_start = tid * ch;
-                let s_end = (s_start + ch).min(n);
-                scope.spawn(move || {
-                    let mut acc = Q64ExtAcc::ZERO;
-                    if all_active {
-                        let mut batch = [[0i16; FALCON_N]; 4];
-                        let mut i = s_start;
-                        while i + 4 <= s_end {
-                            for k in 0..4 {
-                                if pks[i + k]
-                                    .try_decode_centered_into(avx_q64, &mut batch[k])
-                                    .is_err()
-                                {
-                                    *err_slot = true;
-                                    return;
-                                }
-                            }
-                            let vals = plan_ref.dot_i16_x4(avx, &batch);
-                            acc.add_mul(eq_sig[i], vals[0]);
-                            acc.add_mul(eq_sig[i + 1], vals[1]);
-                            acc.add_mul(eq_sig[i + 2], vals[2]);
-                            acc.add_mul(eq_sig[i + 3], vals[3]);
-                            i += 4;
-                        }
-                        while i < s_end {
-                            if pks[i]
-                                .try_decode_centered_into(avx_q64, &mut batch[0])
-                                .is_err()
-                            {
-                                *err_slot = true;
-                                return;
-                            }
-                            let rv = plan_ref.dot_i16(avx, &batch[0]);
-                            acc.add_mul(eq_sig[i], rv);
-                            i += 1;
-                        }
-                    } else {
-                        let mut h = [0i16; FALCON_N];
-                        for i in s_start..s_end {
-                            if pks[i].try_decode_centered_into(avx_q64, &mut h).is_err() {
-                                *err_slot = true;
-                                return;
-                            }
-                            if bitmask.is_some_and(|bm| !bm[i]) {
-                                continue;
-                            }
-                            let rv = plan_ref.dot_i16(avx, &h);
-                            acc.add_mul(eq_sig[i], rv);
-                        }
-                    }
-                    *slot = acc;
-                });
-            }
-        });
-        if errs.into_iter().any(|e| e) {
-            return Err(VerifyError::VerificationFailed(
-                "fndsa: invalid canonical public key in verifier batch",
-            ));
-        }
-        let mut tot = Q64ExtAcc::ZERO;
-        for p in parts {
-            tot.add_assign(p.finalize());
-        }
-        return Ok(tot.finalize());
-    }
-
-    let u_neg: [Q64Ext; FALCON_N] = std::array::from_fn(|b| u[b].neg());
-    par_scope(|scope| {
-        for (tid, (slot, err_slot)) in parts.iter_mut().zip(errs.iter_mut()).enumerate() {
-            let s_start = tid * ch;
-            let s_end = (s_start + ch).min(n);
-            let up = u;
-            let un = &u_neg;
-            scope.spawn(move || {
-                let mut acc = Q64ExtAcc::ZERO;
-                for i in s_start..s_end {
-                    let Ok(row) = pks[i].try_decode_centered() else {
-                        *err_slot = true;
-                        return;
-                    };
-                    if bitmask.is_some_and(|bm| !bm[i]) {
-                        continue;
-                    }
-                    let mut c0: u128 = 0;
-                    let mut c1: u128 = 0;
-                    for b in 0..FALCON_N {
-                        let v = row[b] as i64;
-                        if v >= 0 {
-                            let w = v as u128;
-                            c0 += (up[b].c0 as u128) * w;
-                            c1 += (up[b].c1 as u128) * w;
-                        } else {
-                            let w = (-v) as u128;
-                            c0 += (un[b].c0 as u128) * w;
-                            c1 += (un[b].c1 as u128) * w;
-                        }
-                    }
-                    let rv = Q64Ext {
-                        c0: talon_math::field::q64::q_reduce128(c0),
-                        c1: talon_math::field::q64::q_reduce128(c1),
-                    };
-                    acc.add_mul(eq_sig[i], rv);
-                }
-                *slot = acc;
-            });
-        }
-    });
-    if errs.into_iter().any(|e| e) {
-        return Err(VerifyError::VerificationFailed(
-            "fndsa: invalid canonical public key in verifier batch",
-        ));
-    }
-    let mut tot = Q64ExtAcc::ZERO;
-    for p in parts {
-        tot.add_assign(p.finalize());
-    }
-    Ok(tot.finalize())
-}
-
-/// Extract and validate the salt frame from raw canonical signatures according to `salt_mode`.
-pub(crate) fn extract_salt_frame(
-    sigs: &[FndsaSignatureBytes],
-    salt_mode: FndsaSaltMode,
-) -> Result<FndsaSaltFrame, VerifyError> {
-    if sigs.is_empty() {
-        return Err(VerifyError::VerificationFailed(
-            "fndsa: empty signature batch",
-        ));
-    }
-    match salt_mode {
-        FndsaSaltMode::Common => {
-            let first = *sigs[0].salt();
-            if sigs.iter().any(|s| s.salt() != &first) {
-                return Err(VerifyError::VerificationFailed(
-                    "fndsa: common-salt mode received mismatched signature salts",
-                ));
-            }
-            Ok(FndsaSaltFrame::Common(first))
-        }
-        FndsaSaltMode::PerRecord => Ok(FndsaSaltFrame::PerRecord(
-            sigs.iter().map(|s| *s.salt()).collect(),
-        )),
-    }
-}
-
 impl Peregrine {
     /// End-to-end `Peregrine-Alg` prover on raw canonical FN-DSA-512 inputs, returning serialized
     /// canonical proof bytes (including salt frame) and full phase-level timing breakdown.
@@ -337,81 +158,24 @@ impl Peregrine {
         talon_math::config::with_threads(cfg.threads, || {
             let t_all = Instant::now();
             let mut prof = FndsaProveProfile::default();
-            let bitmask = vec![true; self.n_sigs];
-
-            // 1. Decode canonical PKs & signatures + validate salt frame.
-            let t_dec = Instant::now();
-            let salts = extract_salt_frame(sigs, salt_mode)?;
-            let mut h_polys = vec![[0i16; FALCON_N]; self.n_sigs];
-            let mut s2_polys = vec![[0i16; FALCON_N]; self.n_sigs];
-            {
-                let nt = num_threads().min(self.n_sigs).max(1);
-                let ch = self.n_sigs.div_ceil(nt);
-                let mut errs = vec![false; nt];
-                let avx = Avx512Q64Token::try_new();
-                par_scope(|scope| {
-                    for (tid, ((h_ch, s2_ch), err_slot)) in h_polys
-                        .chunks_mut(ch)
-                        .zip(s2_polys.chunks_mut(ch))
-                        .zip(errs.iter_mut())
-                        .enumerate()
-                    {
-                        let start = tid * ch;
-                        scope.spawn(move || {
-                            for loc in 0..h_ch.len() {
-                                let idx = start + loc;
-                                if pks[idx]
-                                    .try_decode_centered_into(avx, &mut h_ch[loc])
-                                    .is_err()
-                                {
-                                    *err_slot = true;
-                                    return;
-                                }
-                                let Ok(s2) = sigs[idx].try_decode_s2() else {
-                                    *err_slot = true;
-                                    return;
-                                };
-                                s2_ch[loc] = s2;
-                            }
-                        });
-                    }
-                });
-                if errs.into_iter().any(|e| e) {
-                    return Err(VerifyError::VerificationFailed(
-                        "peregrine-alg: malformed canonical PK or signature bytes",
-                    ));
-                }
-            }
-            prof.prep_decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
-
-            // 2. Hash verifying keys (`hpk = SHAKE256(pk, 64)`) and derive distinct FN-DSA targets.
-            let t_h2p = Instant::now();
-            let hpks = hash_verifying_keys_batch(pks);
-            let targets = hash_to_point_fndsa_batch(&hpks, &salts, messages);
-            prof.prep_h2p_ms = t_h2p.elapsed().as_secs_f64() * 1e3;
-
-            // 3. Bind full FN-DSA public statement into transcript (reusing `hpks`).
-            let t_stmt = Instant::now();
             let mut tr = Transcript::new(b"peregrine_v5_fndsa_alg");
             tr.absorb_bytes(b"p5_params_digest", &self.params_digest(false));
-            absorb_fndsa_statement(
-                &mut tr,
-                &hpks,
-                &salts,
-                messages,
-                &bitmask,
-                self.prehash_mode,
-            );
-            drop(hpks);
-            prof.stmt_hash_ms = t_stmt.elapsed().as_secs_f64() * 1e3;
 
-            // 4. Pre-scaled 50-bit IFMA NTTs of `h_i`.
-            let t_hntt = Instant::now();
-            let h_ntt_ifma: Vec<[u64; FALCON_N]> = par_map_range(self.n_sigs, |i| {
-                self.ntt_ifma512.forward_i16_scaled(&h_polys[i])
-            });
-            drop(h_polys);
-            prof.h_ntt_ms = t_hntt.elapsed().as_secs_f64() * 1e3;
+            // 1–4. Decode raw PKs/sigs, compute hpk + HashToPoint, bind statement, and NTT h_i.
+            let prep = prepare_fndsa_prover_inputs(
+                pks,
+                messages,
+                sigs,
+                salt_mode,
+                self.prehash_mode,
+                &self.ntt_ifma512,
+                &mut tr,
+                &mut prof,
+            )?;
+            let salts = prep.salts;
+            let s2_polys = prep.s2_polys;
+            let targets = prep.targets;
+            let h_ntt_ifma = prep.h_ntt_ifma;
 
             // 5. Fused native verify + `s1` recovery + exact quotient `k_i` + 4-squares slack `e_i`.
             let t_wit = Instant::now();
@@ -499,16 +263,14 @@ impl Peregrine {
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
             let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"p5_arcoef", 9);
-            let eta_vec = challenge_q64_ext_vec(&mut tr, b"p5_eta", BIN1_OUT);
-            let eta_bin1: [Q64Ext; BIN1_OUT] = eta_vec.try_into().unwrap();
+            let eta_bin1 = challenge_q64_ext_array::<BIN1_OUT>(&mut tr, b"p5_eta");
             let gamma_ring = challenge_q64_ext(&mut tr, b"p5_gring");
             let gamma_bin1 = challenge_q64_ext(&mut tr, b"p5_gbin1");
 
             let t_ht = Instant::now();
             let eq_norm = build_eq_table_q64_lsb(&alpha_norm);
             let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
-            let eq_rcoef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let eq_rcoef = build_eq_table_512(&alpha_rcoef);
             let h_tilde = self.build_h_tilde_ifma(&h_ntt_ifma, &eq_rcoef);
             drop(h_ntt_ifma);
             prof.h_tilde_ms = t_ht.elapsed().as_secs_f64() * 1e3;
@@ -533,7 +295,7 @@ impl Peregrine {
                 &mut tr,
                 b"p5_sc",
             );
-            prof.piop_sc_ms = t_sc.elapsed().as_secs_f64() * 1e3;
+            prof.relation_sc_ms = t_sc.elapsed().as_secs_f64() * 1e3;
 
             // 10. Kestrel PCS open.
             let t_op = Instant::now();
@@ -559,7 +321,7 @@ impl Peregrine {
             );
             prof.pcs_open_ms = t_op.elapsed().as_secs_f64() * 1e3;
 
-            // 11. Canonical proof wire serialization (INCLUDED in total prover time!).
+            // 11. Canonical proof wire serialization (INCLUDED in total prover time).
             let t_enc = Instant::now();
             let proof = FndsaAlgProof {
                 salts,
@@ -597,12 +359,9 @@ impl Peregrine {
             let mut prof = FndsaVerifyProfile::default();
             let bitmask = vec![true; self.n_sigs];
 
-            // 1. Canonical wire deserialization (INCLUDED in total verifier time!).
+            // 1. Canonical wire deserialization (INCLUDED in total verifier time).
             let t_dec = Instant::now();
-            let proof = FndsaAlgProof::from_bytes(proof_bytes, self.n_sigs, &self.pcs_streaming)
-                .map_err(|_| {
-                    VerifyError::VerificationFailed("peregrine-alg: proof wire decode failed")
-                })?;
+            let proof = FndsaAlgProof::from_bytes(proof_bytes, self.n_sigs, &self.pcs_streaming)?;
             if proof.y0.len() != BIN1_OUT
                 || proof.sc_unified.rounds.len() != self.log_n + 9
                 || !check_unified_sc_canonical(&proof.sc_unified)
@@ -623,7 +382,7 @@ impl Peregrine {
             // 2. Hash verifying keys (`hpk = SHAKE256(pk, 64)`).
             let t_hpk = Instant::now();
             let hpks = hash_verifying_keys_batch(pks);
-            prof.h2p_ms = t_hpk.elapsed().as_secs_f64() * 1e3;
+            prof.h2p_and_pk_ms = t_hpk.elapsed().as_secs_f64() * 1e3;
 
             // 3. Reconstruct transcript & statement binding.
             let t_stmt = Instant::now();
@@ -636,11 +395,11 @@ impl Peregrine {
                 messages,
                 &bitmask,
                 self.prehash_mode,
-            );
+            )?;
             proof.comm_w.root.absorb_into(b"comm_w", &mut tr);
             prof.stmt_hash_ms = t_stmt.elapsed().as_secs_f64() * 1e3;
 
-            // 4. Bin1^(2) norm check + zero-alloc streamed `HashToPoint` + PIOP sumcheck.
+            // 4. Bin1^(2) norm check + Fiat-Shamir challenge derivation.
             let t_piop = Instant::now();
             let m_w = 4 * self.n_sigs * FALCON_N;
             let seed1 = tr.challenge_seed(b"p5_bin1");
@@ -657,25 +416,23 @@ impl Peregrine {
             let alpha_norm = challenge_q64_ext_vec(&mut tr, b"p5_anorm", self.log_n);
             let alpha_rsig = challenge_q64_ext_vec(&mut tr, b"p5_arsig", self.log_n);
             let alpha_rcoef = challenge_q64_ext_vec(&mut tr, b"p5_arcoef", 9);
-            let eta_vec = challenge_q64_ext_vec(&mut tr, b"p5_eta", BIN1_OUT);
-            let eta_bin1: [Q64Ext; BIN1_OUT] = eta_vec.try_into().unwrap();
+            let eta_bin1 = challenge_q64_ext_array::<BIN1_OUT>(&mut tr, b"p5_eta");
             let gamma_ring = challenge_q64_ext(&mut tr, b"p5_gring");
             let gamma_bin1 = challenge_q64_ext(&mut tr, b"p5_gbin1");
 
             let eq_rsig = build_eq_table_q64_lsb(&alpha_rsig);
-            let eq_rcoef: [Q64Ext; FALCON_N] =
-                build_eq_table_q64_lsb(&alpha_rcoef).try_into().unwrap();
+            let eq_rcoef = build_eq_table_512(&alpha_rcoef);
             let ch_msb = derive_deg3_challenges_q64(&proof.sc_unified.rounds, &mut tr, b"p5_sc");
             let mut r_lsb = ch_msb.clone();
             r_lsb.reverse();
             let r_coef = &r_lsb[..9];
             let r_sig = &r_lsb[9..];
-            let eq_r_coef: [Q64Ext; FALCON_N] = build_eq_table_q64_lsb(r_coef).try_into().unwrap();
+            let eq_r_coef = build_eq_table_512(r_coef);
             let u_ring = compute_u_ring_q64(&self.ntt_gl512, &eq_rcoef, &eq_r_coef);
             let eq_r_sig = build_eq_table_q64_lsb(r_sig);
             prof.piop_ver_ms = t_piop.elapsed().as_secs_f64() * 1e3;
 
-            // 5. Single-pass fused `HashToPoint` + canonical PK unpack & contraction!
+            // 5. Single-pass fused `HashToPoint` + canonical PK unpack & contraction.
             let t_fused = Instant::now();
             let (ring_rhs_val, v_htilde) = stream_fndsa_verifier_h2p_and_pk_dot(
                 pks,
@@ -689,7 +446,7 @@ impl Peregrine {
                 false,
             )?;
             drop(hpks);
-            prof.h2p_ms += t_fused.elapsed().as_secs_f64() * 1e3;
+            prof.h2p_and_pk_ms += t_fused.elapsed().as_secs_f64() * 1e3;
 
             // 6. Final sumcheck & Bin1^(2) check.
             let t_fin = Instant::now();

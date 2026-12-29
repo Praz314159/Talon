@@ -593,12 +593,12 @@ fn test_peregrine_compact_i16_blake3_and_partial_bitmask() {
 fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
     use crate::fndsa::{
         FNDSA_PK_BYTES, FNDSA_SIG_BYTES, FNDSA_UNARY_BUDGET, FndsaPublicKeyBytes, FndsaSaltFrame,
-        FndsaSaltMode, FndsaSignatureBytes, decompose_s2_fndsa_digits,
+        FndsaSaltMode, FndsaSignatureBytes, absorb_fndsa_statement, decode_compressed_s2,
+        decompose_s2_fndsa_digits, fast_streaming_fndsa_pk_dot_masked,
         generate_honest_fndsa512_corpus, hash_to_point_fndsa_batch, hash_verifying_keys_batch,
         recover_s1_and_quotient_i16_gl, recover_s1_and_quotient_i16_ifma,
         stream_fndsa_verifier_h2p_and_pk_dot, stream_hash_to_point_fndsa_dot,
     };
-    use crate::fndsa_alg::fast_streaming_fndsa_pk_dot_masked;
     use crate::ntt_ring::forward_i16_gl512_scaled;
     use fn_dsa::{DomainContext, HASH_ID_RAW, VerifyingKey, VerifyingKey512};
     use std::collections::HashSet;
@@ -773,6 +773,29 @@ fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
         bad_sig_pad[FNDSA_SIG_BYTES - 1] ^= 0x01; // nonzero trailing padding
         assert!(FndsaSignatureBytes::parse(&bad_sig_pad).is_err());
 
+        // Strict compressed-body length & salt-frame bounds (zero panics on malformed inputs)
+        let mut s2_scratch = [0i16; FALCON_N];
+        assert!(decode_compressed_s2(&[0u8; 624], &mut s2_scratch).is_err());
+        assert!(decode_compressed_s2(&[0u8; 626], &mut s2_scratch).is_err());
+        let mut tr = talon_math::transcript::Transcript::new(b"test_bad_salt_len");
+        let short_salts = FndsaSaltFrame::PerRecord(vec![[0u8; 40]; 15]);
+        let bm = vec![true; 16];
+        assert!(
+            absorb_fndsa_statement(
+                &mut tr,
+                &hpks,
+                &short_salts,
+                &corpus.messages,
+                &bm,
+                PrehashMode::Shake256
+            )
+            .is_err(),
+            "absorb_fndsa_statement must reject mismatched PerRecord salt len"
+        );
+        let trunc_bytes = [1u8, 0u8, 0u8]; // PerRecord tag + 2 bytes, far short of 16*40
+        let mut br = talon_math::wire::ByteReader::new(&trunc_bytes);
+        assert!(FndsaSaltFrame::read_from(&mut br, 16).is_err());
+
         // Encodability rejection on >2047 or >392 unary budget
         let mut over_mag = [0i16; FALCON_N];
         over_mag[0] = 2048;
@@ -803,7 +826,7 @@ fn test_fndsa_codec_and_h2p_differential_against_fn_dsa_crate() {
 
 #[test]
 fn test_eval_deg5_lagrange_exact() {
-    use crate::fndsa_full::eval_deg5_from_012345;
+    use crate::piop::eval_deg5_from_012345;
     use talon_math::field::q64::Q64Ext;
 
     // Random degree-5 polynomial: c0 + c1*x + ... + c5*x^5
@@ -857,14 +880,16 @@ fn test_eval_deg5_lagrange_exact() {
 
 #[test]
 fn test_peregrine_fndsa_alg_and_full_end_to_end_and_tamper() {
-    use crate::fndsa::{FndsaSaltMode, generate_honest_fndsa512_corpus};
-    use crate::fndsa_full::{FndsaFullProof, PeregrineFndsa};
+    use crate::fndsa::{
+        FndsaFullProof, FndsaSaltMode, PeregrineFndsa, generate_honest_fndsa512_corpus,
+    };
 
     let cfg = ProverConfig::auto();
     let seed = [0xA5u8; 32];
 
-    // Test both small N=16 (dense Bin1 fallback) and N=256 (deferred Bin1^(2) fast path!)
+    // Test minimum N=8 (log_n=3 boundary), N=16 (dense Bin1), and N=256 (deferred Bin1^(2) fast path!)
     for &(n_sigs, salt_mode) in &[
+        (8usize, FndsaSaltMode::Common),
         (16usize, FndsaSaltMode::Common),
         (16usize, FndsaSaltMode::PerRecord),
         (256usize, FndsaSaltMode::Common),
@@ -926,29 +951,29 @@ fn test_peregrine_fndsa_alg_and_full_end_to_end_and_tamper() {
                 "tampered message must fail peregrine-fndsa"
             );
 
-            // Tamper Stage-1, Stage-2, Stage-3 proof claims -> all must fail!
+            // Tamper digit-split, quartic-range, and unified-relation proof claims -> all must fail!
             let decoded = FndsaFullProof::from_bytes(&full_bytes, n_sigs, &full.pcs)
                 .expect("FndsaFullProof decode failed");
             let mut t1 = decoded.clone();
-            t1.stage1.v_a1_lo.c0 ^= 1;
+            t1.digit_split.v_a1_lo.c0 ^= 1;
             assert!(
                 full.verify_bytes(&corpus.pks, &corpus.messages, &t1.to_bytes(), &cfg)
                     .is_err(),
-                "tampered Stage-1 claim must fail"
+                "tampered digit-split claim must fail"
             );
             let mut t2 = decoded.clone();
-            t2.stage2.v_p0.c0 ^= 1;
+            t2.quartic_range.v_p0.c0 ^= 1;
             assert!(
                 full.verify_bytes(&corpus.pks, &corpus.messages, &t2.to_bytes(), &cfg)
                     .is_err(),
-                "tampered Stage-2 claim must fail"
+                "tampered quartic-range claim must fail"
             );
             let mut t3 = decoded.clone();
-            t3.stage3.finals[6].c0 ^= 1; // a2 final claim
+            t3.unified_relation.finals[6].c0 ^= 1; // a2 final claim
             assert!(
                 full.verify_bytes(&corpus.pks, &corpus.messages, &t3.to_bytes(), &cfg)
                     .is_err(),
-                "tampered Stage-3 claim must fail"
+                "tampered unified-relation claim must fail"
             );
 
             // Tamper public key byte -> must fail

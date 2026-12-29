@@ -5,7 +5,7 @@
 //! single-prime signed integer convolution up to $\pm 2^{49} \approx \pm 5.63 \times 10^{14}$
 //! with zero CRT:
 //! - Exact Falcon-512 integer products $h_i \star_{512} s_{2,i}$ ($\le 6.44 \times 10^9$),
-//! - Exact Stage-3 Round-0 ring polynomials $h_i \star_{512} p_{2/3}$ ($\le 1.61 \times 10^{11}$),
+//! - Exact unified-relation Round-0 ring polynomials $h_i \star_{512} p_{2/3}$ ($\le 1.61 \times 10^{11}$),
 //! - Exact 3-limb ($22$-bit) adjoint $Q_{64}^2$ ring convolutions summed across up to 4 public keys
 //!   ($\le 4 \cdot 512 \cdot 6144 \cdot 2^{22} \approx 5.28 \times 10^{13} \ll 5.63 \times 10^{14}$).
 
@@ -23,7 +23,7 @@ pub const IFMA512_PSI: u64 = 798_127_026_872_112;
 pub const IFMA512_N_INV: u64 = 1_123_700_883_570_721;
 
 #[inline(always)]
-fn mod_pow_u64(mut base: u64, mut exp: u64, p: u64) -> u64 {
+fn mod_pow_u64(base: u64, mut exp: u64, p: u64) -> u64 {
     let mut acc = 1u128;
     let mut b = (base % p) as u128;
     let pm = p as u128;
@@ -34,19 +34,12 @@ fn mod_pow_u64(mut base: u64, mut exp: u64, p: u64) -> u64 {
         b = (b * b) % pm;
         exp >>= 1;
     }
-    base = acc as u64;
-    base
+    acc as u64
 }
 
 #[inline(always)]
-fn bitrev9(x: usize) -> usize {
-    let mut r = 0usize;
-    let mut v = x;
-    for _ in 0..9 {
-        r = (r << 1) | (v & 1);
-        v >>= 1;
-    }
-    r
+const fn bitrev9(x: usize) -> usize {
+    x.reverse_bits() >> (usize::BITS - 9)
 }
 
 /// Shoup 52-bit constant `floor(w * 2^52 / p)` for AVX-512IFMA `vpmadd52hi`.
@@ -59,6 +52,7 @@ pub const fn shoup_const_52_p512(w: u64) -> u64 {
 /// `|x| <= IFMA512_HALF_P` back to exact signed `i64`.
 #[inline(always)]
 pub const fn ifma512_to_centered_i64(v: u64) -> i64 {
+    debug_assert!(v < IFMA512_P);
     if v > IFMA512_HALF_P {
         -((IFMA512_P - v) as i64)
     } else {
@@ -69,6 +63,7 @@ pub const fn ifma512_to_centered_i64(v: u64) -> i64 {
 /// Map a small signed `i64` with `|v| < IFMA512_P` into `[0, IFMA512_P)`.
 #[inline(always)]
 pub const fn ifma512_from_small_i64(v: i64) -> u64 {
+    debug_assert!(v > -(IFMA512_P as i64) && v < (IFMA512_P as i64));
     if v >= 0 {
         v as u64
     } else {
@@ -76,30 +71,79 @@ pub const fn ifma512_from_small_i64(v: i64) -> u64 {
     }
 }
 
+fn pack_twiddles_len4(src: &[u64; R512_D]) -> [u64; 256] {
+    let mut out = [0u64; 256];
+    for b in 0..32usize {
+        let wa = src[64 + 2 * b];
+        let wb = src[64 + 2 * b + 1];
+        for k in 0..4usize {
+            out[b * 8 + k] = wa;
+            out[b * 8 + 4 + k] = wb;
+        }
+    }
+    out
+}
+
+fn pack_twiddles_len2(src: &[u64; R512_D]) -> [u64; 256] {
+    let mut out = [0u64; 256];
+    for b in 0..32usize {
+        for g in 0..4usize {
+            let w = src[128 + 4 * b + g];
+            out[b * 8 + 2 * g] = w;
+            out[b * 8 + 2 * g + 1] = w;
+        }
+    }
+    out
+}
+
+fn pack_twiddles_len1(src: &[u64; R512_D]) -> [u64; 256] {
+    let mut out = [0u64; 256];
+    out.copy_from_slice(&src[256..512]);
+    out
+}
+
 /// Precomputed Shoup 52-bit negacyclic 512-point NTT plan for `IFMA512_P = 2^50 - 16383`.
+///
+/// Caches runtime AVX-512IFMA availability once at construction so hot NTT and pointwise calls
+/// avoid repeated CPUID atomic loads while preserving an identical portable fallback.
 #[derive(Clone, Debug)]
 pub struct IfmaNttPlan512 {
     pub p: u64,
-    pub p_neg52: u64,
-    pub n_inv: u64,
-    pub n_inv_s: u64,
-    pub fwd_w: [u64; R512_D],
-    pub fwd_ws: [u64; R512_D],
-    pub inv_w: [u64; R512_D],
-    pub inv_ws: [u64; R512_D],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) p_neg52: u64,
+    pub(crate) n_inv: u64,
+    pub(crate) n_inv_s: u64,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    use_avx512_ifma: bool,
+    pub(crate) fwd_w: [u64; R512_D],
+    pub(crate) fwd_ws: [u64; R512_D],
+    pub(crate) inv_w: [u64; R512_D],
+    pub(crate) inv_ws: [u64; R512_D],
     // Pre-packed 8-lane SIMD twiddles for the 3 register-level stages (`len = 4, 2, 1`, 32 ZMMs each).
-    pub fwd_w4: [u64; 256],
-    pub fwd_ws4: [u64; 256],
-    pub fwd_w2: [u64; 256],
-    pub fwd_ws2: [u64; 256],
-    pub fwd_w1: [u64; 256],
-    pub fwd_ws1: [u64; 256],
-    pub inv_w4: [u64; 256],
-    pub inv_ws4: [u64; 256],
-    pub inv_w2: [u64; 256],
-    pub inv_ws2: [u64; 256],
-    pub inv_w1: [u64; 256],
-    pub inv_ws1: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_w4: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_ws4: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_w2: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_ws2: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_w1: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fwd_ws1: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_w4: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_ws4: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_w2: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_ws2: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_w1: [u64; 256],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) inv_ws1: [u64; 256],
 }
 
 impl Default for IfmaNttPlan512 {
@@ -146,88 +190,44 @@ impl IfmaNttPlan512 {
             step <<= 1;
         }
 
-        let mut fwd_w4 = [0u64; 256];
-        let mut fwd_ws4 = [0u64; 256];
-        let mut inv_w4 = [0u64; 256];
-        let mut inv_ws4 = [0u64; 256];
-        for b in 0..32 {
-            let wa = fwd_w[64 + 2 * b];
-            let wb = fwd_w[64 + 2 * b + 1];
-            let wsa = fwd_ws[64 + 2 * b];
-            let wsb = fwd_ws[64 + 2 * b + 1];
-            let ia = inv_w[64 + 2 * b];
-            let ib = inv_w[64 + 2 * b + 1];
-            let isa = inv_ws[64 + 2 * b];
-            let isb = inv_ws[64 + 2 * b + 1];
-            for k in 0..4 {
-                fwd_w4[b * 8 + k] = wa;
-                fwd_w4[b * 8 + 4 + k] = wb;
-                fwd_ws4[b * 8 + k] = wsa;
-                fwd_ws4[b * 8 + 4 + k] = wsb;
-                inv_w4[b * 8 + k] = ia;
-                inv_w4[b * 8 + 4 + k] = ib;
-                inv_ws4[b * 8 + k] = isa;
-                inv_ws4[b * 8 + 4 + k] = isb;
-            }
-        }
-
-        let mut fwd_w2 = [0u64; 256];
-        let mut fwd_ws2 = [0u64; 256];
-        let mut inv_w2 = [0u64; 256];
-        let mut inv_ws2 = [0u64; 256];
-        for b in 0..32 {
-            for g in 0..4 {
-                let idx = 128 + 4 * b + g;
-                fwd_w2[b * 8 + 2 * g] = fwd_w[idx];
-                fwd_w2[b * 8 + 2 * g + 1] = fwd_w[idx];
-                fwd_ws2[b * 8 + 2 * g] = fwd_ws[idx];
-                fwd_ws2[b * 8 + 2 * g + 1] = fwd_ws[idx];
-                inv_w2[b * 8 + 2 * g] = inv_w[idx];
-                inv_w2[b * 8 + 2 * g + 1] = inv_w[idx];
-                inv_ws2[b * 8 + 2 * g] = inv_ws[idx];
-                inv_ws2[b * 8 + 2 * g + 1] = inv_ws[idx];
-            }
-        }
-
-        let mut fwd_w1 = [0u64; 256];
-        let mut fwd_ws1 = [0u64; 256];
-        let mut inv_w1 = [0u64; 256];
-        let mut inv_ws1 = [0u64; 256];
-        fwd_w1.copy_from_slice(&fwd_w[256..512]);
-        fwd_ws1.copy_from_slice(&fwd_ws[256..512]);
-        inv_w1.copy_from_slice(&inv_w[256..512]);
-        inv_ws1.copy_from_slice(&inv_ws[256..512]);
+        #[cfg(target_arch = "x86_64")]
+        let use_avx512_ifma = crate::arch::avx512::has_avx512_ifma();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx512_ifma = false;
 
         Self {
             p,
             p_neg52: (1u64 << 52) - p,
             n_inv,
             n_inv_s: shoup_const_52_p512(n_inv),
+            use_avx512_ifma,
+            fwd_w4: pack_twiddles_len4(&fwd_w),
+            fwd_ws4: pack_twiddles_len4(&fwd_ws),
+            fwd_w2: pack_twiddles_len2(&fwd_w),
+            fwd_ws2: pack_twiddles_len2(&fwd_ws),
+            fwd_w1: pack_twiddles_len1(&fwd_w),
+            fwd_ws1: pack_twiddles_len1(&fwd_ws),
+            inv_w4: pack_twiddles_len4(&inv_w),
+            inv_ws4: pack_twiddles_len4(&inv_ws),
+            inv_w2: pack_twiddles_len2(&inv_w),
+            inv_ws2: pack_twiddles_len2(&inv_ws),
+            inv_w1: pack_twiddles_len1(&inv_w),
+            inv_ws1: pack_twiddles_len1(&inv_ws),
             fwd_w,
             fwd_ws,
             inv_w,
             inv_ws,
-            fwd_w4,
-            fwd_ws4,
-            fwd_w2,
-            fwd_ws2,
-            fwd_w1,
-            fwd_ws1,
-            inv_w4,
-            inv_ws4,
-            inv_w2,
-            inv_ws2,
-            inv_w1,
-            inv_ws1,
         }
     }
 
-    /// Forward CT negacyclic 512-pt NTT (`normal -> bitrev`). Input lanes in `[0, p)`,
+    /// Forward CT negacyclic 512-pt NTT (`normal -> bitrev`). Input lanes in `[0, 2*p)`,
     /// output lanes in `[0, 2*p)`. Dispatches to AVX-512IFMA when available.
     #[inline]
     pub fn forward(&self, a: &mut [u64; R512_D]) {
+        debug_assert!(a.iter().all(|&v| v < (self.p << 1)));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_fwd_avx512(a, self);
             }
@@ -254,8 +254,10 @@ impl IfmaNttPlan512 {
     /// Canonicalize `a` (lanes in `[0, 2*p)`) and multiply by `n_inv` into `[0, p)`.
     #[inline]
     pub fn scale_n_inv_canon(&self, a: &mut [u64; R512_D]) {
+        debug_assert!(a.iter().all(|&v| v < (self.p << 1)));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_scale_n_inv_avx512(a, self);
             }
@@ -272,8 +274,10 @@ impl IfmaNttPlan512 {
     /// output lanes strictly canonical in `[0, p)`. Dispatches to AVX-512IFMA when available.
     #[inline]
     pub fn inverse_unscaled(&self, a: &mut [u64; R512_D]) {
+        debug_assert!(a.iter().all(|&v| v < (self.p << 1)));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_inv_unscaled_avx512(a, self);
             }
@@ -290,7 +294,7 @@ impl IfmaNttPlan512 {
     }
 
     /// Pointwise modular multiply `out[k] = a[k] * b[k] mod p` in `[0, 2*p)` using precomputed
-    /// Shoup constants `b_shoup` (where `a[k] < 2*p`, `b[k] < p`).
+    /// Shoup constants `b_shoup` (requires `a[k] < 2*p`, `b[k] < p`).
     #[inline]
     pub fn pointwise_mul_shoup(
         &self,
@@ -299,8 +303,11 @@ impl IfmaNttPlan512 {
         b_shoup: &[u64; R512_D],
         out: &mut [u64; R512_D],
     ) {
+        debug_assert!(a.iter().all(|&v| v < (self.p << 1)));
+        debug_assert!(b.iter().all(|&v| v < self.p));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_mul_shoup_avx512(a, b, b_shoup, out, self);
             }
@@ -313,7 +320,7 @@ impl IfmaNttPlan512 {
     }
 
     /// Pointwise Shoup multiply-accumulate of 2 pairs:
-    /// `out[k] = (a0[k] * b0[k] + a1[k] * b1[k]) mod 2*p` (`a_i < 2*p`, `b_i < p`).
+    /// `out[k] = (a0[k] * b0[k] + a1[k] * b1[k]) mod 2*p` (requires `a_i < 2*p`, `b_i < p`).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn pointwise_mac2_shoup(
@@ -326,8 +333,13 @@ impl IfmaNttPlan512 {
         bs1: &[u64; R512_D],
         out: &mut [u64; R512_D],
     ) {
+        debug_assert!(a0.iter().all(|&v| v < (self.p << 1)));
+        debug_assert!(a1.iter().all(|&v| v < (self.p << 1)));
+        debug_assert!(b0.iter().all(|&v| v < self.p));
+        debug_assert!(b1.iter().all(|&v| v < self.p));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_mac2_shoup_avx512(
                     a0, b0, bs0, a1, b1, bs1, out, self,
@@ -346,7 +358,7 @@ impl IfmaNttPlan512 {
     }
 
     /// Pointwise Shoup multiply-accumulate of 4 pairs:
-    /// `out[k] = sum_{q=0..4} (a_q[k] * b_q[k]) mod 2*p` (`a_q < 2*p`, `b_q < p`).
+    /// `out[k] = sum_{q=0..4} (a_q[k] * b_q[k]) mod 2*p` (requires `a_q < 2*p`, `b_q < p`).
     #[inline]
     pub fn pointwise_mac4_shoup(
         &self,
@@ -355,8 +367,13 @@ impl IfmaNttPlan512 {
         bs: [&[u64; R512_D]; 4],
         out: &mut [u64; R512_D],
     ) {
+        for q in 0..4 {
+            debug_assert!(a[q].iter().all(|&v| v < (self.p << 1)));
+            debug_assert!(b[q].iter().all(|&v| v < self.p));
+        }
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_mac4_shoup_avx512(a, b, bs, out, self);
             }
@@ -375,7 +392,7 @@ impl IfmaNttPlan512 {
         }
     }
 
-    /// General pointwise multiply `out[k] = (a[k] * b[k]) mod p` in `[0, p)` (for dynamic `b`).
+    /// General pointwise multiply `out[k] = (a[k] * b[k]) mod p` in `[0, p)` (requires `a, b < 2*p`).
     #[inline]
     pub fn pointwise_mul_general(
         &self,
@@ -383,8 +400,11 @@ impl IfmaNttPlan512 {
         b: &[u64; R512_D],
         out: &mut [u64; R512_D],
     ) {
+        debug_assert!(a.iter().all(|&v| v < (self.p << 1)));
+        debug_assert!(b.iter().all(|&v| v < (self.p << 1)));
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::avx512::has_avx512_ifma() {
+        if self.use_avx512_ifma {
+            // SAFETY: `use_avx512_ifma` was verified via `has_avx512_ifma()` in `Self::new()`.
             unsafe {
                 crate::arch::avx512::ifma::ifma_ntt512_mul_general_avx512(a, b, out, self);
             }
@@ -457,78 +477,131 @@ impl IfmaNttPlan512 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_ifma_ntt512_matches_schoolbook_negacyclic_exact() {
-        let plan = IfmaNttPlan512::new();
-        let mut a = [0i16; R512_D];
-        let mut b = [0i16; R512_D];
-        for i in 0..R512_D {
-            a[i] = (((i * 137 + 29) % 12289) as i32 - 6144) as i16;
-            b[i] = (((i * 251 + 73) % 4095) as i32 - 2047) as i16;
-        }
-        let mut expected = [0i64; R512_D];
+    fn schoolbook_negacyclic(a: &[i64; R512_D], b: &[i64; R512_D]) -> [i64; R512_D] {
+        let mut out = [0i64; R512_D];
         for i in 0..R512_D {
             for j in 0..R512_D {
-                let prod = (a[i] as i64) * (b[j] as i64);
+                let prod = a[i] * b[j];
                 if i + j < R512_D {
-                    expected[i + j] += prod;
+                    out[i + j] += prod;
                 } else {
-                    expected[i + j - R512_D] -= prod;
+                    out[i + j - R512_D] -= prod;
                 }
             }
         }
+        out
+    }
 
-        let a_hat_scaled = plan.forward_i16_scaled(&a);
-        let mut b_hat = [0u64; R512_D];
-        for j in 0..R512_D {
-            b_hat[j] = ifma512_from_small_i64(b[j] as i64);
-        }
-        plan.forward(&mut b_hat);
-        let mut prod_hat = [0u64; R512_D];
-        plan.pointwise_mul_general(&a_hat_scaled, &b_hat, &mut prod_hat);
-        plan.inverse_unscaled(&mut prod_hat);
-        for j in 0..R512_D {
-            assert_eq!(ifma512_to_centered_i64(prod_hat[j]), expected[j]);
+    #[test]
+    fn test_ifma_ntt512_matches_schoolbook_negacyclic_exact() {
+        let plan = IfmaNttPlan512::new();
+
+        // Edge conversion checks
+        for &v in &[
+            0i64,
+            1,
+            -1,
+            IFMA512_HALF_P as i64,
+            -(IFMA512_HALF_P as i64),
+            (IFMA512_P - 1) as i64,
+            -((IFMA512_P - 1) as i64),
+        ] {
+            let u = ifma512_from_small_i64(v);
+            assert!(u < IFMA512_P);
+            if v.abs() <= IFMA512_HALF_P as i64 {
+                assert_eq!(ifma512_to_centered_i64(u), v);
+            }
         }
 
-        // Also test Shoup pointwise multiply + mac2 + mac4 bit-exactness
-        let mut a_shoup = [0u64; R512_D];
-        for k in 0..R512_D {
-            a_shoup[k] = shoup_const_52_p512(a_hat_scaled[k]);
+        // Build 4 distinct polynomial pairs so mac2 & mac4 cannot mask lane mixups.
+        let mut a_i16 = [[0i16; R512_D]; 4];
+        let mut a_i64 = [[0i64; R512_D]; 4];
+        let mut b_i64 = [[0i64; R512_D]; 4];
+        for q in 0..4usize {
+            for i in 0..R512_D {
+                let av = (((i * (137 + 19 * q) + 29 + 7 * q) % 12289) as i32 - 6144) as i16;
+                let bv = (((i * (251 + 13 * q) + 73 + 11 * q) % 4095) as i32 - 2047) as i64;
+                a_i16[q][i] = av;
+                a_i64[q][i] = av as i64;
+                b_i64[q][i] = bv;
+            }
         }
+        let exp: [[i64; R512_D]; 4] =
+            std::array::from_fn(|q| schoolbook_negacyclic(&a_i64[q], &b_i64[q]));
+
+        let a_hat_scaled: [[u64; R512_D]; 4] =
+            std::array::from_fn(|q| plan.forward_i16_scaled(&a_i16[q]));
+        let a_shoup: [[u64; R512_D]; 4] = std::array::from_fn(|q| {
+            std::array::from_fn(|k| shoup_const_52_p512(a_hat_scaled[q][k]))
+        });
+        let b_hat: [[u64; R512_D]; 4] = std::array::from_fn(|q| {
+            let mut h = std::array::from_fn(|j| ifma512_from_small_i64(b_i64[q][j]));
+            plan.forward(&mut h);
+            h
+        });
+
+        // 1. General multiply + unscaled inverse
+        let mut prod_gen = [0u64; R512_D];
+        plan.pointwise_mul_general(&a_hat_scaled[0], &b_hat[0], &mut prod_gen);
+        plan.inverse_unscaled(&mut prod_gen);
+        for j in 0..R512_D {
+            assert_eq!(ifma512_to_centered_i64(prod_gen[j]), exp[0][j]);
+        }
+
+        // 2. Full scaled inverse roundtrip + direct scalar forward/inverse parity
+        let mut rt = std::array::from_fn(|j| ifma512_from_small_i64(b_i64[0][j]));
+        let orig = rt;
+        plan.forward(&mut rt);
+        plan.inverse(&mut rt);
+        assert_eq!(rt, orig, "forward + scaled inverse roundtrip mismatch");
+
+        let mut sca = orig;
+        plan.forward_scalar(&mut sca);
+        plan.inverse_unscaled_scalar(&mut sca);
+        plan.scale_n_inv_canon(&mut sca);
+        assert_eq!(sca, orig, "scalar forward/inverse roundtrip mismatch");
+
+        // 3. Shoup pointwise multiply + distinct-pair mac2 & mac4
         let mut prod_shoup = [0u64; R512_D];
-        plan.pointwise_mul_shoup(&b_hat, &a_hat_scaled, &a_shoup, &mut prod_shoup);
+        plan.pointwise_mul_shoup(&b_hat[0], &a_hat_scaled[0], &a_shoup[0], &mut prod_shoup);
         plan.inverse_unscaled(&mut prod_shoup);
         for j in 0..R512_D {
-            assert_eq!(ifma512_to_centered_i64(prod_shoup[j]), expected[j]);
+            assert_eq!(ifma512_to_centered_i64(prod_shoup[j]), exp[0][j]);
         }
 
-        // Test mac2 and mac4 bit-exactness against 2x and 4x schoolbook sum
         let mut mac2 = [0u64; R512_D];
         plan.pointwise_mac2_shoup(
-            &b_hat,
-            &a_hat_scaled,
-            &a_shoup,
-            &b_hat,
-            &a_hat_scaled,
-            &a_shoup,
+            &b_hat[0],
+            &a_hat_scaled[0],
+            &a_shoup[0],
+            &b_hat[1],
+            &a_hat_scaled[1],
+            &a_shoup[1],
             &mut mac2,
         );
         plan.inverse_unscaled(&mut mac2);
         for j in 0..R512_D {
-            assert_eq!(ifma512_to_centered_i64(mac2[j]), 2 * expected[j]);
+            assert_eq!(ifma512_to_centered_i64(mac2[j]), exp[0][j] + exp[1][j]);
         }
 
         let mut mac4 = [0u64; R512_D];
         plan.pointwise_mac4_shoup(
-            [&b_hat, &b_hat, &b_hat, &b_hat],
-            [&a_hat_scaled, &a_hat_scaled, &a_hat_scaled, &a_hat_scaled],
-            [&a_shoup, &a_shoup, &a_shoup, &a_shoup],
+            [&b_hat[0], &b_hat[1], &b_hat[2], &b_hat[3]],
+            [
+                &a_hat_scaled[0],
+                &a_hat_scaled[1],
+                &a_hat_scaled[2],
+                &a_hat_scaled[3],
+            ],
+            [&a_shoup[0], &a_shoup[1], &a_shoup[2], &a_shoup[3]],
             &mut mac4,
         );
         plan.inverse_unscaled(&mut mac4);
         for j in 0..R512_D {
-            assert_eq!(ifma512_to_centered_i64(mac4[j]), 4 * expected[j]);
+            assert_eq!(
+                ifma512_to_centered_i64(mac4[j]),
+                exp[0][j] + exp[1][j] + exp[2][j] + exp[3][j]
+            );
         }
     }
 }
