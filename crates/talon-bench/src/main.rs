@@ -3,10 +3,11 @@
 //! - `rokoko`:    Kestrel RoKoko/Akita 32-bit parity sweep (`Fanned`, ablation `Compact36`/`Compact32`, `Tucked`)
 //! - `bin`:       Kestrel-Bin v2 (`120b` PQ, $\kappa_S = 2$, 2p)
 //! - `bin-r1`:    Kestrel-Bin Rank-1 (`R1Strict` 3p & `R1Fast` 2p)
-//! - `peregrine`: Peregrine single-field Falcon-512 aggregation (`Stream` Common/PerRecord + `Epoch`)
+//! - `peregrine`:       Peregrine single-field Falcon-512 aggregation (`Stream` Common/PerRecord + `Epoch`)
+//! - `peregrine-fndsa`: Real `fn-dsa 0.3.0` end-to-end parity (`Peregrine-Alg` + `Peregrine-FNDSA`)
 //!
 //! Usage:
-//!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
+//!   talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|peregrine-fndsa|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]
 
 #![forbid(unsafe_code)]
 
@@ -24,8 +25,9 @@ use kestrel_pcs::{
     open_i8 as pcs_open_i8, open_i32_b16 as pcs_open_i32_b16, verify as pcs_verify,
 };
 use peregrine::{
-    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PrehashMode, StreamingProof,
-    StreamingTargets,
+    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PeregrineFndsa, PrehashMode,
+    StreamingProof, StreamingTargets,
+    fndsa::{FndsaSaltMode, generate_honest_fndsa512_corpus},
 };
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
@@ -45,6 +47,7 @@ struct Cli {
     profile: bool,
     max_mu: usize,
     tail: TailMode,
+    tail_explicit: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -55,6 +58,7 @@ fn parse_cli() -> Cli {
         profile: false,
         max_mu: 26,
         tail: TailMode::Fanned,
+        tail_explicit: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -73,6 +77,7 @@ fn parse_cli() -> Cli {
                 i += 2;
             }
             "--tail" if i + 1 < args.len() => {
+                cli.tail_explicit = true;
                 cli.tail = match args[i + 1].to_ascii_lowercase().as_str() {
                     "fanned" | "q64" => TailMode::Fanned,
                     "compact36" => TailMode::Compact36,
@@ -97,7 +102,7 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]"
+                    "Usage: talon-bench [--suite pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|peregrine-fndsa|all] [--tail fanned|tucked|compact36|compact32] [--threads N] [--packed] [--profile] [--max-mu N]"
                 );
                 std::process::exit(0);
             }
@@ -763,27 +768,63 @@ fn bench_peregrine(
                     vf_s_dec_ms,
                 );
 
-                // 2. Streaming-PK PerRecord + optional BLAKE3 parity route at N = 32,768
+                // 2. Streaming-PK PerRecord (genuinely distinct per-record targets & matching PKs)
+                //    + optional BLAKE3 parity route at N = 32,768.
+                //    NOTE: For real `fn-dsa 0.3.0` end-to-end parity (canonical bytes, HashToPoint,
+                //    native verification, wire serialization), use `--suite peregrine-fndsa`.
                 if n_sigs == 32768 {
-                    let targets_per_rec_i16 = vec![target_i16; n_sigs];
+                    let mut pks_p_i16 = vec![[0i16; FALCON_N]; n_sigs];
+                    let mut targets_per_rec_i16 = vec![[0i16; FALCON_N]; n_sigs];
+                    let mut prng_p = FastPrng::from_seed(&[0x55u8; 32], n_sigs as u64);
+                    for i in 0..n_sigs {
+                        let mut t_ntt = [0i32; FALCON_N];
+                        for j in 0..FALCON_N {
+                            let r = (prng_p.next_u64() % (FALCON_Q as u64)) as i64;
+                            t_ntt[j] = r as i32;
+                            targets_per_rec_i16[i][j] =
+                                (if r > 6144 { r - FALCON_Q } else { r }) as i16;
+                        }
+                        ntt12289.forward(&mut t_ntt);
+                        let sig = sigs_i16[i].as_ref().unwrap();
+                        let mut s1_ntt = [0i32; FALCON_N];
+                        let mut s2_ntt = [0i32; FALCON_N];
+                        for j in 0..FALCON_N {
+                            s1_ntt[j] = (sig.s1[j] as i64).rem_euclid(FALCON_Q) as i32;
+                            s2_ntt[j] = (sig.s2[j] as i64).rem_euclid(FALCON_Q) as i32;
+                        }
+                        ntt12289.forward(&mut s1_ntt);
+                        ntt12289.forward(&mut s2_ntt);
+                        let mut h_ntt = [0i32; FALCON_N];
+                        for j in 0..FALCON_N {
+                            let s2v = (s2_ntt[j] as i64).rem_euclid(FALCON_Q);
+                            let num = (t_ntt[j] as i64 - s1_ntt[j] as i64).rem_euclid(FALCON_Q);
+                            let inv = mod_inv_const(s2v as u64, FALCON_Q as u64) as i64;
+                            h_ntt[j] = ((num * inv) % FALCON_Q) as i32;
+                        }
+                        ntt12289.inverse(&mut h_ntt);
+                        for j in 0..FALCON_N {
+                            let m = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
+                            pks_p_i16[i][j] = (if m > 6144 { m - FALCON_Q } else { m }) as i16;
+                        }
+                    }
                     let t_p = Instant::now();
                     let (proof_p, _) = agg
                         .aggregate_streaming_i16_compact(
-                            &pks_i16,
+                            &pks_p_i16,
                             StreamingTargets::PerRecord(&targets_per_rec_i16),
                             &bitmask,
                             &sigs_i16,
                             cfg,
                         )
                         .expect("aggregate_streaming_i16_compact per-record failed");
-                    let pr_p_ms = t_p.elapsed().as_secs_f64() * 1e3;
                     let bytes_p = proof_p.to_bytes();
+                    let pr_p_ms = t_p.elapsed().as_secs_f64() * 1e3;
                     let t_dec_p = Instant::now();
                     let dec_p = StreamingProof::from_bytes(&bytes_p, n_sigs, &agg.pcs_streaming)
                         .expect("StreamingProof per-record decode failed");
                     let t_v_p = Instant::now();
                     agg.verify_streaming_i16(
-                        &pks_i16,
+                        &pks_p_i16,
                         StreamingTargets::PerRecord(&targets_per_rec_i16),
                         &bitmask,
                         &dec_p,
@@ -817,6 +858,7 @@ fn bench_peregrine(
                             cfg,
                         )
                         .expect("aggregate_streaming_i16_compact blake3 common failed");
+                    let bytes_bc = proof_bc.to_bytes();
                     let pr_bc_ms = t_bc.elapsed().as_secs_f64() * 1e3;
                     if show_prof {
                         println!(
@@ -831,7 +873,6 @@ fn bench_peregrine(
                             b3prof.pcs_open_ms,
                         );
                     }
-                    let bytes_bc = proof_bc.to_bytes();
                     let t_dec_bc = Instant::now();
                     let dec_bc =
                         StreamingProof::from_bytes(&bytes_bc, n_sigs, &agg_b3.pcs_streaming)
@@ -863,15 +904,15 @@ fn bench_peregrine(
                     let t_bp = Instant::now();
                     let (proof_bp, _) = agg_b3
                         .aggregate_streaming_i16_compact(
-                            &pks_i16,
+                            &pks_p_i16,
                             StreamingTargets::PerRecord(&targets_per_rec_i16),
                             &bitmask,
                             &sigs_i16,
                             cfg,
                         )
                         .expect("aggregate_streaming_i16_compact blake3 per-record failed");
-                    let pr_bp_ms = t_bp.elapsed().as_secs_f64() * 1e3;
                     let bytes_bp = proof_bp.to_bytes();
+                    let pr_bp_ms = t_bp.elapsed().as_secs_f64() * 1e3;
                     let t_dec_bp = Instant::now();
                     let dec_bp =
                         StreamingProof::from_bytes(&bytes_bp, n_sigs, &agg_b3.pcs_streaming)
@@ -879,7 +920,7 @@ fn bench_peregrine(
                     let t_v_bp = Instant::now();
                     agg_b3
                         .verify_streaming_i16(
-                            &pks_i16,
+                            &pks_p_i16,
                             StreamingTargets::PerRecord(&targets_per_rec_i16),
                             &bitmask,
                             &dec_bp,
@@ -949,6 +990,168 @@ fn bench_peregrine(
     });
 }
 
+/// Real `fn-dsa 0.3.0` end-to-end parity benchmark comparing `Peregrine-Alg` (algebraic
+/// Falcon-512) and `Peregrine-FNDSA` (exact Aerie compressed-encoding statement) on identical
+/// raw canonical inputs, timers (including `HashToPoint`, native verify, `to_bytes()` / `from_bytes()`),
+/// and seed (`0xA3E1_5120`) as Aerie's `falcon` / `falcon_kestrel` harnesses.
+fn bench_peregrine_fndsa(
+    cfg: &ProverConfig,
+    max_mu: usize,
+    show_prof: bool,
+    only_tail: Option<TailMode>,
+) {
+    let seed = [0x42u8; 32];
+    let cfg_1t = ProverConfig::with_threads(1);
+
+    talon_math::config::with_threads(cfg.threads, || {
+        println!(
+            "\n=== Peregrine Real FN-DSA v1.2 End-to-End Parity (fn-dsa 0.3.0, seed=0xA3E15120, threads={}, AVX-512={}) ===",
+            talon_math::config::num_threads(),
+            talon_math::arch::avx512::has_avx512_q64(),
+        );
+        let tails: Vec<TailMode> = match only_tail {
+            Some(t) => vec![t],
+            None => vec![TailMode::Fanned, TailMode::Tucked],
+        };
+
+        for &n_sigs in &[256usize, 1024, 4096, 32768] {
+            let log_n = n_sigs.trailing_zeros() as usize;
+            if log_n + 9 > max_mu {
+                continue;
+            }
+            let t_gen = Instant::now();
+            let corpus =
+                generate_honest_fndsa512_corpus(n_sigs, 0xA3E1_5120, FndsaSaltMode::Common);
+            eprintln!(
+                "# generated honest fn-dsa 0.3.0 Falcon-512 corpus: N={n_sigs} salt_mode=common ({:.1}s)",
+                t_gen.elapsed().as_secs_f64()
+            );
+
+            for &tail in &tails {
+                let tag = match tail {
+                    TailMode::Fanned => "Fanned",
+                    TailMode::Compact36 => "Comp36",
+                    TailMode::Compact32 => "Comp32",
+                    TailMode::Tucked => "Tucked",
+                };
+
+                // 1. Peregrine-Alg (end-to-end from raw bytes, algebraic Falcon-512 relation)
+                let t_su_a = Instant::now();
+                let alg = Peregrine::setup_128bit_pq(&seed, n_sigs, tail);
+                let su_a_ms = t_su_a.elapsed().as_secs_f64() * 1e3;
+                let (pq_a, cl_a) = alg.pcs_streaming.core_svp_bits();
+
+                let (bytes_a, pa) = alg
+                    .prove_fndsa_alg_bytes(
+                        &corpus.pks,
+                        &corpus.messages,
+                        &corpus.sigs,
+                        FndsaSaltMode::Common,
+                        cfg,
+                    )
+                    .expect("peregrine-alg prove_fndsa_alg_bytes failed");
+                let va_par = alg
+                    .verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes_a, cfg)
+                    .expect("peregrine-alg verify (par) failed");
+                let va_1t = alg
+                    .verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes_a, &cfg_1t)
+                    .expect("peregrine-alg verify (1t) failed");
+
+                println!(
+                    "N={n_sigs:<5} P-Alg   {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB ({} B) | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms 1t)",
+                    cl_a,
+                    pq_a,
+                    (bytes_a.len() as f64) / 1024.0,
+                    bytes_a.len(),
+                    su_a_ms,
+                    pa.total_ms,
+                    (n_sigs as f64) / (pa.total_ms * 1e-3),
+                    va_par.total_ms,
+                    va_1t.total_ms,
+                );
+                if show_prof {
+                    println!(
+                        "  [Alg  prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} ht={:.1} rel={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p_pk={:.2} stmt={:.2} piop={:.2} pcs={:.2}",
+                        pa.prep_decode_ms,
+                        pa.prep_h2p_ms,
+                        pa.stmt_hash_ms,
+                        pa.h_ntt_ms,
+                        pa.witness_ms,
+                        pa.commit_ms,
+                        pa.bin1_ms,
+                        pa.h_tilde_ms,
+                        pa.relation_sc_ms,
+                        pa.pcs_open_ms,
+                        pa.encode_ms,
+                        va_par.decode_ms,
+                        va_par.h2p_and_pk_ms,
+                        va_par.stmt_hash_ms,
+                        va_par.piop_ver_ms,
+                        va_par.pcs_ver_ms,
+                    );
+                }
+
+                // 2. Peregrine-FNDSA (end-to-end from raw bytes, exact compressed-encoding statement)
+                let t_su_f = Instant::now();
+                let full = PeregrineFndsa::setup_128bit_pq(&seed, n_sigs, tail);
+                let su_f_ms = t_su_f.elapsed().as_secs_f64() * 1e3;
+                let (pq_f, cl_f) = full.pcs.core_svp_bits();
+
+                let (bytes_f, pf) = full
+                    .prove_bytes(
+                        &corpus.pks,
+                        &corpus.messages,
+                        &corpus.sigs,
+                        FndsaSaltMode::Common,
+                        cfg,
+                    )
+                    .expect("peregrine-fndsa prove_bytes failed");
+                let vf_par = full
+                    .verify_bytes(&corpus.pks, &corpus.messages, &bytes_f, cfg)
+                    .expect("peregrine-fndsa verify (par) failed");
+                let vf_1t = full
+                    .verify_bytes(&corpus.pks, &corpus.messages, &bytes_f, &cfg_1t)
+                    .expect("peregrine-fndsa verify (1t) failed");
+
+                println!(
+                    "N={n_sigs:<5} P-FNDSA {tag} | {:5.1}b/{:5.1}b PQ | proof={:6.2} KiB ({} B) | su={:5.1}ms | prove={:6.1}ms ({:7.0} sigs/s) | ver={:5.2}ms ({:5.2}ms 1t)",
+                    cl_f,
+                    pq_f,
+                    (bytes_f.len() as f64) / 1024.0,
+                    bytes_f.len(),
+                    su_f_ms,
+                    pf.total_ms,
+                    (n_sigs as f64) / (pf.total_ms * 1e-3),
+                    vf_par.total_ms,
+                    vf_1t.total_ms,
+                );
+                if show_prof {
+                    println!(
+                        "  [Full prove] dec={:.1} h2p={:.1} stmt={:.1} hntt={:.1} wit={:.1} cm={:.1} b1={:.1} ds={:.1} qr={:.1} rel={:.1} pcs={:.1} enc={:.2} | [ver par] dec={:.2} h2p_pk={:.2} stmt={:.2} piop={:.2} pcs={:.2}",
+                        pf.prep_decode_ms,
+                        pf.prep_h2p_ms,
+                        pf.stmt_hash_ms,
+                        pf.h_ntt_ms,
+                        pf.witness_ms,
+                        pf.commit_ms,
+                        pf.bin1_ms,
+                        pf.digit_split_ms,
+                        pf.quartic_range_ms,
+                        pf.relation_sc_ms,
+                        pf.pcs_open_ms,
+                        pf.encode_ms,
+                        vf_par.decode_ms,
+                        vf_par.h2p_and_pk_ms,
+                        vf_par.stmt_hash_ms,
+                        vf_par.piop_ver_ms,
+                        vf_par.pcs_ver_ms,
+                    );
+                }
+            }
+        }
+    });
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first()
@@ -963,27 +1166,29 @@ fn main() {
         Some(n) => ProverConfig::with_threads(n),
         None => ProverConfig::auto(),
     };
+    let tail_filter = if cli.tail_explicit || cli.profile {
+        Some(cli.tail)
+    } else {
+        None
+    };
     match cli.suite.as_str() {
         "pcs" => bench_pcs(&cfg, cli.max_mu),
         "pcs-ab" => bench_pcs_ab(&cfg, cli.max_mu),
         "rokoko" => bench_rokoko(&cfg, cli.max_mu),
         "bin" => bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
         "bin-r1" => bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail),
-        "peregrine" | "peregrine-v5" => bench_peregrine(
-            &cfg,
-            cli.max_mu,
-            cli.profile,
-            if cli.profile { Some(cli.tail) } else { None },
-        ),
+        "peregrine" | "peregrine-v5" => bench_peregrine(&cfg, cli.max_mu, cli.profile, tail_filter),
+        "peregrine-fndsa" => bench_peregrine_fndsa(&cfg, cli.max_mu, cli.profile, tail_filter),
         "all" => {
             bench_pcs(&cfg, cli.max_mu);
             bench_bin_v2(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
             bench_bin_r1(&cfg, cli.max_mu, cli.packed, cli.profile, cli.tail);
             bench_peregrine(&cfg, cli.max_mu, cli.profile, Some(cli.tail));
+            bench_peregrine_fndsa(&cfg, cli.max_mu, cli.profile, Some(cli.tail));
         }
         other => {
             eprintln!(
-                "Unknown --suite '{other}' (expected pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|all)"
+                "Unknown --suite '{other}' (expected pcs|pcs-ab|rokoko|bin|bin-r1|peregrine|peregrine-fndsa|all)"
             );
             std::process::exit(2);
         }

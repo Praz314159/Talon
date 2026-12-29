@@ -2,6 +2,7 @@
 //! with compact `i16` 4-block witnesses `[S1 | S2 | K | E]` and zero-allocation deferred 2-level
 //! $\mathrm{Bin}_1^{(2)}$ Kronecker norm checking.
 
+use talon_math::arch::avx512::Avx512Q64Token;
 use talon_math::config::{num_threads, par_map_range, par_scope};
 use talon_math::field::q64::{
     Q64_P, Q64Ext, Q64ExtAcc, challenge_q64_ext, eval_eq_q64_lsb, q_from_i64, q_inv,
@@ -19,6 +20,16 @@ pub struct SumcheckRoundDeg3Q64 {
     pub g3: Q64Ext,
 }
 
+/// One round of a degree-5 sumcheck over `Q64Ext`: sends `(g(0), g(2), g(3), g(4), g(5))` (`80 B`).
+#[derive(Clone, Debug)]
+pub struct SumcheckRoundDeg5Q64 {
+    pub g0: Q64Ext,
+    pub g2: Q64Ext,
+    pub g3: Q64Ext,
+    pub g4: Q64Ext,
+    pub g5: Q64Ext,
+}
+
 /// Complete MSB-first unified degree-3 sumcheck proof over `Q64Ext` for the 4 witness blocks
 /// `[S1 | S2 | K | E]`.
 #[derive(Clone, Debug)]
@@ -30,27 +41,166 @@ pub struct UnifiedSumcheckProofQ64 {
     pub final_e: Q64Ext,
 }
 
-impl UnifiedSumcheckProofQ64 {
-    pub fn wire_bytes(&self) -> usize {
-        (self.rounds.len() * 3 + 4) * Q64Ext::WIRE_BYTES
-    }
-}
-
 /// Evaluate a degree-3 univariate polynomial `g` at `r` from `(g(0), g(1), g(2), g(3))`.
 #[inline]
 pub fn eval_deg3_from_0123(g0: Q64Ext, g1: Q64Ext, g2: Q64Ext, g3: Q64Ext, r: Q64Ext) -> Q64Ext {
     const INV2: u64 = Q64_P.div_ceil(2);
-    let inv6 = q_inv(6);
+    const INV6: u64 = q_inv(6);
     let r_m1 = r.sub(Q64Ext::ONE);
     let r_m2 = r.sub(Q64Ext::from_base(2));
     let r_m3 = r.sub(Q64Ext::from_base(3));
 
-    let l0 = r_m1.mul(r_m2).mul(r_m3).scale_base(inv6).neg();
+    let l0 = r_m1.mul(r_m2).mul(r_m3).scale_base(INV6).neg();
     let l1 = r.mul(r_m2).mul(r_m3).scale_base(INV2);
     let l2 = r.mul(r_m1).mul(r_m3).scale_base(INV2).neg();
-    let l3 = r.mul(r_m1).mul(r_m2).scale_base(inv6);
+    let l3 = r.mul(r_m1).mul(r_m2).scale_base(INV6);
 
     g0.mul(l0).add(g1.mul(l1)).add(g2.mul(l2)).add(g3.mul(l3))
+}
+
+/// Evaluate a degree-5 univariate polynomial at `r` from `(g(0), g(1), g(2), g(3), g(4), g(5))`.
+#[inline]
+pub fn eval_deg5_from_012345(
+    g0: Q64Ext,
+    g1: Q64Ext,
+    g2: Q64Ext,
+    g3: Q64Ext,
+    g4: Q64Ext,
+    g5: Q64Ext,
+    r: Q64Ext,
+) -> Q64Ext {
+    const INV120: u64 = q_inv(120);
+    const INV24: u64 = q_inv(24);
+    const INV12: u64 = q_inv(12);
+
+    let r0 = r;
+    let r1 = r.sub(Q64Ext::ONE);
+    let r2 = r.sub(Q64Ext::from_base(2));
+    let r3 = r.sub(Q64Ext::from_base(3));
+    let r4 = r.sub(Q64Ext::from_base(4));
+    let r5 = r.sub(Q64Ext::from_base(5));
+
+    let l0 = r1.mul(r2).mul(r3).mul(r4).mul(r5).scale_base(INV120).neg();
+    let l1 = r0.mul(r2).mul(r3).mul(r4).mul(r5).scale_base(INV24);
+    let l2 = r0.mul(r1).mul(r3).mul(r4).mul(r5).scale_base(INV12).neg();
+    let l3 = r0.mul(r1).mul(r2).mul(r4).mul(r5).scale_base(INV12);
+    let l4 = r0.mul(r1).mul(r2).mul(r3).mul(r5).scale_base(INV24).neg();
+    let l5 = r0.mul(r1).mul(r2).mul(r3).mul(r4).scale_base(INV120);
+
+    g0.mul(l0)
+        .add(g1.mul(l1))
+        .add(g2.mul(l2))
+        .add(g3.mul(l3))
+        .add(g4.mul(l4))
+        .add(g5.mul(l5))
+}
+
+/// Verify all rounds of a degree-5 sumcheck over `Q64Ext` (MSB-first challenge order).
+/// Returns `(challenges_msb, final_claim)`.
+pub fn verify_deg5_rounds_q64(
+    rounds: &[SumcheckRoundDeg5Q64],
+    initial_claim: Q64Ext,
+    tr: &mut Transcript,
+    label: &[u8],
+) -> (Vec<Q64Ext>, Q64Ext) {
+    let mut claim = initial_claim;
+    let mut ch = Vec::with_capacity(rounds.len());
+    for rd in rounds {
+        let g1 = claim.sub(rd.g0);
+        absorb_u64s(
+            tr,
+            label,
+            &[
+                rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1, rd.g3.c0, rd.g3.c1, rd.g4.c0, rd.g4.c1,
+                rd.g5.c0, rd.g5.c1,
+            ],
+        );
+        let r = challenge_q64_ext(tr, label);
+        claim = eval_deg5_from_012345(rd.g0, g1, rd.g2, rd.g3, rd.g4, rd.g5, r);
+        ch.push(r);
+    }
+    (ch, claim)
+}
+
+/// Fold one `Q64Ext` multilinear table in-place along its MSB variable using a hoisted AVX-512 token.
+#[inline]
+pub(crate) fn fold_q64_in_place(buf: &mut Vec<Q64Ext>, r: Q64Ext, avx: Option<Avx512Q64Token>) {
+    let half = buf.len() / 2;
+    let (lo, hi) = buf.split_at_mut(half);
+    if half >= 8_192 && num_threads() > 1 {
+        let nt = num_threads().min(half / 4_096).max(1);
+        let ch = half.div_ceil(nt);
+        par_scope(|scope| {
+            for (l_ch, h_ch) in lo.chunks_mut(ch).zip(hi.chunks(ch)) {
+                scope.spawn(move || {
+                    if let Some(avx_tok) = avx
+                        && l_ch.len() >= 8
+                    {
+                        avx_tok.q64ext_msb_fold_in_place(l_ch, h_ch, r);
+                        return;
+                    }
+                    for (a, &b) in l_ch.iter_mut().zip(h_ch.iter()) {
+                        *a = a.add(r.mul(b.sub(*a)));
+                    }
+                });
+            }
+        });
+    } else if let Some(avx_tok) = avx
+        && half >= 8
+    {
+        avx_tok.q64ext_msb_fold_in_place(lo, hi, r);
+    } else {
+        for (a, &b) in lo.iter_mut().zip(hi.iter()) {
+            *a = a.add(r.mul(b.sub(*a)));
+        }
+    }
+    buf.truncate(half);
+}
+
+/// Fold `K` equal-length `Vec<Q64Ext>` tables in-place inside ONE parallel thread-pool barrier.
+pub(crate) fn fold_multi_q64_in_place<const K: usize>(
+    vecs: &mut [&mut Vec<Q64Ext>; K],
+    r: Q64Ext,
+    avx: Option<Avx512Q64Token>,
+) {
+    let half = vecs[0].len() / 2;
+    if half < 8_192 || num_threads() <= 1 {
+        for v in vecs.iter_mut() {
+            fold_q64_in_place(v, r, avx);
+        }
+        return;
+    }
+    let nt = num_threads().min(half / 4_096).max(1);
+    let ch = half.div_ceil(nt);
+    let n_chunks = half.div_ceil(ch);
+    let mut tasks: Vec<Vec<(&mut [Q64Ext], &[Q64Ext])>> =
+        (0..n_chunks).map(|_| Vec::with_capacity(K)).collect();
+    for v in vecs.iter_mut() {
+        let (lo, hi) = v.split_at_mut(half);
+        for (tid, (l_sl, h_sl)) in lo.chunks_mut(ch).zip(hi.chunks(ch)).enumerate() {
+            tasks[tid].push((l_sl, h_sl));
+        }
+    }
+    par_scope(|scope| {
+        for mut task in tasks {
+            scope.spawn(move || {
+                for (l_ch, h_ch) in &mut task {
+                    if let Some(avx_tok) = avx
+                        && l_ch.len() >= 8
+                    {
+                        avx_tok.q64ext_msb_fold_in_place(l_ch, h_ch, r);
+                    } else {
+                        for (a, &b) in l_ch.iter_mut().zip(h_ch.iter()) {
+                            *a = a.add(r.mul(b.sub(*a)));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    for v in vecs.iter_mut() {
+        v.truncate(half);
+    }
 }
 
 /// Absorb a small slice of `u64`s into the transcript as little-endian bytes.
@@ -63,6 +213,41 @@ pub(crate) fn absorb_u64s(tr: &mut Transcript, label: &[u8], vals: &[u64]) {
     tr.absorb_bytes(label, &buf);
 }
 
+/// Derive MSB-first degree-3 sumcheck challenges from the transcript without requiring
+/// `initial_claim` yet (sound because Fiat-Shamir absorbs only `(g0, g2, g3)`, never `g1`).
+pub fn derive_deg3_challenges_q64(
+    rounds: &[SumcheckRoundDeg3Q64],
+    tr: &mut Transcript,
+    label: &[u8],
+) -> Vec<Q64Ext> {
+    let mut ch = Vec::with_capacity(rounds.len());
+    for rd in rounds {
+        absorb_u64s(
+            tr,
+            label,
+            &[rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1, rd.g3.c0, rd.g3.c1],
+        );
+        ch.push(challenge_q64_ext(tr, label));
+    }
+    ch
+}
+
+/// Evaluate the final degree-3 sumcheck claim given `initial_claim` and `challenges_msb`
+/// previously produced by [`derive_deg3_challenges_q64`].
+pub fn eval_deg3_rounds_claim_q64(
+    rounds: &[SumcheckRoundDeg3Q64],
+    challenges_msb: &[Q64Ext],
+    initial_claim: Q64Ext,
+) -> Q64Ext {
+    debug_assert_eq!(rounds.len(), challenges_msb.len());
+    let mut claim = initial_claim;
+    for (rd, &r) in rounds.iter().zip(challenges_msb.iter()) {
+        let g1 = claim.sub(rd.g0);
+        claim = eval_deg3_from_0123(rd.g0, g1, rd.g2, rd.g3, r);
+    }
+    claim
+}
+
 /// Verify all rounds of a degree-3 sumcheck over `Q64Ext` (MSB-first challenge order!).
 /// Returns `(challenges_msb, final_claim)`.
 pub fn verify_deg3_rounds_q64(
@@ -71,34 +256,24 @@ pub fn verify_deg3_rounds_q64(
     tr: &mut Transcript,
     label: &[u8],
 ) -> (Vec<Q64Ext>, Q64Ext) {
-    let mut claim = initial_claim;
-    let mut ch = Vec::with_capacity(rounds.len());
-    for rd in rounds {
-        let g1 = claim.sub(rd.g0);
-        absorb_u64s(
-            tr,
-            label,
-            &[rd.g0.c0, rd.g0.c1, rd.g2.c0, rd.g2.c1, rd.g3.c0, rd.g3.c1],
-        );
-        let r = challenge_q64_ext(tr, label);
-        claim = eval_deg3_from_0123(rd.g0, g1, rd.g2, rd.g3, r);
-        ch.push(r);
-    }
+    let ch = derive_deg3_challenges_q64(rounds, tr, label);
+    let claim = eval_deg3_rounds_claim_q64(rounds, &ch, initial_claim);
     (ch, claim)
 }
 
 /// Deferred 2-level $\mathrm{Bin}_1^{(2)} = J_2 (I_m \otimes J_1)$ state for MSB-first sumcheck
-/// across the 4 witness blocks `[S1 | S2 | K | E]` of length `4 * m_sig`.
-struct DeferredBin1Q64 {
+/// across `K` active witness blocks (`K = 4` for algebraic Falcon-512, `K = 7` for full
+/// compressed-encoding FN-DSA-512).
+pub(crate) struct DeferredBin1Q64<const K: usize> {
     n_in: usize,
     blks_per_quad: usize,
-    alpha: [Vec<Q64Ext>; 4],
-    z: [Vec<Q64Ext>; 4],
-    dense: Option<[Vec<Q64Ext>; 4]>,
+    alpha: [Vec<Q64Ext>; K],
+    z: [Vec<Q64Ext>; K],
+    pub(crate) dense: Option<[Vec<Q64Ext>; K]>,
 }
 
-impl DeferredBin1Q64 {
-    fn new(
+impl<const K: usize> DeferredBin1Q64<K> {
+    pub(crate) fn new(
         proj: &Bin1Proj2Level,
         m_sig: usize,
         z_blocks: &[[i64; BIN1_OUT]],
@@ -111,9 +286,9 @@ impl DeferredBin1Q64 {
             .add_scaled_transpose_into_q64(&mut alpha_all, eta, gamma_bin1);
 
         if m_sig <= n_in {
-            let mut full_pt = vec![Q64Ext::ZERO; (proj.m_blks * n_in).max(4 * m_sig)];
+            let mut full_pt = vec![Q64Ext::ZERO; (proj.m_blks * n_in).max(K * m_sig)];
             proj.add_scaled_transpose_into_q64(&mut full_pt, eta, gamma_bin1);
-            let dense: [Vec<Q64Ext>; 4] =
+            let dense: [Vec<Q64Ext>; K] =
                 std::array::from_fn(|q| full_pt[q * m_sig..(q + 1) * m_sig].to_vec());
             return Self {
                 n_in,
@@ -125,16 +300,16 @@ impl DeferredBin1Q64 {
         }
 
         let blks_per_quad = m_sig / n_in;
-        debug_assert_eq!(proj.m_blks, 4 * blks_per_quad);
-        debug_assert_eq!(z_blocks.len(), 4 * blks_per_quad);
+        debug_assert_eq!(proj.m_blks, K * blks_per_quad);
+        debug_assert_eq!(z_blocks.len(), K * blks_per_quad);
 
-        let alpha: [Vec<Q64Ext>; 4] = std::array::from_fn(|q| {
+        let alpha: [Vec<Q64Ext>; K] = std::array::from_fn(|q| {
             let lo = q * blks_per_quad * BIN1_OUT;
             let hi = (q + 1) * blks_per_quad * BIN1_OUT;
             alpha_all[lo..hi].to_vec()
         });
 
-        let z: [Vec<Q64Ext>; 4] = std::array::from_fn(|q| {
+        let z: [Vec<Q64Ext>; K] = std::array::from_fn(|q| {
             let mut v = Vec::with_capacity(blks_per_quad * BIN1_OUT);
             for b in 0..blks_per_quad {
                 let zb = &z_blocks[q * blks_per_quad + b];
@@ -154,13 +329,13 @@ impl DeferredBin1Q64 {
         }
     }
 
-    fn deferred_round_evals(&self) -> (Q64Ext, Q64Ext, Q64Ext) {
+    pub(crate) fn deferred_round_evals(&self) -> (Q64Ext, Q64Ext, Q64Ext) {
         let half_b = self.blks_per_quad / 2;
         let stride = half_b * BIN1_OUT;
         let mut a0 = Q64ExtAcc::ZERO;
         let mut a2 = Q64ExtAcc::ZERO;
         let mut a3 = Q64ExtAcc::ZERO;
-        for q in 0..4 {
+        for q in 0..K {
             let al = &self.alpha[q];
             let zv = &self.z[q];
             for idx in 0..stride {
@@ -182,10 +357,10 @@ impl DeferredBin1Q64 {
         (a0.finalize(), a2.finalize(), a3.finalize())
     }
 
-    fn fold_deferred(&mut self, r: Q64Ext, proj: &Bin1Proj2Level) {
+    pub(crate) fn fold_deferred(&mut self, r: Q64Ext, proj: &Bin1Proj2Level) {
         let half_b = self.blks_per_quad / 2;
         let stride = half_b * BIN1_OUT;
-        for q in 0..4 {
+        for q in 0..K {
             let mut new_a = vec![Q64Ext::ZERO; stride];
             let mut new_z = vec![Q64Ext::ZERO; stride];
             let old_a = &self.alpha[q];
@@ -201,19 +376,16 @@ impl DeferredBin1Q64 {
 
         if self.blks_per_quad == 1 {
             let n_in = self.n_in;
-            let dense_vecs: Vec<Vec<Q64Ext>> = par_map_range(4, |q| {
+            let dense_vecs: Vec<Vec<Q64Ext>> = par_map_range(K, |q| {
                 let mut dst = vec![Q64Ext::ZERO; n_in];
                 proj.p1
                     .add_scaled_transpose_into_q64_serial(&mut dst, &self.alpha[q], Q64Ext::ONE);
                 dst
             });
             let mut it = dense_vecs.into_iter();
-            self.dense = Some([
-                it.next().unwrap(),
-                it.next().unwrap(),
-                it.next().unwrap(),
-                it.next().unwrap(),
-            ]);
+            self.dense = Some(std::array::from_fn(|_| {
+                it.next().expect("exact K dense vectors")
+            }));
             self.alpha = std::array::from_fn(|_| Vec::new());
             self.z = std::array::from_fn(|_| Vec::new());
         }
@@ -271,7 +443,7 @@ pub fn prove_unified_piop_q64_i16(
         *v = v.mul(gamma_ring);
     }
 
-    let mut bin1 = DeferredBin1Q64::new(proj, m_sig, z_blocks, eta_bin1, gamma_bin1);
+    let mut bin1 = DeferredBin1Q64::<4>::new(proj, m_sig, z_blocks, eta_bin1, gamma_bin1);
     let mut rounds = Vec::with_capacity(n_vars);
     let mut ch_msb = Vec::with_capacity(n_vars);
     let avx_q64 = talon_math::arch::avx512::Avx512Q64Token::try_new();
@@ -541,55 +713,16 @@ pub fn prove_unified_piop_q64_i16(
         }
     }
 
-    let fold_q64_in_place = |buf: &mut Vec<Q64Ext>, r: Q64Ext| {
-        let half = buf.len() / 2;
-        if half >= 8192 && num_threads() > 1 {
-            let (lo, hi) = buf.split_at_mut(half);
-            let nt = num_threads().min(half / 4096 + 1).max(1);
-            let ch = half.div_ceil(nt);
-            par_scope(|s| {
-                for (lo_ch, hi_ch) in lo.chunks_mut(ch).zip(hi.chunks(ch)) {
-                    s.spawn(move || {
-                        if let Some(avx) = avx_q64
-                            && lo_ch.len() >= 8
-                        {
-                            avx.q64ext_msb_fold_in_place(lo_ch, hi_ch, r);
-                            return;
-                        }
-                        for (a, &b) in lo_ch.iter_mut().zip(hi_ch.iter()) {
-                            let av = *a;
-                            *a = av.add(r.mul(b.sub(av)));
-                        }
-                    });
-                }
-            });
-        } else {
-            let (lo, hi) = buf.split_at_mut(half);
-            if let Some(avx) = avx_q64
-                && half >= 8
-            {
-                avx.q64ext_msb_fold_in_place(lo, hi, r);
-                buf.truncate(half);
-                return;
-            }
-            for (a, &b) in lo.iter_mut().zip(hi.iter()) {
-                let av = *a;
-                *a = av.add(r.mul(b.sub(av)));
-            }
-        }
-        buf.truncate(half);
-    };
-
     let mut s1 = fold_i16_to_q64(s1_i16, r0);
     let mut s2 = fold_i16_to_q64(s2_i16, r0);
     let mut kv = fold_i16_to_q64(k_i16, r0);
-    fold_q64_in_place(&mut eq_norm, r0);
-    fold_q64_in_place(&mut eq_rsig, r0);
+    fold_q64_in_place(&mut eq_norm, r0, avx_q64);
+    fold_q64_in_place(&mut eq_rsig, r0, avx_q64);
     if bin1.dense.is_none() {
         bin1.fold_deferred(r0, proj);
     } else if let Some(d_arr) = bin1.dense.as_mut() {
         for q in 0..4 {
-            fold_q64_in_place(&mut d_arr[q], r0);
+            fold_q64_in_place(&mut d_arr[q], r0, avx_q64);
         }
     }
 
@@ -802,18 +935,18 @@ pub fn prove_unified_piop_q64_i16(
         rounds.push(SumcheckRoundDeg3Q64 { g0, g2, g3 });
         ch_msb.push(r);
 
-        fold_q64_in_place(&mut s1, r);
-        fold_q64_in_place(&mut s2, r);
-        fold_q64_in_place(&mut kv, r);
-        fold_q64_in_place(&mut ev_compact, r);
-        fold_q64_in_place(&mut ht, r);
-        fold_q64_in_place(&mut eq_norm, r);
-        fold_q64_in_place(&mut eq_rsig, r);
+        fold_q64_in_place(&mut s1, r, avx_q64);
+        fold_q64_in_place(&mut s2, r, avx_q64);
+        fold_q64_in_place(&mut kv, r, avx_q64);
+        fold_q64_in_place(&mut ev_compact, r, avx_q64);
+        fold_q64_in_place(&mut ht, r, avx_q64);
+        fold_q64_in_place(&mut eq_norm, r, avx_q64);
+        fold_q64_in_place(&mut eq_rsig, r, avx_q64);
         if bin1.dense.is_none() {
             bin1.fold_deferred(r, proj);
         } else if let Some(d_arr) = bin1.dense.as_mut() {
             for q in 0..4 {
-                fold_q64_in_place(&mut d_arr[q], r);
+                fold_q64_in_place(&mut d_arr[q], r, avx_q64);
             }
         }
         cur_sigs = hs;

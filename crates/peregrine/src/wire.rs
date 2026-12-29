@@ -7,30 +7,26 @@ use talon_math::field::q64::{Q64Ext, SumcheckRoundDeg2Q64};
 use talon_math::projections::bin1::BIN1_OUT;
 use talon_math::wire::{ByteReader, ByteWriter};
 
-use crate::piop::{SumcheckRoundDeg3Q64, UnifiedSumcheckProofQ64};
-use crate::{EpochProof, OffloadBatchProofQ64, StreamingProof};
+use crate::piop::{SumcheckRoundDeg3Q64, SumcheckRoundDeg5Q64, UnifiedSumcheckProofQ64};
+use crate::{EpochProof, OffloadBatchProofQ64, StreamingProof, is_canon_q64_ext};
 
 const MAGIC_EPOCH_V5: [u8; 4] = *b"PG5E";
 const MAGIC_STREAM_V5: [u8; 4] = *b"PG5S";
 const WIRE_VERSION: u8 = 2;
 
-fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
-    w.write_u8(sc.rounds.len() as u8);
-    for rd in &sc.rounds {
+pub(crate) fn write_deg3_rounds(rounds: &[SumcheckRoundDeg3Q64], w: &mut ByteWriter) {
+    w.write_u8(rounds.len() as u8);
+    for rd in rounds {
         rd.g0.write_to(w);
         rd.g2.write_to(w);
         rd.g3.write_to(w);
     }
-    sc.final_s1.write_to(w);
-    sc.final_s2.write_to(w);
-    sc.final_k.write_to(w);
-    sc.final_e.write_to(w);
 }
 
-fn read_unified_sc(
+pub(crate) fn read_deg3_rounds(
     r: &mut ByteReader<'_>,
     expected_rounds: usize,
-) -> Result<UnifiedSumcheckProofQ64, WireError> {
+) -> Result<Vec<SumcheckRoundDeg3Q64>, WireError> {
     let n = r.read_u8()? as usize;
     if n != expected_rounds {
         return Err(WireError::LengthMismatch {
@@ -40,11 +36,79 @@ fn read_unified_sc(
     }
     let mut rounds = Vec::with_capacity(n);
     for _ in 0..n {
-        let g0 = Q64Ext::read_from(r)?;
-        let g2 = Q64Ext::read_from(r)?;
-        let g3 = Q64Ext::read_from(r)?;
-        rounds.push(SumcheckRoundDeg3Q64 { g0, g2, g3 });
+        rounds.push(SumcheckRoundDeg3Q64 {
+            g0: Q64Ext::read_from(r)?,
+            g2: Q64Ext::read_from(r)?,
+            g3: Q64Ext::read_from(r)?,
+        });
     }
+    Ok(rounds)
+}
+
+pub(crate) fn write_deg5_rounds(rounds: &[SumcheckRoundDeg5Q64], w: &mut ByteWriter) {
+    w.write_u8(rounds.len() as u8);
+    for rd in rounds {
+        rd.g0.write_to(w);
+        rd.g2.write_to(w);
+        rd.g3.write_to(w);
+        rd.g4.write_to(w);
+        rd.g5.write_to(w);
+    }
+}
+
+pub(crate) fn read_deg5_rounds(
+    r: &mut ByteReader<'_>,
+    expected_rounds: usize,
+) -> Result<Vec<SumcheckRoundDeg5Q64>, WireError> {
+    let n = r.read_u8()? as usize;
+    if n != expected_rounds {
+        return Err(WireError::LengthMismatch {
+            expected: expected_rounds,
+            got: n,
+        });
+    }
+    let mut rounds = Vec::with_capacity(n);
+    for _ in 0..n {
+        rounds.push(SumcheckRoundDeg5Q64 {
+            g0: Q64Ext::read_from(r)?,
+            g2: Q64Ext::read_from(r)?,
+            g3: Q64Ext::read_from(r)?,
+            g4: Q64Ext::read_from(r)?,
+            g5: Q64Ext::read_from(r)?,
+        });
+    }
+    Ok(rounds)
+}
+
+pub(crate) fn deg3_rounds_canonical(rounds: &[SumcheckRoundDeg3Q64]) -> bool {
+    rounds
+        .iter()
+        .all(|r| is_canon_q64_ext(r.g0) && is_canon_q64_ext(r.g2) && is_canon_q64_ext(r.g3))
+}
+
+pub(crate) fn deg5_rounds_canonical(rounds: &[SumcheckRoundDeg5Q64]) -> bool {
+    rounds.iter().all(|r| {
+        is_canon_q64_ext(r.g0)
+            && is_canon_q64_ext(r.g2)
+            && is_canon_q64_ext(r.g3)
+            && is_canon_q64_ext(r.g4)
+            && is_canon_q64_ext(r.g5)
+    })
+}
+
+pub(crate) fn write_unified_sc(sc: &UnifiedSumcheckProofQ64, w: &mut ByteWriter) {
+    write_deg3_rounds(&sc.rounds, w);
+    sc.final_s1.write_to(w);
+    sc.final_s2.write_to(w);
+    sc.final_k.write_to(w);
+    sc.final_e.write_to(w);
+}
+
+pub(crate) fn read_unified_sc(
+    r: &mut ByteReader<'_>,
+    expected_rounds: usize,
+) -> Result<UnifiedSumcheckProofQ64, WireError> {
+    let rounds = read_deg3_rounds(r, expected_rounds)?;
     let final_s1 = Q64Ext::read_from(r)?;
     let final_s2 = Q64Ext::read_from(r)?;
     let final_k = Q64Ext::read_from(r)?;

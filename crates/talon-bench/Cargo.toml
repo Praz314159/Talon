@@ -10,8 +10,7 @@ repository.workspace = true
 talon-math = { path = "../talon-math" }
 kestrel-pcs = { path = "../kestrel-pcs" }
 kestrel-bin = { path = "../kestrel-bin" }
-peregrine = { path = "../peregrine" }
-fn-dsa = "0.3.0"
+peregrine = { path = "../peregrine", features = ["fndsa-corpus"] }
 rayon = "1.10"
 
 [lints]

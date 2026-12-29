@@ -1,6 +1,6 @@
 //! Safe zero-cost capability tokens for runtime-dispatched AVX-512 kernels.
 //!
-//! Each token (`Avx512Q64Token`, `Avx512IfmaToken`, `Avx512BwToken`) can only be constructed via
+//! Each token (`Avx512Q64Token`, `Avx512IfmaToken`, `Avx512BwToken`, `Avx512Vbmi2Token`) can only be constructed via
 //! `try_new()` after verifying the required x86-64 CPUID feature flags at runtime. All protocol
 //! crates (`kestrel-pcs`, `peregrine`, `kestrel-bin`) acquire a token once outside hot loops and
 //! invoke SIMD kernels through safe methods, enabling `#![forbid(unsafe_code)]` across every
@@ -526,6 +526,140 @@ impl Avx512Q64Token {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (n0, n1, t_cols, cs, start, end);
+            match self._never {}
+        }
+    }
+    #[inline]
+    pub fn unpack_fndsa512_pk(self, payload: &[u8; 896], out: &mut [i16; 512]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::unpack_fndsa512_pk_avx512(payload, out)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (payload, out);
+            match self._never {}
+        }
+    }
+
+    /// Evaluate one 512-coefficient pair for the compressed-encoding FN-DSA-512 unified-relation
+    /// sumcheck (Rounds 2+).
+    #[inline]
+    pub fn peregrine_fndsa_unified_round2plus_pair(
+        self,
+        inp: &FndsaUnifiedRound2PairIn<'_>,
+    ) -> FndsaUnifiedRound2PairOut {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::peregrine_fndsa_unified_round2plus_pair_avx512(inp)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = inp;
+            match self._never {}
+        }
+    }
+}
+
+/// Borrowed 512-coefficient slice bundle for one pair in the compressed-encoding FN-DSA-512
+/// unified-relation sumcheck (Rounds 2+).
+#[derive(Clone, Copy)]
+pub struct FndsaUnifiedRound2PairIn<'a> {
+    /// Folded `s1` block halves `(even, odd)`.
+    pub s1_0: &'a [Q64Ext; 512],
+    pub s1_1: &'a [Q64Ext; 512],
+    /// Folded integer quotient `k` block halves `(even, odd)`.
+    pub k_0: &'a [Q64Ext; 512],
+    pub k_1: &'a [Q64Ext; 512],
+    /// Folded sign-bit `sigma` block halves `(even, odd)`.
+    pub sg_0: &'a [Q64Ext; 512],
+    pub sg_1: &'a [Q64Ext; 512],
+    /// Folded compressed-digit `a0` block halves `(even, odd)`.
+    pub a0_0: &'a [Q64Ext; 512],
+    pub a0_1: &'a [Q64Ext; 512],
+    /// Folded compressed-digit `a1` block halves `(even, odd)`.
+    pub a1_0: &'a [Q64Ext; 512],
+    pub a1_1: &'a [Q64Ext; 512],
+    /// Folded compressed-digit `a2` block halves `(even, odd)`.
+    pub a2_0: &'a [Q64Ext; 512],
+    pub a2_1: &'a [Q64Ext; 512],
+    /// Folded ring-adjoint `w_ring` block halves `(even, odd)`.
+    pub wr_0: &'a [Q64Ext; 512],
+    pub wr_1: &'a [Q64Ext; 512],
+    /// Pre-scaled coefficient weights `eq(r_range_coef, j) * delta_t` for `t in 0..4` (`a0, a1, a2, sigma`).
+    pub ec2_d0: &'a [Q64Ext; 512],
+    pub ec2_d1: &'a [Q64Ext; 512],
+    pub ec2_d2: &'a [Q64Ext; 512],
+    pub ec2_d3: &'a [Q64Ext; 512],
+    /// Coefficient equality table `eq(r_ring_coef, j)`.
+    pub eq_rcoef: &'a [Q64Ext; 512],
+}
+
+/// Output accumulators for one 512-coefficient pair in the compressed-encoding FN-DSA-512
+/// unified-relation sumcheck (Rounds 2+).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FndsaUnifiedRound2PairOut {
+    /// Euclidean norm sum `sum_j (s1_j^2 + M_j^2)` evaluated at `X = 0`.
+    pub n0: Q64Ext,
+    /// Euclidean norm sum `sum_j (s1_j^2 + M_j^2)` evaluated at `X = 2`.
+    pub n2: Q64Ext,
+    /// Euclidean norm sum `sum_j (s1_j^2 + M_j^2)` evaluated at `X = 3`.
+    pub n3: Q64Ext,
+    /// Unary compressed-encoding budget sum `sum_j a2_j` evaluated at `X = 0`.
+    pub bud0: Q64Ext,
+    /// Unary compressed-encoding budget sum `sum_j a2_j` evaluated at `X = 1`.
+    pub bud1: Q64Ext,
+    /// Digit quadratic-image + sign-bit sumcheck contribution at `X = 0`.
+    pub rg0: Q64Ext,
+    /// Digit quadratic-image + sign-bit sumcheck contribution at `X = 2`.
+    pub rg2: Q64Ext,
+    /// Digit quadratic-image + sign-bit sumcheck contribution at `X = 3`.
+    pub rg3: Q64Ext,
+    /// Linear Falcon ring term `sum_j eq_rcoef[j] * (s1_j - 12289 * k_j)` at `X = 0`.
+    pub rl0: Q64Ext,
+    /// Linear Falcon ring term `sum_j eq_rcoef[j] * (s1_j - 12289 * k_j)` at `X = 1`.
+    pub rl1: Q64Ext,
+    /// Bilinear Falcon ring term `sum_j w_ring_j * sigma_j * M_j` at `X = 0`.
+    pub rb0: Q64Ext,
+    /// Bilinear Falcon ring term `sum_j w_ring_j * sigma_j * M_j` at `X = 2`.
+    pub rb2: Q64Ext,
+    /// Bilinear Falcon ring term `sum_j w_ring_j * sigma_j * M_j` at `X = 3`.
+    pub rb3: Q64Ext,
+}
+
+/// Zero-sized capability token proving at runtime that AVX-512BW + VL + VBMI2 (`vpcompressw`) are supported.
+#[derive(Clone, Copy, Debug)]
+pub struct Avx512Vbmi2Token {
+    #[cfg(target_arch = "x86_64")]
+    _priv: (),
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: core::convert::Infallible,
+}
+
+impl Avx512Vbmi2Token {
+    /// Acquire the capability token if the host CPU supports AVX-512F/BW/VL + VBMI2.
+    #[inline]
+    pub fn try_new() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if super::has_avx512_vbmi2() {
+                return Some(Self { _priv: () });
+            }
+        }
+        None
+    }
+
+    /// Branchless `HashToPoint` candidate rejection compaction + centered `mod 12289` for Falcon-512.
+    #[inline]
+    pub fn compact_h2p_candidates_falcon512(self, xof_bytes: &[u8], out: &mut [i16; 512]) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            x86::compact_h2p_candidates_falcon512_avx512(xof_bytes, out)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (xof_bytes, out);
             match self._never {}
         }
     }

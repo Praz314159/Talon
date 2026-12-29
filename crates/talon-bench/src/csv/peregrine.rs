@@ -1,31 +1,45 @@
 //! CSV benchmark for `Peregrine + Kestrel` (`csv-peregrine-32k`, `peregrine_32k.csv` schema)
 //! using distinct honest `fn-dsa 0.3.0` signatures and strict wire-to-wire timer boundaries.
+//!
+//! Supports three modes via `--modes fndsa,alg,legacy`:
+//! - `fndsa`: Full exact compressed-encoding FN-DSA-512 aggregation (`Peregrine-FNDSA+Kestrel`,
+//!   proving ring congruence, Euclidean norm, `|s2_j| <= 2047`, and unary bit budget `<= 392`)
+//!   directly from canonical raw bytes (`897`-byte PKs, `666`-byte padded signatures, messages).
+//! - `alg`: End-to-end algebraic Falcon-512 aggregation (`Peregrine-Alg+Kestrel`) from canonical
+//!   raw bytes (`HashToPoint`, native verify, `to_bytes()` / `from_bytes()` inside timers).
+//! - `legacy`: Pre-parsed `Streaming-PK-Common`, `Streaming-PK-PerRecord`, and `Epoch-Registry`
+//!   aggregation (`Peregrine+Kestrel`) derived from the same honest `fn-dsa 0.3.0` signatures.
 
 use std::time::Instant;
 
-use fn_dsa::{
-    CryptoRng, DomainContext, FN_DSA_LOGN_512, HASH_ID_RAW, KeyPairGenerator, KeyPairGenerator512,
-    RngCore, SigningKey, SigningKey512, VerifyingKey, VerifyingKey512, sign_key_size,
-    signature_size, vrfy_key_size,
+use peregrine::fndsa::{
+    FndsaCorpus, FndsaSaltFrame, FndsaSaltMode, generate_honest_fndsa512_corpus,
+    hash_to_point_fndsa_batch, hash_verifying_keys_batch, recover_s1_and_quotient_i16_ifma,
 };
 use peregrine::{
-    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, StreamingProof, StreamingTargets,
+    EpochProof, FALCON_N, FALCON_Q, FalconSignatureI16, Peregrine, PeregrineFndsa, PrehashMode,
+    StreamingProof, StreamingTargets,
 };
 use rayon::prelude::*;
 use talon_math::config::ProverConfig;
 use talon_math::field::ext_field::mod_inv_const;
+use talon_math::ring::ifma_ntt512::IfmaNttPlan512;
 use talon_math::ring::ntt::NttPlan;
-use talon_math::transcript::Shake256;
 
 use super::common::{
     CliArgs, active_prover_config, bench_seed, median, parse_tails, peak_rss_mb, run_strict_1t,
-    shake256_hex16,
+    shake256_hex16, warn_if_multi_scale_rss,
 };
 
-const PK_BYTES: usize = 897;
-const SIG_BYTES: usize = 666;
-const SALT_BYTES: usize = 40;
-const HASH_TO_POINT_ACCEPT_BOUND: u16 = 61_445;
+/// Canonical corpus seed matching the FN-DSA parity harness (`0xA3E1_5120`).
+const FNDSA_CORPUS_SEED: u64 = 0xA3E1_5120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchMode {
+    Fndsa,
+    Alg,
+    Legacy,
+}
 
 #[inline]
 fn center_mod_q(v: i64) -> i16 {
@@ -33,162 +47,82 @@ fn center_mod_q(v: i64) -> i16 {
     (if m > 6144 { m - FALCON_Q } else { m }) as i16
 }
 
-struct ShakeRng {
-    xof: Shake256,
-}
-
-impl ShakeRng {
-    fn new(seed: u64, idx: u64) -> Self {
-        let mut xof = Shake256::new();
-        xof.absorb(b"peregrine-bench/honest-fndsa512-v1");
-        xof.absorb(&seed.to_le_bytes());
-        xof.absorb(&idx.to_le_bytes());
-        Self { xof }
-    }
-}
-
-impl RngCore for ShakeRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.xof.squeeze(&mut b);
-        u32::from_le_bytes(b)
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.xof.squeeze(&mut b);
-        u64::from_le_bytes(b)
-    }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.xof.squeeze(dest);
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), fn_dsa::RngError> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl CryptoRng for ShakeRng {}
-
-/// Parse canonical 897-byte FN-DSA-512 public key into centered coefficients in `[-6144, 6144]`.
-fn parse_fndsa512_pk(raw: &[u8; PK_BYTES]) -> [i16; FALCON_N] {
-    assert_eq!(raw[0], 0x09, "invalid FN-DSA-512 pk header");
-    let payload = &raw[1..];
-    let mut out = [0i16; FALCON_N];
-    for blk in 0..(FALCON_N / 4) {
-        let base = blk * 7;
-        let mut word = 0u64;
-        for &b in &payload[base..base + 7] {
-            word = (word << 8) | (b as u64);
-        }
-        let coeffs = [
-            ((word >> 42) & 0x3FFF) as u16,
-            ((word >> 28) & 0x3FFF) as u16,
-            ((word >> 14) & 0x3FFF) as u16,
-            (word & 0x3FFF) as u16,
-        ];
-        for (k, c) in coeffs.into_iter().enumerate() {
-            assert!(c < FALCON_Q as u16, "non-canonical pk coeff");
-            out[blk * 4 + k] = if c > 6144 {
-                (c as i16) - (FALCON_Q as i16)
-            } else {
-                c as i16
-            };
+fn parse_modes(args: &CliArgs) -> Vec<BenchMode> {
+    let raw = args.get_str("modes").unwrap_or("fndsa,alg,legacy");
+    let mut out = Vec::new();
+    for tok in raw.split(',').filter(|s| !s.is_empty()) {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "fndsa" | "full" => out.push(BenchMode::Fndsa),
+            "alg" => out.push(BenchMode::Alg),
+            "legacy" => out.push(BenchMode::Legacy),
+            other => panic!("unknown --modes entry `{other}` (expected fndsa|alg|legacy)"),
         }
     }
+    assert!(!out.is_empty(), "--modes must name at least one mode");
     out
 }
 
-/// Parse canonical 666-byte FN-DSA-512 padded signature into `(salt, s2)`.
-fn parse_fndsa512_sig(raw: &[u8; SIG_BYTES]) -> ([u8; SALT_BYTES], [i16; FALCON_N]) {
-    assert_eq!(raw[0], 0x39, "invalid FN-DSA-512 sig header");
-    let mut salt = [0u8; SALT_BYTES];
-    salt.copy_from_slice(&raw[1..1 + SALT_BYTES]);
-    let body = &raw[1 + SALT_BYTES..];
-    let mut bit_pos = 0usize;
-    let next_bit = |bp: &mut usize| -> u8 {
-        let b = (body[*bp >> 3] >> (7 - (*bp & 7))) & 1;
-        *bp += 1;
-        b
-    };
-    let mut s2 = [0i16; FALCON_N];
-    for coeff in &mut s2 {
-        let sign = next_bit(&mut bit_pos);
-        let mut low = 0u16;
-        for _ in 0..7 {
-            low = (low << 1) | (next_bit(&mut bit_pos) as u16);
-        }
-        let mut high = 0u16;
-        while next_bit(&mut bit_pos) == 0 {
-            high += 1;
-        }
-        let mag = ((high << 7) | low) as i16;
-        *coeff = if sign == 1 { -mag } else { mag };
-    }
-    (salt, s2)
-}
-
-/// Canonical FN-DSA-512 v1.2 `SHAKE256` `HashToPoint(salt || SHAKE256(pk_raw) || 0x0000 || msg)`.
-fn hash_to_point_fndsa512(
-    pk_raw: &[u8; PK_BYTES],
-    salt: &[u8; SALT_BYTES],
-    message: &[u8],
-) -> [i16; FALCON_N] {
-    let mut hpk = [0u8; 64];
-    let mut hk = Shake256::new();
-    hk.absorb(pk_raw);
-    hk.squeeze(&mut hpk);
-
-    let mut xof = Shake256::new();
-    xof.absorb(salt);
-    xof.absorb(&hpk);
-    xof.absorb(&[0x00, 0x00]);
-    xof.absorb(message);
-
-    let mut out = [0i16; FALCON_N];
-    let mut idx = 0usize;
-    let mut buf = [0u8; 1360];
-    while idx < FALCON_N {
-        xof.squeeze(&mut buf);
-        for &[hi, lo] in buf.as_chunks::<2>().0 {
-            let v = u16::from_be_bytes([hi, lo]);
-            if v < HASH_TO_POINT_ACCEPT_BOUND {
-                let r = v % (FALCON_Q as u16);
-                out[idx] = if r > 6144 {
-                    (r as i16) - (FALCON_Q as i16)
-                } else {
-                    r as i16
-                };
-                idx += 1;
-                if idx == FALCON_N {
-                    break;
-                }
+fn parse_salt_modes(args: &CliArgs) -> Vec<FndsaSaltMode> {
+    let raw = args.get_str("salt-modes").unwrap_or("common,per-record");
+    let mut out = Vec::new();
+    for tok in raw.split(',').filter(|s| !s.is_empty()) {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "common" => out.push(FndsaSaltMode::Common),
+            "per-record" | "per_record" | "perrecord" => out.push(FndsaSaltMode::PerRecord),
+            other => {
+                panic!("unknown --salt-modes entry `{other}` (expected common|per-record)")
             }
         }
     }
+    assert!(
+        !out.is_empty(),
+        "--salt-modes must name at least one salt mode"
+    );
     out
 }
 
-/// Recover centered `s1 = (c - h * s2) mod (12289, X^512 + 1)` via `NttPlan(12289, 512)`.
-fn recover_s1(
-    ntt: &NttPlan,
-    pk_h: &[i16; FALCON_N],
-    target_c: &[i16; FALCON_N],
-    s2: &[i16; FALCON_N],
-) -> FalconSignatureI16 {
-    let mut h_ntt: [i32; FALCON_N] = std::array::from_fn(|j| pk_h[j] as i32);
-    let mut s2_ntt: [i32; FALCON_N] = std::array::from_fn(|j| s2[j] as i32);
-    ntt.forward(&mut h_ntt);
-    ntt.forward(&mut s2_ntt);
-    let mut prod = [0i32; FALCON_N];
-    for j in 0..FALCON_N {
-        let hv = (h_ntt[j] as i64).rem_euclid(FALCON_Q);
-        let sv = (s2_ntt[j] as i64).rem_euclid(FALCON_Q);
-        prod[j] = ((hv * sv) % FALCON_Q) as i32;
+fn parse_prehash(args: &CliArgs) -> PrehashMode {
+    match args
+        .get_str("prehash")
+        .unwrap_or("shake256")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "shake256" | "shake" => PrehashMode::Shake256,
+        "blake3" | "b3" => PrehashMode::Blake3,
+        other => panic!("unknown --prehash `{other}` (expected shake256|blake3)"),
     }
-    ntt.inverse(&mut prod);
-    let s1: [i16; FALCON_N] =
-        std::array::from_fn(|j| center_mod_q((target_c[j] as i64) - (prod[j] as i64)));
-    FalconSignatureI16 { s1, s2: *s2 }
+}
+
+fn format_system_label(prefix: &str, tail_lbl: &str, prehash: PrehashMode) -> String {
+    match prehash {
+        PrehashMode::Shake256 => format!("{prefix}+Kestrel({tail_lbl})"),
+        PrehashMode::Blake3 => format!("{prefix}+Kestrel({tail_lbl},BLAKE3)"),
+    }
+}
+
+fn salt_model_label(salt_mode: FndsaSaltMode) -> &'static str {
+    match salt_mode {
+        FndsaSaltMode::Common => "Raw-Bytes-Common",
+        FndsaSaltMode::PerRecord => "Raw-Bytes-PerRecord",
+    }
+}
+
+/// Expand a base honest corpus to `n_sigs` (zero-copy move when `base.pks.len() == n_sigs`).
+fn expand_corpus(base: FndsaCorpus, n_sigs: usize) -> FndsaCorpus {
+    let base_n = base.pks.len();
+    if base_n == n_sigs {
+        return base;
+    }
+    FndsaCorpus {
+        pks: (0..n_sigs).map(|i| base.pks[i % base_n].clone()).collect(),
+        messages: (0..n_sigs)
+            .map(|i| base.messages[i % base_n].clone())
+            .collect(),
+        sigs: (0..n_sigs).map(|i| base.sigs[i % base_n].clone()).collect(),
+        salt_mode: base.salt_mode,
+    }
 }
 
 struct HonestRecord {
@@ -197,44 +131,37 @@ struct HonestRecord {
     sig: FalconSignatureI16,
 }
 
-fn generate_honest_corpus(seed: u64, n: usize, ntt: &NttPlan) -> Vec<HonestRecord> {
-    (0..n)
+/// Decode pre-parsed `(pk_h, target_c, (s1, s2))` records from a canonical [`FndsaCorpus`]
+/// using `peregrine::fndsa` decoders and IFMA-512 recovery (zero duplicated codec/H2P logic).
+fn decode_honest_records(corpus: &FndsaCorpus) -> Vec<HonestRecord> {
+    let hpks = hash_verifying_keys_batch(&corpus.pks);
+    let salts = match corpus.salt_mode {
+        FndsaSaltMode::Common => FndsaSaltFrame::Common(*corpus.sigs[0].salt()),
+        FndsaSaltMode::PerRecord => {
+            FndsaSaltFrame::PerRecord(corpus.sigs.iter().map(|s| *s.salt()).collect())
+        }
+    };
+    let targets = hash_to_point_fndsa_batch(&hpks, &salts, &corpus.messages);
+    let ifma = IfmaNttPlan512::new();
+
+    (0..corpus.pks.len())
         .into_par_iter()
-        .map(|idx| {
-            let mut rng = ShakeRng::new(seed, idx as u64);
-            let mut sk_bytes = vec![0u8; sign_key_size(FN_DSA_LOGN_512)];
-            let mut pk_bytes = vec![0u8; vrfy_key_size(FN_DSA_LOGN_512)];
-            KeyPairGenerator512::default().keygen(
-                FN_DSA_LOGN_512,
-                &mut rng,
-                &mut sk_bytes,
-                &mut pk_bytes,
-            );
-            let mut signer = SigningKey512::decode(&sk_bytes).expect("fn-dsa sk decode");
-            let msg = format!("Peregrine FN-DSA-512 record {idx}").into_bytes();
-            let mut sig_bytes = vec![0u8; signature_size(FN_DSA_LOGN_512)];
-            signer.sign(
-                &mut rng,
-                &DomainContext(b""),
-                &HASH_ID_RAW,
-                &msg,
-                &mut sig_bytes,
-            );
-            let vk = VerifyingKey512::decode(&pk_bytes).expect("fn-dsa pk decode");
-            assert!(
-                vk.verify(&sig_bytes, &DomainContext(b""), &HASH_ID_RAW, &msg),
-                "fn-dsa reference verify failed at {idx}"
-            );
-            let pk_raw: [u8; PK_BYTES] = pk_bytes.try_into().expect("897B pk");
-            let sig_raw: [u8; SIG_BYTES] = sig_bytes.try_into().expect("666B sig");
-            let pk_h = parse_fndsa512_pk(&pk_raw);
-            let (salt, s2) = parse_fndsa512_sig(&sig_raw);
-            let target_c = hash_to_point_fndsa512(&pk_raw, &salt, &msg);
-            let sig = recover_s1(ntt, &pk_h, &target_c, &s2);
+        .map(|i| {
+            let pk_h = corpus.pks[i]
+                .try_decode_centered()
+                .expect("honest FN-DSA pk decode");
+            let s2 = corpus.sigs[i]
+                .try_decode_s2()
+                .expect("honest FN-DSA sig decode");
+            let h_ntt = ifma.forward_i16_scaled(&pk_h);
+            let mut s1 = [0i16; FALCON_N];
+            let mut k = [0i16; FALCON_N];
+            recover_s1_and_quotient_i16_ifma(&ifma, &h_ntt, &s2, &targets[i], &mut s1, &mut k)
+                .expect("honest FN-DSA native s1 recovery");
             HonestRecord {
                 pk_h,
-                target_c,
-                sig,
+                target_c: targets[i],
+                sig: FalconSignatureI16 { s1, s2 },
             }
         })
         .collect()
@@ -280,6 +207,153 @@ fn derive_common_target_records(
     pairs.into_iter().unzip()
 }
 
+/// Measure full wire-to-wire `Peregrine-FNDSA` (`prove_bytes` / `verify_bytes`).
+#[allow(clippy::too_many_arguments)]
+fn bench_fndsa_full_mode(
+    full: &PeregrineFndsa,
+    sys_label: &str,
+    corpus: &FndsaCorpus,
+    cfg: &ProverConfig,
+    reps: usize,
+    ver_reps: usize,
+    warmup: usize,
+) {
+    let n_sigs = corpus.pks.len();
+    let model_label = salt_model_label(corpus.salt_mode);
+    for _ in 0..warmup {
+        let _ = full
+            .prove_bytes(
+                &corpus.pks,
+                &corpus.messages,
+                &corpus.sigs,
+                corpus.salt_mode,
+                cfg,
+            )
+            .expect("peregrine-fndsa warmup");
+    }
+    let mut pt = Vec::with_capacity(reps);
+    let mut bytes = Vec::new();
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        let (b, _) = full
+            .prove_bytes(
+                &corpus.pks,
+                &corpus.messages,
+                &corpus.sigs,
+                corpus.salt_mode,
+                cfg,
+            )
+            .expect("peregrine-fndsa prove");
+        pt.push(t0.elapsed().as_secs_f64());
+        bytes = b;
+    }
+    let prove_s = median(&mut pt);
+    let rss = peak_rss_mb();
+    let hash = shake256_hex16(&bytes);
+
+    let ver_1t_ms = run_strict_1t(|cfg_1t| {
+        full.verify_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg_1t)
+            .expect("peregrine-fndsa 1t warmup");
+        let mut v1 = Vec::with_capacity(ver_reps);
+        for _ in 0..ver_reps {
+            let t0 = Instant::now();
+            full.verify_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg_1t)
+                .expect("peregrine-fndsa 1t verify");
+            v1.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        median(&mut v1)
+    });
+
+    full.verify_bytes(&corpus.pks, &corpus.messages, &bytes, cfg)
+        .expect("peregrine-fndsa MT warmup");
+    let mut vm = Vec::with_capacity(ver_reps);
+    for _ in 0..ver_reps {
+        let t0 = Instant::now();
+        full.verify_bytes(&corpus.pks, &corpus.messages, &bytes, cfg)
+            .expect("peregrine-fndsa MT verify");
+        vm.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "{n_sigs},{sys_label},{model_label},{prove_s:.4},{:.3},{ver_1t_ms:.3},{},{rss:.1},{hash}",
+        median(&mut vm),
+        bytes.len(),
+    );
+}
+
+/// Measure full wire-to-wire `Peregrine-Alg` (`prove_fndsa_alg_bytes` / `verify_fndsa_alg_bytes`).
+#[allow(clippy::too_many_arguments)]
+fn bench_fndsa_alg_mode(
+    agg: &Peregrine,
+    sys_label: &str,
+    corpus: &FndsaCorpus,
+    cfg: &ProverConfig,
+    reps: usize,
+    ver_reps: usize,
+    warmup: usize,
+) {
+    let n_sigs = corpus.pks.len();
+    let model_label = salt_model_label(corpus.salt_mode);
+    for _ in 0..warmup {
+        let _ = agg
+            .prove_fndsa_alg_bytes(
+                &corpus.pks,
+                &corpus.messages,
+                &corpus.sigs,
+                corpus.salt_mode,
+                cfg,
+            )
+            .expect("peregrine-alg warmup");
+    }
+    let mut pt = Vec::with_capacity(reps);
+    let mut bytes = Vec::new();
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        let (b, _) = agg
+            .prove_fndsa_alg_bytes(
+                &corpus.pks,
+                &corpus.messages,
+                &corpus.sigs,
+                corpus.salt_mode,
+                cfg,
+            )
+            .expect("peregrine-alg prove");
+        pt.push(t0.elapsed().as_secs_f64());
+        bytes = b;
+    }
+    let prove_s = median(&mut pt);
+    let rss = peak_rss_mb();
+    let hash = shake256_hex16(&bytes);
+
+    let ver_1t_ms = run_strict_1t(|cfg_1t| {
+        agg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg_1t)
+            .expect("peregrine-alg 1t warmup");
+        let mut v1 = Vec::with_capacity(ver_reps);
+        for _ in 0..ver_reps {
+            let t0 = Instant::now();
+            agg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes, &cfg_1t)
+                .expect("peregrine-alg 1t verify");
+            v1.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        median(&mut v1)
+    });
+
+    agg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes, cfg)
+        .expect("peregrine-alg MT warmup");
+    let mut vm = Vec::with_capacity(ver_reps);
+    for _ in 0..ver_reps {
+        let t0 = Instant::now();
+        agg.verify_fndsa_alg_bytes(&corpus.pks, &corpus.messages, &bytes, cfg)
+            .expect("peregrine-alg MT verify");
+        vm.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "{n_sigs},{sys_label},{model_label},{prove_s:.4},{:.3},{ver_1t_ms:.3},{},{rss:.1},{hash}",
+        median(&mut vm),
+        bytes.len(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bench_streaming_mode(
     agg: &Peregrine,
     sys_label: &str,
@@ -352,6 +426,7 @@ fn bench_streaming_mode(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_epoch_mode(
     agg: &Peregrine,
     sys_label: &str,
@@ -425,7 +500,8 @@ fn bench_epoch_mode(
     );
 }
 
-/// Tier 3A parity (`csv-peregrine-32k`): `Peregrine + Kestrel` on honest `fn-dsa 0.3.0`.
+/// Tier 3A parity (`csv-peregrine-32k`): `Peregrine-FNDSA`, `Peregrine-Alg`, and legacy
+/// `Peregrine+Kestrel` on honest `fn-dsa 0.3.0`.
 pub fn cmd_peregrine_32k(args: &CliArgs) {
     if !args.has_flag("no-header") {
         println!(
@@ -438,7 +514,13 @@ pub fn cmd_peregrine_32k(args: &CliArgs) {
     let warmup = args.get_usize("warmup", 1);
     let corpus_opt = args.get_usize("corpus-size", 0);
     let tails = parse_tails(args);
+    let modes = parse_modes(args);
+    let salt_modes = parse_salt_modes(args);
+    let prehash = parse_prehash(args);
     let cfg = active_prover_config();
+
+    let total_configs = modes.len() * tails.len() * salt_modes.len();
+    warn_if_multi_scale_rss("csv-peregrine-32k", total_configs);
 
     let base_n = if corpus_opt == 0 {
         n_sigs
@@ -450,63 +532,69 @@ pub fn cmd_peregrine_32k(args: &CliArgs) {
             "# note(csv-peregrine-32k): --corpus-size {base_n} < N={n_sigs} (cycling honest records; pass --corpus-size 0 for full distinct honest corpus)"
         );
     }
-    let ntt = NttPlan::new(FALCON_Q as u32, FALCON_N);
-    let honest = generate_honest_corpus(2_026_001, base_n, &ntt);
-    let target_common = honest[0].target_c;
-    let (base_pks_c, base_sigs_c) = derive_common_target_records(&honest, &target_common, &ntt);
-
-    let pks_per_rec: Vec<[i16; FALCON_N]> = (0..n_sigs).map(|i| honest[i % base_n].pk_h).collect();
-    let targets_per_rec: Vec<[i16; FALCON_N]> =
-        (0..n_sigs).map(|i| honest[i % base_n].target_c).collect();
-    let sigs_per_rec: Vec<Option<FalconSignatureI16>> = (0..n_sigs)
-        .map(|i| Some(honest[i % base_n].sig.clone()))
-        .collect();
-    let pks_common: Vec<[i16; FALCON_N]> = (0..n_sigs).map(|i| base_pks_c[i % base_n]).collect();
-    let sigs_common: Vec<Option<FalconSignatureI16>> = (0..n_sigs)
-        .map(|i| base_sigs_c[i % base_n].clone())
-        .collect();
-    let all_active = vec![true; n_sigs];
 
     let seed = bench_seed(0xF1);
-    for &(t_lbl, tail) in &tails {
-        let sys_label = format!("Peregrine+Kestrel({t_lbl})");
-        let agg = Peregrine::setup_128bit_pq(&seed, n_sigs, tail);
-        bench_streaming_mode(
-            &agg,
-            &sys_label,
-            "Streaming-PK-Common",
-            &pks_common,
-            StreamingTargets::Common(&target_common),
-            &sigs_common,
-            &all_active,
-            &cfg,
-            reps,
-            ver_reps,
-            warmup,
-        );
-        bench_streaming_mode(
-            &agg,
-            &sys_label,
-            "Streaming-PK-PerRecord",
-            &pks_per_rec,
-            StreamingTargets::PerRecord(&targets_per_rec),
-            &sigs_per_rec,
-            &all_active,
-            &cfg,
-            reps,
-            ver_reps,
-            warmup,
-        );
-        if agg.pcs_epoch.stages.is_empty() {
-            eprintln!(
-                "# note(csv-peregrine-32k): skipping Epoch-Registry for {sys_label} at N={n_sigs} (requires N >= 256 for >= 1 outer Kestrel stage)"
+    let run_fndsa = modes.contains(&BenchMode::Fndsa);
+    let run_alg = modes.contains(&BenchMode::Alg);
+    let run_legacy = modes.contains(&BenchMode::Legacy);
+
+    // 1. Raw-byte FN-DSA modes (`Peregrine-FNDSA+Kestrel` and `Peregrine-Alg+Kestrel`).
+    if run_fndsa || run_alg {
+        for &salt_mode in &salt_modes {
+            let corpus = expand_corpus(
+                generate_honest_fndsa512_corpus(base_n, FNDSA_CORPUS_SEED, salt_mode),
+                n_sigs,
             );
-        } else {
-            bench_epoch_mode(
+            for &(t_lbl, tail) in &tails {
+                if run_fndsa {
+                    let sys_label = format_system_label("Peregrine-FNDSA", t_lbl, prehash);
+                    let full = PeregrineFndsa::setup_128bit_pq(&seed, n_sigs, tail)
+                        .with_prehash_mode(prehash);
+                    bench_fndsa_full_mode(&full, &sys_label, &corpus, &cfg, reps, ver_reps, warmup);
+                }
+                if run_alg {
+                    let sys_label = format_system_label("Peregrine-Alg", t_lbl, prehash);
+                    let agg =
+                        Peregrine::setup_128bit_pq(&seed, n_sigs, tail).with_prehash_mode(prehash);
+                    bench_fndsa_alg_mode(&agg, &sys_label, &corpus, &cfg, reps, ver_reps, warmup);
+                }
+            }
+        }
+    }
+
+    // 2. Legacy pre-parsed Streaming-PK & Epoch-Registry rows (`Peregrine+Kestrel`).
+    if run_legacy {
+        let base_corpus =
+            generate_honest_fndsa512_corpus(base_n, FNDSA_CORPUS_SEED, FndsaSaltMode::PerRecord);
+        let honest = decode_honest_records(&base_corpus);
+        drop(base_corpus);
+        let ntt = NttPlan::new(FALCON_Q as u32, FALCON_N);
+        let target_common = honest[0].target_c;
+        let (base_pks_c, base_sigs_c) = derive_common_target_records(&honest, &target_common, &ntt);
+
+        let pks_per_rec: Vec<[i16; FALCON_N]> =
+            (0..n_sigs).map(|i| honest[i % base_n].pk_h).collect();
+        let targets_per_rec: Vec<[i16; FALCON_N]> =
+            (0..n_sigs).map(|i| honest[i % base_n].target_c).collect();
+        let sigs_per_rec: Vec<Option<FalconSignatureI16>> = (0..n_sigs)
+            .map(|i| Some(honest[i % base_n].sig.clone()))
+            .collect();
+        let pks_common: Vec<[i16; FALCON_N]> =
+            (0..n_sigs).map(|i| base_pks_c[i % base_n]).collect();
+        let sigs_common: Vec<Option<FalconSignatureI16>> = (0..n_sigs)
+            .map(|i| base_sigs_c[i % base_n].clone())
+            .collect();
+        let all_active = vec![true; n_sigs];
+
+        for &(t_lbl, tail) in &tails {
+            let sys_label = format_system_label("Peregrine", t_lbl, prehash);
+            let agg = Peregrine::setup_128bit_pq(&seed, n_sigs, tail).with_prehash_mode(prehash);
+            bench_streaming_mode(
                 &agg,
                 &sys_label,
+                "Streaming-PK-Common",
                 &pks_common,
-                &target_common,
+                StreamingTargets::Common(&target_common),
                 &sigs_common,
                 &all_active,
                 &cfg,
@@ -514,6 +602,37 @@ pub fn cmd_peregrine_32k(args: &CliArgs) {
                 ver_reps,
                 warmup,
             );
+            bench_streaming_mode(
+                &agg,
+                &sys_label,
+                "Streaming-PK-PerRecord",
+                &pks_per_rec,
+                StreamingTargets::PerRecord(&targets_per_rec),
+                &sigs_per_rec,
+                &all_active,
+                &cfg,
+                reps,
+                ver_reps,
+                warmup,
+            );
+            if agg.pcs_epoch.stages.is_empty() {
+                eprintln!(
+                    "# note(csv-peregrine-32k): skipping Epoch-Registry for {sys_label} at N={n_sigs} (requires N >= 256 for >= 1 outer Kestrel stage)"
+                );
+            } else {
+                bench_epoch_mode(
+                    &agg,
+                    &sys_label,
+                    &pks_common,
+                    &target_common,
+                    &sigs_common,
+                    &all_active,
+                    &cfg,
+                    reps,
+                    ver_reps,
+                    warmup,
+                );
+            }
         }
     }
 }
@@ -526,7 +645,9 @@ mod tests {
     #[test]
     fn honest_fndsa512_corpus_and_common_target_verify_natively() {
         let ntt = NttPlan::new(FALCON_Q as u32, FALCON_N);
-        let corpus = generate_honest_corpus(2_026_001, 4, &ntt);
+        let raw_corpus =
+            generate_honest_fndsa512_corpus(4, FNDSA_CORPUS_SEED, FndsaSaltMode::PerRecord);
+        let corpus = decode_honest_records(&raw_corpus);
         for (i, rec) in corpus.iter().enumerate() {
             let f_rec = FalconRecord {
                 pk_h: std::array::from_fn(|j| rec.pk_h[j] as i64),

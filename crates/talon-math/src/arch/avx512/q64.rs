@@ -96,6 +96,22 @@ pub unsafe fn q64_mul_small_x8(a: __m512i, vc: __m512i) -> __m512i {
     }
 }
 
+/// 8-wide 2-mul `Q64Ext` squaring in `F_q[u]/(u^2 - 2)`:
+/// `m0 = a0 * a1`, `m1 = (a0 + a1) * (a0 + 2*a1)`, `c0 = m1 - 3*m0`, `c1 = 2*m0`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+pub unsafe fn q64ext_sq_x8(a0: __m512i, a1: __m512i) -> (__m512i, __m512i) {
+    unsafe {
+        let m0 = q64_mul_x8(a0, a1);
+        let s1 = q64_add_x8(a0, a1);
+        let s2 = q64_add_x8(s1, a1);
+        let m1 = q64_mul_x8(s1, s2);
+        let c1 = q64_add_x8(m0, m0);
+        let c0 = q64_sub_x8(m1, q64_add_x8(m0, c1));
+        (c0, c1)
+    }
+}
+
 /// 8-wide Karatsuba `Q64Ext` multiply in `F_q[u]/(u^2 - 2)` (only 3 `q64_mul_x8`s!).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -120,7 +136,7 @@ pub unsafe fn q64ext_mul_x8(
 /// Load 8 `Q64Ext`s from `slice[off..off+8]` into SoA `(c0_vec, c1_vec)`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn load8_q64ext_soa(ptr: *const Q64Ext) -> (__m512i, __m512i) {
+pub(super) unsafe fn load8_q64ext_soa(ptr: *const Q64Ext) -> (__m512i, __m512i) {
     unsafe {
         // `Q64Ext` is `#[repr(C)]` or 2×u64 contiguous (`c0, c1`); deinterleave with `permutex2var`!
         let p = ptr as *const u64;
@@ -181,7 +197,7 @@ pub(super) unsafe fn load8_pairs_q64ext_soa(
 /// Horizontal sum of 8 canonical `Q64` lanes in `__m512i` -> `u64` mod `Q64_P`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-unsafe fn hsum_q64_x8(v: __m512i) -> u64 {
+pub(super) unsafe fn hsum_q64_x8(v: __m512i) -> u64 {
     unsafe {
         let mut tmp = [0u64; 8];
         _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, v);
