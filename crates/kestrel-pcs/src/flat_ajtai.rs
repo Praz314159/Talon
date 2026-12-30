@@ -35,7 +35,7 @@ const FLAT_IFMA_SUBTILE_POLYS: usize = 128;
 #[cfg(target_arch = "x86_64")]
 const FLAT_DENSE_TILE_POLYS: usize = 256;
 #[cfg(target_arch = "x86_64")]
-const FLAT_MAX_KAPPA: usize = 12;
+const FLAT_MAX_KAPPA: usize = 16;
 
 /// Compact deterministic key generating an unstructured flat uniform matrix
 /// $\bm M \in R_q^{\kappa \times N}$ on the fly via SHAKE256-seeded FIPS-197 AES-128-CTR
