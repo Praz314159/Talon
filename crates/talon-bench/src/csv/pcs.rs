@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use kestrel_pcs::{
-    KestrelCommitState, KestrelParams, KestrelProfile, KestrelProof, commit_i8, commit_i32_b16,
+    KestrelCommitState, KestrelParams, KestrelProof, commit_i8, commit_i32_b16,
     gadget_b16_point_i32, open_i8, open_i32_b16, verify,
 };
 use talon_math::config::ProverConfig;
@@ -12,7 +12,8 @@ use talon_math::transcript::FastPrng;
 
 use super::common::{
     CliArgs, active_prover_config, bench_seed, gen_i8_b8_witness, gen_i32_witness, median,
-    parse_tails, peak_rss_mb, run_strict_1t, shake256_hex16, warn_if_multi_scale_rss,
+    parse_profile, parse_tails, peak_rss_mb, run_strict_1t, shake256_hex16,
+    warn_if_multi_scale_rss,
 };
 
 const PCS_CSV_HEADER: &str = "log_m,scheme,policy,threads_prover,setup_ms,commit_ms,commit_gb_s,commit_rss_mb,open_ms,prove_rss_mb,ver_16t_ms,ver_1t_cold_ms,ver_1t_med_ms,proof_bytes,root_bytes,key_bytes,oom_flag,proof_shake256_16";
@@ -168,6 +169,7 @@ pub fn cmd_pcs_8bit(args: &CliArgs) {
     warn_if_multi_scale_rss("csv-pcs-8bit", scales.len());
     let opts = SweepOpts::from_args(args);
     let tails = parse_tails(args);
+    let (scheme_lbl, profile) = parse_profile(args);
     let threads = opts.cfg.resolved_threads();
 
     for log_m in scales {
@@ -178,18 +180,11 @@ pub fn cmd_pcs_8bit(args: &CliArgs) {
         if opts.commit_only {
             let (t_lbl, tail) = tails[0];
             let ts = Instant::now();
-            let params = KestrelParams::setup_with_tail_mode(
-                &seed,
-                m,
-                KestrelProfile::Profile160,
-                2,
-                None,
-                tail,
-            );
+            let params = KestrelParams::setup_with_tail_mode(&seed, m, profile, 2, None, tail);
             let setup_ms = ts.elapsed().as_secs_f64() * 1e3;
             let cm = measure_kestrel_commit(m as f64, opts, || commit_i8(&params, &w, &opts.cfg));
             println!(
-                "{log_m},Kestrel,{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},0.000,0.0,0.000,0.000,0.000,0,{},0,0,commit_only",
+                "{log_m},{scheme_lbl},{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},0.000,0.0,0.000,0.000,0.000,0,{},0,0,commit_only",
                 cm.commit_ms, cm.commit_gb_s, cm.commit_rss_mb, cm.root_bytes,
             );
             continue;
@@ -200,21 +195,14 @@ pub fn cmd_pcs_8bit(args: &CliArgs) {
 
         for &(t_lbl, tail) in &tails {
             let ts = Instant::now();
-            let params = KestrelParams::setup_with_tail_mode(
-                &seed,
-                m,
-                KestrelProfile::Profile160,
-                2,
-                None,
-                tail,
-            );
+            let params = KestrelParams::setup_with_tail_mode(&seed, m, profile, 2, None, tail);
             let setup_ms = ts.elapsed().as_secs_f64() * 1e3;
             let cm = measure_kestrel_commit(m as f64, opts, || commit_i8(&params, &w, &opts.cfg));
             let ov = measure_kestrel_open_verify(&params, &cm.state, &r, claim, opts, || {
                 open_i8(&params, &cm.state, &w, &r, claim, &opts.cfg)
             });
             println!(
-                "{log_m},Kestrel,{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},{:.3},{:.1},{:.3},{:.3},{:.3},{},{},0,0,{}",
+                "{log_m},{scheme_lbl},{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},{:.3},{:.1},{:.3},{:.3},{:.3},{},{},0,0,{}",
                 cm.commit_ms,
                 cm.commit_gb_s,
                 cm.commit_rss_mb,
@@ -240,6 +228,7 @@ pub fn cmd_pcs_32bit(args: &CliArgs) {
     warn_if_multi_scale_rss("csv-pcs-32bit", scales.len());
     let opts = SweepOpts::from_args(args);
     let tails = parse_tails(args);
+    let (scheme_lbl, profile) = parse_profile(args);
     let threads = opts.cfg.resolved_threads();
     let (r_gad, c_16) = gadget_b16_point_i32();
     let rms16 = 32_768.0f64 / 3.0f64.sqrt();
@@ -257,7 +246,7 @@ pub fn cmd_pcs_32bit(args: &CliArgs) {
             let params = KestrelParams::setup_with_tail_mode_and_beta_w(
                 &seed,
                 n_sc,
-                KestrelProfile::Profile160,
+                profile,
                 4,
                 None,
                 tail,
@@ -268,7 +257,7 @@ pub fn cmd_pcs_32bit(args: &CliArgs) {
                 commit_i32_b16(&params, &w_i32, &opts.cfg)
             });
             println!(
-                "{log_m},Kestrel,{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},0.000,0.0,0.000,0.000,0.000,0,{},0,0,commit_only",
+                "{log_m},{scheme_lbl},{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},0.000,0.0,0.000,0.000,0.000,0,{},0,0,commit_only",
                 cm.commit_ms, cm.commit_gb_s, cm.commit_rss_mb, cm.root_bytes,
             );
             continue;
@@ -285,7 +274,7 @@ pub fn cmd_pcs_32bit(args: &CliArgs) {
             let params = KestrelParams::setup_with_tail_mode_and_beta_w(
                 &seed,
                 n_sc,
-                KestrelProfile::Profile160,
+                profile,
                 4,
                 None,
                 tail,
@@ -304,7 +293,7 @@ pub fn cmd_pcs_32bit(args: &CliArgs) {
                 || open_i32_b16(&params, &cm.state, &w_i32, &r_full, claim_scaled, &opts.cfg),
             );
             println!(
-                "{log_m},Kestrel,{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},{:.3},{:.1},{:.3},{:.3},{:.3},{},{},0,0,{}",
+                "{log_m},{scheme_lbl},{t_lbl},{threads},{setup_ms:.3},{:.3},{:.4},{:.1},{:.3},{:.1},{:.3},{:.3},{:.3},{},{},0,0,{}",
                 cm.commit_ms,
                 cm.commit_gb_s,
                 cm.commit_rss_mb,
@@ -331,13 +320,13 @@ pub fn cmd_threads(args: &CliArgs) {
     let ver_reps = args.get_usize("ver-reps", 5).max(1);
     let thread_list = args.get_usize_list("threads", &[1, 2, 4, 8, 16]);
     let (t_lbl, tail) = parse_tails(args)[0];
+    let (scheme_lbl, profile) = parse_profile(args);
     let m = 1usize << log_m;
     let seed = bench_seed(0xE1);
     let w = gen_i8_b8_witness(m, 0xE1);
     let r = sample_q64_query(&seed, 300 + log_m as u64, log_m);
     let claim = eval_mle_i8_q64_lsb(&w, &r);
-    let params =
-        KestrelParams::setup_with_tail_mode(&seed, m, KestrelProfile::Profile160, 2, None, tail);
+    let params = KestrelParams::setup_with_tail_mode(&seed, m, profile, 2, None, tail);
 
     let mut base_cm = 0.0f64;
     let mut base_op = 0.0f64;
@@ -388,7 +377,7 @@ pub fn cmd_threads(args: &CliArgs) {
             base_op = op_ms;
         }
         println!(
-            "{log_m},Kestrel-{t_lbl},{nt},{cm_ms:.3},{op_ms:.3},{vf_ms:.3},{:.3},{:.3}",
+            "{log_m},{scheme_lbl}-{t_lbl},{nt},{cm_ms:.3},{op_ms:.3},{vf_ms:.3},{:.3},{:.3}",
             base_cm / cm_ms,
             base_op / op_ms,
         );

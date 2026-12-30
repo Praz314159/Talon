@@ -20,15 +20,19 @@ use crate::tree_ajtai::{Q64SisNode, Q64TreeAjtai};
 /// Target leaf polynomial count for the 1-tier flat Ajtai tail.
 pub const KR_TAIL_TARGET_LEAF_POLYS: usize = 64;
 
-/// Security profile selecting the Module-SIS rank $\kappa \in \{4, 5, 6\}$ over $R_q = \Z_q\[Y\]/(Y^{128} + 1)$.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Security profile selecting the baseline Module-SIS rank $\kappa$ and BKZ Core-SVP target
+/// over $R_q = \Z_q\[Y\]/(Y^{128} + 1)$.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KestrelProfile {
-    /// $\kappa = 4$ ($n_{\mathrm{SIS}} = 512$, `4.0 KiB`/node).
+    /// $\kappa = 4$ ($n_{\mathrm{SIS}} = 512$, `4.0 KiB`/node): $\ge 128\text{b}$ Cl / $116\text{b}$ PQ Core-SVP.
     Profile128,
-    /// $\kappa = 5$ ($n_{\mathrm{SIS}} = 640$, `5.0 KiB`/node).
+    /// $\kappa = 5$ ($n_{\mathrm{SIS}} = 640$, `5.0 KiB`/node): $\ge 141\text{b}$ Cl / $128\text{b}$ PQ Core-SVP (NIST Cat. 1).
     Profile160,
-    /// $\kappa = 6$ ($n_{\mathrm{SIS}} = 768$, `6.0 KiB`/node).
+    /// $\kappa = 6$ ($n_{\mathrm{SIS}} = 768$, `6.0 KiB`/node): $\ge 160\text{b}$ Cl / $145\text{b}$ PQ Core-SVP.
     Profile192,
+    /// NIST Category 3 ($\beta_{\mathrm{BKZ}} \ge 638$, ML-DSA-65 parity):
+    /// $\ge 186\text{b}$ Cl / $169\text{b}$ PQ Core-SVP (baseline $\kappa = 6$, auto-sized per stage).
+    Nist3,
 }
 
 impl KestrelProfile {
@@ -37,7 +41,7 @@ impl KestrelProfile {
         match self {
             Self::Profile128 => 4,
             Self::Profile160 => 5,
-            Self::Profile192 => 6,
+            Self::Profile192 | Self::Nist3 => 6,
         }
     }
 
@@ -45,7 +49,7 @@ impl KestrelProfile {
     pub const fn kappa_pad(self) -> usize {
         match self {
             Self::Profile128 => 4,
-            Self::Profile160 | Self::Profile192 => 8,
+            Self::Profile160 | Self::Profile192 | Self::Nist3 => 8,
         }
     }
 
@@ -53,7 +57,7 @@ impl KestrelProfile {
     pub const fn log_kappa_pad(self) -> usize {
         match self {
             Self::Profile128 => 2,
-            Self::Profile160 | Self::Profile192 => 3,
+            Self::Profile160 | Self::Profile192 | Self::Nist3 => 3,
         }
     }
 
@@ -68,6 +72,7 @@ impl KestrelProfile {
             Self::Profile128 => "Profile128 (k=4, n_SIS=512)",
             Self::Profile160 => "Profile160 (k=5, n_SIS=640)",
             Self::Profile192 => "Profile192 (k=6, n_SIS=768)",
+            Self::Nist3 => "Nist3 (Cat. 3, >=186b Cl / >=169b PQ)",
         }
     }
 
@@ -77,6 +82,7 @@ impl KestrelProfile {
             Self::Profile128 => (128.0, 116.0),
             Self::Profile160 => (141.0, 128.0),
             Self::Profile192 => (160.0, 145.0),
+            Self::Nist3 => (186.0, 169.0),
         }
     }
 }
@@ -726,16 +732,42 @@ impl KestrelParams {
                 // single-stage 1-level `KN` when `m_len <= 2^22`), so sizing `kappa_a_mat` with
                 // `BIN1_2L_EXTRACTION_FACTOR` keeps outer Stage-0 commitments 100% byte-identical
                 // between `Fanned` and `Tucked` at every witness size while remaining strict.
-                let ef_est = match requested_tail_mode {
-                    TailMode::Fanned | TailMode::Tucked => BIN1_2L_EXTRACTION_FACTOR as f64,
-                    TailMode::Compact32 => BIN1_EXTRACTION_FACTOR,
-                    TailMode::Compact36 => KN_SOUNDNESS_FACTOR as f64,
+                let ef_est_for = |pr: &KestrelStageLayout| -> f64 {
+                    match requested_tail_mode {
+                        TailMode::Fanned | TailMode::Tucked => BIN1_2L_EXTRACTION_FACTOR as f64,
+                        TailMode::Compact32 => {
+                            if pr.out_polys > stop_polys {
+                                KnProjection::extraction_factor_with_threshold(
+                                    pr.active_polys * R128_D,
+                                    kn2_threshold,
+                                ) as f64
+                            } else {
+                                BIN1_EXTRACTION_FACTOR
+                            }
+                        }
+                        TailMode::Compact36 => {
+                            if pr.out_polys > stop_polys {
+                                KnProjection::extraction_factor_with_threshold(
+                                    pr.active_polys * R128_D,
+                                    kn2_threshold,
+                                ) as f64
+                            } else {
+                                KN_SOUNDNESS_FACTOR as f64
+                            }
+                        }
+                    }
                 };
-                let ext_a = 8.0 * 12.0 * ef_est * (probe.beta_next as f64);
-                (
-                    min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq),
-                    false,
-                )
+                let ext_a = 8.0 * 12.0 * ef_est_for(&probe) * (probe.beta_next as f64);
+                let mut k_a = min_kappa_q64_from(kappa, ext_a.max(2.0).log2(), min_cl, min_pq);
+                // Re-probe if `k_a > kappa` enlarged `tb_block` and nudged `beta_next` across a rank boundary.
+                if k_a > kappa {
+                    let probe2 = KestrelStageLayout::choose_with_ranks_and_active(
+                        cur_polys, kappa, k_a, ell_w, None, act_in,
+                    );
+                    let ext_a2 = 8.0 * 12.0 * ef_est_for(&probe2) * (probe2.beta_next as f64);
+                    k_a = min_kappa_q64_from(k_a, ext_a2.max(2.0).log2(), min_cl, min_pq);
+                }
+                (k_a, false)
             };
             let mut layout = KestrelStageLayout::choose_with_ranks_and_active(
                 cur_polys,
@@ -806,7 +838,7 @@ impl KestrelParams {
                 }
                 let k0_min = match profile {
                     KestrelProfile::Profile128 | KestrelProfile::Profile160 => 3,
-                    KestrelProfile::Profile192 => 4,
+                    KestrelProfile::Profile192 | KestrelProfile::Nist3 => 4,
                 };
                 layout.kappa = min_kappa_q64_from(k0_min, ext_b0.log2(), min_cl, min_pq);
             } else {
@@ -1025,6 +1057,9 @@ impl KestrelParams {
         let mut sh = Shake256::new();
         sh.absorb(b"KESTREL_PARAMS_V2:");
         sh.absorb(&(self.profile.kappa() as u64).to_le_bytes());
+        if self.profile == KestrelProfile::Nist3 {
+            sh.absorb(b":NIST3");
+        }
         sh.absorb(&[self.tail_mode.tag()]);
         sh.absorb(&(self.kn2_threshold as u64).to_le_bytes());
         sh.absorb(&(self.m_len as u64).to_le_bytes());
@@ -1345,8 +1380,8 @@ impl KestrelParams {
         }
     }
 
-    /// Pick the smallest [`KestrelProfile`] ($\kappa \in \{4, 5, 6\}$) whose exact Core-SVP security
-    /// meets both `min_classical_bits` and `min_pq_bits`.
+    /// Pick the smallest [`KestrelProfile`] whose exact Core-SVP security meets both
+    /// `min_classical_bits` and `min_pq_bits`.
     pub fn recommended_profile(
         m_len: usize,
         stage1_ell_w: usize,
@@ -1358,6 +1393,7 @@ impl KestrelParams {
             KestrelProfile::Profile128,
             KestrelProfile::Profile160,
             KestrelProfile::Profile192,
+            KestrelProfile::Nist3,
         ] {
             let p = Self::setup(&dummy_seed, m_len, prof, stage1_ell_w, None);
             let (pq, cl) = p.core_svp_bits();
@@ -1365,7 +1401,7 @@ impl KestrelParams {
                 return prof;
             }
         }
-        KestrelProfile::Profile192
+        KestrelProfile::Nist3
     }
 }
 

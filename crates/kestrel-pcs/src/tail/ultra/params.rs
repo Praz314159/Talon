@@ -149,27 +149,23 @@ impl PlanStage {
 }
 
 type CachedUltraPlan = (Vec<PlanStage>, usize, usize, usize, u128);
-type UltraPlanCache = Mutex<HashMap<(usize, usize, u64), CachedUltraPlan>>;
+type UltraPlanCache = Mutex<HashMap<(usize, KestrelProfile, u64), CachedUltraPlan>>;
 
 /// Pure seed-independent 3D Pareto-frontier DP schedule solver, memoized by
-/// `(in_polys_r64, profile.kappa(), init_rms.to_bits())`.
+/// `(in_polys_r64, profile, init_rms.to_bits())`.
 fn solve_ultra_plan(
     in_polys_r64: usize,
     profile: KestrelProfile,
     init_rms: f64,
 ) -> CachedUltraPlan {
     static PLAN_CACHE: OnceLock<UltraPlanCache> = OnceLock::new();
-    let key = (in_polys_r64, profile.kappa(), init_rms.to_bits());
+    let key = (in_polys_r64, profile, init_rms.to_bits());
     let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
 
-    let (min_cl, min_pq) = match profile {
-        KestrelProfile::Profile128 => (128.0, 116.0),
-        KestrelProfile::Profile160 => (141.0, 128.0),
-        KestrelProfile::Profile192 => (160.0, 145.0),
-    };
+    let (min_cl, min_pq) = profile.min_svp_targets();
     let op = CHALLENGE64_OP_BOUND_F64;
     let l2sq = Challenge64::L2_SQ as f64;
     let slack = BIN1_EXTRACTION_FACTOR;

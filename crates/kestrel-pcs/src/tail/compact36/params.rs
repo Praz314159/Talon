@@ -120,11 +120,7 @@ impl CompactTailParams {
         let ntt = Arc::new(PartialNtt64Q36::new());
         let in_polys_r64 = n_scalars / R64_D;
 
-        let (min_cl, min_pq) = match profile {
-            KestrelProfile::Profile128 => (128.0, 116.0),
-            KestrelProfile::Profile160 => (141.0, 128.0),
-            KestrelProfile::Profile192 => (160.0, 145.0),
-        };
+        let (min_cl, min_pq) = profile.min_svp_targets();
 
         let beta_0 = ((n_scalars as f64).sqrt() * init_rms * 1.35).ceil() as u128;
         let max_limb_dot = (128.0 * (n_scalars as f64).sqrt() * (beta_0 as f64)).ceil() as u128;
