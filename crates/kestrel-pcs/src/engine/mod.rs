@@ -2262,4 +2262,113 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_kestrel_nist3_security_and_e2e() {
+        use crate::{
+            commit_i8, commit_i32_b16, gadget_b16_point_i32, open_i8, open_i32_b16, verify,
+        };
+        use talon_math::config::ProverConfig;
+        use talon_math::field::q64::{eval_mle_i8_q64_lsb, eval_mle_i32_q64_lsb};
+
+        let seed = [0x33u8; 32];
+        // 1. Audit Core-SVP >= (169b PQ, 186b Cl) across all tail modes, witness encodings, and scales.
+        for tail in [
+            TailMode::Fanned,
+            TailMode::Tucked,
+            TailMode::Compact32,
+            TailMode::Compact36,
+        ] {
+            for &ell_w in &[1usize, 2, 4] {
+                for &mu in &[18usize, 22, 26, 28, 30] {
+                    let m_len = 1usize << mu;
+                    let beta_w_ov = if ell_w == 4 {
+                        let rms16 = 32_768.0f64 / 3.0f64.sqrt();
+                        Some(((32.0 * (m_len as f64)).sqrt() * rms16 * 1.10).ceil() as u128)
+                    } else {
+                        None
+                    };
+                    let p = KestrelParams::setup_with_tail_mode_and_beta_w(
+                        &seed,
+                        m_len,
+                        KestrelProfile::Nist3,
+                        ell_w,
+                        None,
+                        tail,
+                        beta_w_ov,
+                    );
+                    let (pq, cl) = p.core_svp_bits();
+                    assert!(
+                        pq >= 169.0 && cl >= 186.0,
+                        "Nist3 Core-SVP below Cat. 3 for tail={tail:?} ell_w={ell_w} mu={mu}: pq={pq:.2} cl={cl:.2}"
+                    );
+                }
+            }
+        }
+
+        // 2. Verify domain separation & PLAN_CACHE non-collision against Profile192.
+        let p192 = KestrelParams::setup_tucked(&seed, 1 << 22, KestrelProfile::Profile192, 2, None);
+        let pn3 = KestrelParams::setup_tucked(&seed, 1 << 22, KestrelProfile::Nist3, 2, None);
+        assert_ne!(p192.params_digest(), pn3.params_digest());
+        let (pq_192, _) = p192.core_svp_bits();
+        let (pq_n3, cl_n3) = pn3.core_svp_bits();
+        assert!(pq_n3 >= 169.0 && cl_n3 >= 186.0 && pq_n3 > pq_192);
+
+        // 3. End-to-end commit/open/wire/verify + tamper rejection for Nist3 (Fanned & Tucked, i8 & i32_b16).
+        let cfg = ProverConfig::with_threads(2);
+        let mu = 18usize;
+        let m = 1usize << mu;
+        let w_i8: Vec<i8> = (0..m).map(|i| (i.wrapping_mul(37)) as i8).collect();
+        let r: Vec<Q64Ext> = (0..mu)
+            .map(|i| Q64Ext {
+                c0: (i as u64 + 17) * 997,
+                c1: (i as u64 + 31) * 1301,
+            })
+            .collect();
+        let claim_i8 = eval_mle_i8_q64_lsb(&w_i8, &r);
+        for tail in [TailMode::Fanned, TailMode::Tucked] {
+            let p =
+                KestrelParams::setup_with_tail_mode(&seed, m, KestrelProfile::Nist3, 2, None, tail);
+            let st = commit_i8(&p, &w_i8, &cfg);
+            let pf = open_i8(&p, &st, &w_i8, &r, claim_i8, &cfg);
+            let bytes = pf.to_bytes();
+            let dec = KestrelProof::from_bytes(&bytes, &p).expect("nist3 i8 decode");
+            verify(&p, &st.commitment, &r, claim_i8, &dec, &cfg).expect("nist3 i8 verify");
+            let bad = Q64Ext {
+                c0: claim_i8.c0.wrapping_add(1),
+                c1: claim_i8.c1,
+            };
+            assert!(verify(&p, &st.commitment, &r, bad, &dec, &cfg).is_err());
+        }
+
+        // 4. Zero-materialization 32-bit (ell_w = 4) Nist3 e2e round-trip (Fanned & Tucked).
+        let m32 = 1usize << 17;
+        let n_sc = 2 * m32;
+        let w_i32: Vec<i32> = (0..m32)
+            .map(|i| ((i as u32).wrapping_mul(2654435761)) as i32)
+            .collect();
+        let r32 = &r[..17];
+        let (r_gad, c16) = gadget_b16_point_i32();
+        let mut r_full = r32.to_vec();
+        r_full.push(r_gad);
+        let claim32 = eval_mle_i32_q64_lsb(&w_i32, r32).mul(c16);
+        let rms16 = 32_768.0f64 / 3.0f64.sqrt();
+        let bw = ((32.0 * (n_sc as f64)).sqrt() * rms16 * 1.10).ceil() as u128;
+        for tail in [TailMode::Fanned, TailMode::Tucked] {
+            let p = KestrelParams::setup_with_tail_mode_and_beta_w(
+                &seed,
+                n_sc,
+                KestrelProfile::Nist3,
+                4,
+                None,
+                tail,
+                Some(bw),
+            );
+            let st = commit_i32_b16(&p, &w_i32, &cfg);
+            let pf = open_i32_b16(&p, &st, &w_i32, &r_full, claim32, &cfg);
+            let bytes = pf.to_bytes();
+            let dec = KestrelProof::from_bytes(&bytes, &p).expect("nist3 i32 decode");
+            verify(&p, &st.commitment, &r_full, claim32, &dec, &cfg).expect("nist3 i32 verify");
+        }
+    }
 }

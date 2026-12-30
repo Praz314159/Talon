@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use kestrel_pcs::TailMode;
+use kestrel_pcs::{KestrelProfile, TailMode};
 use rayon::prelude::*;
 use talon_math::config::ProverConfig;
 use talon_math::transcript::{FastPrng, Shake256};
@@ -90,6 +90,24 @@ pub fn parse_tails(args: &CliArgs) -> Vec<(&'static str, TailMode)> {
     }
     assert!(!out.is_empty(), "--tails must name at least one tail mode");
     out
+}
+
+/// Parse `--profile p128|p160|p192|nist3` into `(scheme_label, KestrelProfile)`.
+/// Defaults to `("Kestrel", KestrelProfile::Profile160)` for backwards compatibility.
+pub fn parse_profile(args: &CliArgs) -> (&'static str, KestrelProfile) {
+    match args
+        .get_str("profile")
+        .unwrap_or("p160")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "p128" | "128" => ("Kestrel-P128", KestrelProfile::Profile128),
+        "p160" | "160" | "l1" | "nist1" => ("Kestrel", KestrelProfile::Profile160),
+        "p192" | "192" => ("Kestrel-P192", KestrelProfile::Profile192),
+        "nist3" | "l3" | "cat3" => ("Kestrel-L3", KestrelProfile::Nist3),
+        other => panic!("unknown --profile `{other}` (expected p128|p160|p192|nist3)"),
+    }
 }
 
 /// Active multi-thread [`ProverConfig`] honoring `RAYON_NUM_THREADS`.
